@@ -309,6 +309,48 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             ],
         },
         Menu {
+            name: "Database".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::submenu(Menu::new("Setup").items([
+                    MenuItem::action("Create", zed_actions::rails::DatabaseCreate),
+                    MenuItem::action("Create All", zed_actions::rails::DatabaseCreateAll),
+                    MenuItem::action("Drop…", zed_actions::rails::DatabaseDrop),
+                    MenuItem::action("Drop All…", zed_actions::rails::DatabaseDropAll),
+                    MenuItem::separator(),
+                    MenuItem::action("Seed", zed_actions::rails::DatabaseSeed),
+                    MenuItem::action("Replant Seeds…", zed_actions::rails::DatabaseSeedReplant),
+                    MenuItem::separator(),
+                    MenuItem::action("Setup…", zed_actions::rails::DatabaseSetup),
+                    MenuItem::action("Reset…", zed_actions::rails::DatabaseReset),
+                ])),
+                MenuItem::submenu(Menu::new("Migrations").items([
+                    MenuItem::action("Migrate", zed_actions::rails::DatabaseMigrate),
+                    MenuItem::action("Migrate Up…", zed_actions::rails::DatabaseMigrateUp),
+                    MenuItem::action("Migrate Down…", zed_actions::rails::DatabaseMigrateDown),
+                    MenuItem::action("Rollback", zed_actions::rails::DatabaseRollback),
+                    MenuItem::action("Redo", zed_actions::rails::DatabaseMigrateRedo),
+                    MenuItem::action("Status", zed_actions::rails::DatabaseMigrateStatus),
+                ])),
+                MenuItem::submenu(Menu::new("Schema").items([
+                    MenuItem::action("Dump", zed_actions::rails::DatabaseSchemaDump),
+                    MenuItem::action("Load…", zed_actions::rails::DatabaseSchemaLoad),
+                ])),
+                MenuItem::submenu(Menu::new("Others").items([
+                    MenuItem::action("Version", zed_actions::rails::DatabaseVersion),
+                    MenuItem::action("Load Fixtures…", zed_actions::rails::DatabaseFixturesLoad),
+                    MenuItem::action(
+                        "Change Database System…",
+                        zed_actions::rails::DatabaseSystemChange,
+                    ),
+                    MenuItem::action(
+                        "Encryption Init",
+                        zed_actions::rails::DatabaseEncryptionInit,
+                    ),
+                ])),
+            ],
+        },
+        Menu {
             name: "Window".into(),
             disabled: false,
             items: vec![

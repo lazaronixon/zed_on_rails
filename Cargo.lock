@@ -15230,9 +15230,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fs",
+ "futures 0.3.34",
  "gpui",
  "log",
  "menu",
+ "picker",
+ "project",
+ "serde_json",
  "settings",
  "shlex 2.0.1",
  "task",

@@ -1,18 +1,21 @@
+mod command_picker;
 mod generate_authentication;
 mod generate_controller;
 mod generate_model;
 mod new_project;
+mod test_tasks;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 use anyhow::{Result, anyhow};
-use gpui::{App, Context, Task, TaskExt as _, WeakEntity, Window};
+use gpui::{App, Context, PromptLevel, Task, TaskExt as _, WeakEntity, Window};
 use task::{HideStrategy, RevealStrategy, RevealTarget, SaveStrategy, SpawnInTerminal, TaskId};
 use util::ResultExt as _;
 use workspace::{ModalView, OpenOptions, Workspace};
 
+pub use command_picker::{Migration, MigrationDirection, parse_migration_file_name};
 pub use generate_authentication::{
     AUTHENTICATION_CONCERN_PATH, AuthenticationGeneratorOptions, locked_rails_version,
 };
@@ -24,6 +27,7 @@ pub use generate_model::{
 pub use new_project::{CssFramework, Database, JavaScriptBundler, RailsNewOptions, SkipOption};
 
 pub fn init(cx: &mut App) {
+    test_tasks::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace
             .register_action(
@@ -83,7 +87,181 @@ pub fn init(cx: &mut App) {
             )
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
                 start_server(workspace, window, cx);
-            });
+            })
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseCreate, window, cx| {
+                    run_rails_command(workspace, vec!["db:create".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |_workspace, _: &zed_actions::rails::DatabaseDrop, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:drop".to_string()],
+                        "Drop the database?",
+                        "This runs `rails db:drop`, which deletes the development and test \
+                         databases and all of their data.",
+                        "Drop Database",
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseCreateAll, window, cx| {
+                    run_rails_command(workspace, vec!["db:create:all".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |_workspace, _: &zed_actions::rails::DatabaseDropAll, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:drop:all".to_string()],
+                        "Drop all databases?",
+                        "This runs `rails db:drop:all`, which deletes every local database \
+                         in config/database.yml and all of their data.",
+                        "Drop All Databases",
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseMigrate, window, cx| {
+                    run_rails_command(workspace, vec!["db:migrate".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseMigrateUp, window, cx| {
+                    command_picker::toggle_migration_picker(
+                        MigrationDirection::Up,
+                        workspace,
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseMigrateDown, window, cx| {
+                    command_picker::toggle_migration_picker(
+                        MigrationDirection::Down,
+                        workspace,
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseVersion, window, cx| {
+                    run_rails_command(workspace, vec!["db:version".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |_workspace, _: &zed_actions::rails::DatabaseFixturesLoad, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:fixtures:load".to_string()],
+                        "Load the fixtures?",
+                        "This runs `rails db:fixtures:load`, which deletes the existing rows in \
+                         every table that has a fixture file before loading the fixtures.",
+                        "Load Fixtures",
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseSystemChange, window, cx| {
+                    with_rails_project_root(workspace, window, cx, |workspace, _, window, cx| {
+                        command_picker::toggle_database_system_picker(workspace, window, cx);
+                    });
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseEncryptionInit, window, cx| {
+                    run_rails_command(
+                        workspace,
+                        vec!["db:encryption:init".to_string()],
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseRollback, window, cx| {
+                    run_rails_command(workspace, vec!["db:rollback".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseMigrateStatus, window, cx| {
+                    run_rails_command(workspace, vec!["db:migrate:status".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseMigrateRedo, window, cx| {
+                    run_rails_command(workspace, vec!["db:migrate:redo".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseSchemaDump, window, cx| {
+                    run_rails_command(workspace, vec!["db:schema:dump".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |_workspace, _: &zed_actions::rails::DatabaseSchemaLoad, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:schema:load".to_string()],
+                        "Load the schema?",
+                        "This runs `rails db:schema:load`, which recreates every table from \
+                         db/schema.rb, so all existing data is lost.",
+                        "Load Schema",
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |_workspace, _: &zed_actions::rails::DatabaseReset, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:reset".to_string()],
+                        "Reset the database?",
+                        "This runs `rails db:reset`, which drops the database and sets it up \
+                         again from db/schema.rb and the seeds, so all existing data is lost.",
+                        "Reset Database",
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |_workspace, _: &zed_actions::rails::DatabaseSeedReplant, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:seed:replant".to_string()],
+                        "Replant the seeds?",
+                        "This runs `rails db:seed:replant`, which empties every table in the \
+                         database and then runs the seeds, so all existing data is lost.",
+                        "Replant Seeds",
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |_workspace, _: &zed_actions::rails::DatabaseSetup, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:setup".to_string()],
+                        "Set up the database?",
+                        "This runs `rails db:setup`, which creates the database, loads \
+                         db/schema.rb and runs the seeds. Loading the schema recreates every \
+                         table, so data in an existing database is lost.",
+                        "Set Up Database",
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseSeed, window, cx| {
+                    run_rails_command(workspace, vec!["db:seed".to_string()], window, cx);
+                },
+            );
     })
     .detach();
 }
@@ -245,6 +423,80 @@ fn start_server(workspace: &mut Workspace, window: &mut Window, cx: &mut Context
     );
 }
 
+/// Runs a `bin/rails` command that deletes data, once the user confirms,
+/// since it can't be undone.
+fn run_rails_command_after_confirmation(
+    arguments: Vec<String>,
+    message: &str,
+    detail: &str,
+    confirm_label: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        message,
+        Some(detail),
+        &[confirm_label, "Cancel"],
+        cx,
+    );
+    cx.spawn_in(window, async move |workspace, cx| {
+        if answer.await.log_err() != Some(0) {
+            return;
+        }
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                run_rails_command(workspace, arguments, window, cx);
+            })
+            .log_err();
+    })
+    .detach();
+}
+
+/// Runs a one-off `bin/rails` command, such as `db:create`, in a new terminal
+/// tab and reports a failure as an error.
+fn run_rails_command(
+    workspace: &mut Workspace,
+    arguments: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let label = command_preview("rails", &arguments);
+            let command = match spawn_command(
+                workspace,
+                "bin/rails",
+                &arguments,
+                project_root,
+                label.clone(),
+                true,
+                window,
+                cx,
+            ) {
+                Ok(command) => command,
+                Err(error) => {
+                    workspace.show_error(format!("{error:#}"), cx);
+                    return;
+                }
+            };
+            cx.spawn(async move |workspace, cx| {
+                if let Err(error) = command_outcome(&label, command.await) {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.show_error(format!("{error:#}"), cx)
+                        })
+                        .log_err();
+                }
+            })
+            .detach();
+        },
+    );
+}
+
 /// Runs `then` with the first visible worktree that is a Rails app (has a
 /// `bin/rails` file), or tells the user that no Rails project is open.
 fn with_rails_project_root(
@@ -394,16 +646,18 @@ fn run_in_terminal(
         )
     })??;
 
-    Ok(async move {
-        match spawn_task.await {
-            Some(Ok(status)) if status.success() => Ok(()),
-            Some(Ok(status)) => Err(anyhow!("`{label}` failed ({status}).")),
-            Some(Err(error)) => Err(error.context(format!("Failed to run `{label}`"))),
-            None => Err(anyhow!(
-                "`{label}` did not finish. Check the terminal for details."
-            )),
-        }
-    })
+    Ok(async move { command_outcome(&label, spawn_task.await) })
+}
+
+fn command_outcome(label: &str, outcome: Option<Result<ExitStatus>>) -> Result<()> {
+    match outcome {
+        Some(Ok(status)) if status.success() => Ok(()),
+        Some(Ok(status)) => Err(anyhow!("`{label}` failed ({status}).")),
+        Some(Err(error)) => Err(error.context(format!("Failed to run `{label}`"))),
+        None => Err(anyhow!(
+            "`{label}` did not finish. Check the terminal for details."
+        )),
+    }
 }
 
 /// Spawns `program` in a terminal tab. With `use_new_terminal` unset, running

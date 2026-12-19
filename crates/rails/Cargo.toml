@@ -15,9 +15,13 @@ doctest = false
 [dependencies]
 anyhow.workspace = true
 fs.workspace = true
+futures.workspace = true
 gpui.workspace = true
 log.workspace = true
 menu.workspace = true
+picker.workspace = true
+project.workspace = true
+serde_json.workspace = true
 settings.workspace = true
 shlex.workspace = true
 task.workspace = true

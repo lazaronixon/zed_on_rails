@@ -43,7 +43,7 @@ impl Database {
         }
     }
 
-    fn flag_value(self) -> &'static str {
+    pub(crate) fn flag_value(self) -> &'static str {
         match self {
             Self::Sqlite3 => "sqlite3",
             Self::Postgresql => "postgresql",

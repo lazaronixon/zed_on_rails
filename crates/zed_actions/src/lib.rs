@@ -397,7 +397,47 @@ pub mod rails {
             /// Opens a wizard that runs `rails generate authentication` in the current Rails project.
             GenerateAuthentication,
             /// Starts `rails server` for the current Rails project, restarting it if it is already running.
-            Server
+            Server,
+            /// Runs `rails db:create` in the current Rails project.
+            DatabaseCreate,
+            /// Runs `rails db:drop` in the current Rails project, after asking for confirmation.
+            DatabaseDrop,
+            /// Runs `rails db:seed` in the current Rails project.
+            DatabaseSeed,
+            /// Runs `rails db:setup` in the current Rails project, after asking for confirmation.
+            DatabaseSetup,
+            /// Runs `rails db:create:all` in the current Rails project.
+            DatabaseCreateAll,
+            /// Runs `rails db:drop:all` in the current Rails project, after asking for confirmation.
+            DatabaseDropAll,
+            /// Runs `rails db:seed:replant` in the current Rails project, after asking for confirmation.
+            DatabaseSeedReplant,
+            /// Runs `rails db:reset` in the current Rails project, after asking for confirmation.
+            DatabaseReset,
+            /// Runs `rails db:migrate` in the current Rails project.
+            DatabaseMigrate,
+            /// Picks a migration and runs `rails db:migrate:up` for it in the current Rails project.
+            DatabaseMigrateUp,
+            /// Picks a migration and runs `rails db:migrate:down` for it in the current Rails project.
+            DatabaseMigrateDown,
+            /// Runs `rails db:rollback` in the current Rails project.
+            DatabaseRollback,
+            /// Runs `rails db:migrate:redo` in the current Rails project.
+            DatabaseMigrateRedo,
+            /// Runs `rails db:migrate:status` in the current Rails project.
+            DatabaseMigrateStatus,
+            /// Runs `rails db:schema:dump` in the current Rails project.
+            DatabaseSchemaDump,
+            /// Runs `rails db:schema:load` in the current Rails project, after asking for confirmation.
+            DatabaseSchemaLoad,
+            /// Runs `rails db:version` in the current Rails project.
+            DatabaseVersion,
+            /// Runs `rails db:fixtures:load` in the current Rails project, after asking for confirmation.
+            DatabaseFixturesLoad,
+            /// Picks a database adapter and runs `rails db:system:change` in the current Rails project.
+            DatabaseSystemChange,
+            /// Runs `rails db:encryption:init` in the current Rails project.
+            DatabaseEncryptionInit
         ]
     );
 }
