@@ -190,6 +190,11 @@ pub fn init(cx: &mut App) {
                 },
             )
             .register_action(
+                |workspace, _: &zed_actions::rails::RunAllTests, window, cx| {
+                    test_tasks::run_all_tests(workspace, window, cx);
+                },
+            )
+            .register_action(
                 |workspace, _: &zed_actions::rails::DatabaseMigrateStatus, window, cx| {
                     run_rails_command(workspace, vec!["db:migrate:status".to_string()], window, cx);
                 },

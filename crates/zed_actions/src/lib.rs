@@ -398,6 +398,8 @@ pub mod rails {
             GenerateAuthentication,
             /// Starts `rails server` for the current Rails project, restarting it if it is already running.
             Server,
+            /// Runs the current Rails project's whole test suite with `rails test`, or `rspec` in RSpec projects.
+            RunAllTests,
             /// Runs `rails db:create` in the current Rails project.
             DatabaseCreate,
             /// Runs `rails db:drop` in the current Rails project, after asking for confirmation.

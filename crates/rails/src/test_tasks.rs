@@ -2,10 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fs::Fs;
-use gpui::{App, Context};
+use gpui::{App, Context, Window};
 use project::{Project, task_store::TaskSettingsLocation};
 use serde_json::json;
 use util::ResultExt as _;
+use workspace::Workspace;
+
+use crate::{command_preview, spawn_command, with_rails_project_root};
 
 /// The tag the Ruby extension puts on tests (`test "…"`, `def test_…`, RSpec examples).
 const RUBY_TEST_TAG: &str = "ruby-test";
@@ -77,6 +80,50 @@ fn update_test_tasks(project: &Project, cx: &mut Context<Project>) {
             .log_err();
     })
     .detach();
+}
+
+/// Runs the project's whole test suite in its own terminal tab, which a
+/// rerun reuses. Failing tests are reported in that terminal, not as an error.
+pub(crate) fn run_all_tests(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        |workspace, project_root, window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let (program, arguments) = match detect_test_framework(&fs, &project_root).await {
+                    TestFramework::Minitest => ("bin/rails", vec!["test".to_string()]),
+                    TestFramework::Rspec => {
+                        ("bundle", vec!["exec".to_string(), "rspec".to_string()])
+                    }
+                };
+                let label = command_preview(program, &arguments);
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        match spawn_command(
+                            workspace,
+                            program,
+                            &arguments,
+                            project_root,
+                            label,
+                            false,
+                            window,
+                            cx,
+                        ) {
+                            Ok(run) => run.detach(),
+                            Err(error) => workspace.show_error(format!("{error:#}"), cx),
+                        }
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
 }
 
 async fn is_file(fs: &Arc<dyn Fs>, path: &Path) -> bool {
