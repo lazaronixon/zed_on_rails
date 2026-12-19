@@ -385,7 +385,19 @@ pub mod rails {
         rails,
         [
             /// Opens a wizard that creates a new Ruby on Rails application with `rails new`.
-            NewProject
+            NewProject,
+            /// Opens a wizard that runs `rails generate controller` in the current Rails project.
+            GenerateController,
+            /// Opens a wizard that runs `rails generate model` in the current Rails project.
+            GenerateModel,
+            /// Opens a wizard that runs `rails generate resource` in the current Rails project.
+            GenerateResource,
+            /// Opens a wizard that runs `rails generate scaffold` in the current Rails project.
+            GenerateScaffold,
+            /// Opens a wizard that runs `rails generate authentication` in the current Rails project.
+            GenerateAuthentication,
+            /// Starts `rails server` for the current Rails project, restarting it if it is already running.
+            Server
         ]
     );
 }

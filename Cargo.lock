@@ -15231,6 +15231,7 @@ dependencies = [
  "anyhow",
  "fs",
  "gpui",
+ "log",
  "menu",
  "settings",
  "shlex 2.0.1",

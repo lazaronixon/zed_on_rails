@@ -16,6 +16,7 @@ doctest = false
 anyhow.workspace = true
 fs.workspace = true
 gpui.workspace = true
+log.workspace = true
 menu.workspace = true
 settings.workspace = true
 shlex.workspace = true

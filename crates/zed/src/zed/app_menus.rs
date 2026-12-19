@@ -271,6 +271,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             name: "Run".into(),
             disabled: false,
             items: vec![
+                MenuItem::action("Start Server", zed_actions::rails::Server),
                 MenuItem::action(
                     "Spawn Task",
                     zed_actions::Spawn::ViaModal {
@@ -290,6 +291,21 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Toggle Breakpoint", editor::actions::ToggleBreakpoint),
                 MenuItem::action("Edit Breakpoint", editor::actions::EditLogBreakpoint),
                 MenuItem::action("Clear All Breakpoints", debugger_ui::ClearAllBreakpoints),
+            ],
+        },
+        Menu {
+            name: "Generate".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Controller…", zed_actions::rails::GenerateController),
+                MenuItem::action("Model…", zed_actions::rails::GenerateModel),
+                MenuItem::action("Resource…", zed_actions::rails::GenerateResource),
+                MenuItem::action("Scaffold…", zed_actions::rails::GenerateScaffold),
+                MenuItem::separator(),
+                MenuItem::action(
+                    "Authentication…",
+                    zed_actions::rails::GenerateAuthentication,
+                ),
             ],
         },
         Menu {

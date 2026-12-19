@@ -2,14 +2,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use fs::Fs;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PathPromptOptions,
     Render, Task, TaskExt as _, WeakEntity, Window,
 };
 use settings::{DefaultOpenBehavior, Settings as _};
-use task::{HideStrategy, RevealStrategy, RevealTarget, SaveStrategy, SpawnInTerminal, TaskId};
 use ui::{
     Checkbox, KeyBinding, Modal, ModalFooter, ModalHeader, Section, SwitchField, ToggleButtonGroup,
     ToggleButtonGroupStyle, ToggleButtonSimple, prelude::*,
@@ -17,6 +16,8 @@ use ui::{
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, OpenMode, Workspace, WorkspaceSettings};
+
+use crate::{command_preview, parse_extra_arguments, run_in_terminal};
 
 /// Names that `rails new` refuses to generate an application for.
 const RESERVED_APP_NAMES: &[&str] = &["application", "destroy", "plugin", "runner", "test"];
@@ -307,26 +308,6 @@ fn parse_location(text: &str, home_directory: &Path) -> Result<PathBuf, &'static
     Ok(path)
 }
 
-fn parse_extra_arguments(text: &str) -> Result<Vec<String>, &'static str> {
-    shlex::split(text).ok_or("The additional arguments have unbalanced quotes.")
-}
-
-fn quote_arguments(arguments: &[String]) -> Result<Vec<String>> {
-    arguments
-        .iter()
-        .map(|argument| {
-            shlex::try_quote(argument)
-                .map(|quoted| quoted.into_owned())
-                .map_err(|error| anyhow!("cannot quote argument {argument:?}: {error}"))
-        })
-        .collect()
-}
-
-fn command_preview(arguments: &[String]) -> String {
-    let quoted = quote_arguments(arguments).unwrap_or_else(|_| arguments.to_vec());
-    format!("rails {}", quoted.join(" "))
-}
-
 struct Destination {
     app_name: String,
     parent_directory: PathBuf,
@@ -573,7 +554,10 @@ impl NewProjectWizard {
             prompt: Some("Select Location".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Some(mut paths) = prompt.await.ok().and_then(|result| result.log_err().flatten())
+            let Some(mut paths) = prompt
+                .await
+                .ok()
+                .and_then(|result| result.log_err().flatten())
             else {
                 return;
             };
@@ -667,9 +651,9 @@ impl NewProjectWizard {
                     .child(
                         Button::new("browse-location", "Browse…")
                             .style(ButtonStyle::Outlined)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.browse_location(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.browse_location(window, cx)),
+                            ),
                     ),
             )
             .child(
@@ -682,21 +666,21 @@ impl NewProjectWizard {
     fn render_stack_step(&self, cx: &Context<Self>) -> Section {
         let this = cx.weak_entity();
         Section::new()
-            .child(
-                SwitchField::new(
-                    "api-only",
-                    Some("API only"),
-                    Some("Generate a slimmed-down app for API backends, without views or assets.".into()),
-                    self.options.api_only,
-                    move |state, _, cx| {
-                        this.update(cx, |this, cx| {
-                            this.options.api_only = state.selected();
-                            cx.notify();
-                        })
-                        .log_err();
-                    },
+            .child(SwitchField::new(
+                "api-only",
+                Some("API only"),
+                Some(
+                    "Generate a slimmed-down app for API backends, without views or assets.".into(),
                 ),
-            )
+                self.options.api_only,
+                move |state, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.options.api_only = state.selected();
+                        cx.notify();
+                    })
+                    .log_err();
+                },
+            ))
             .child(self.render_choice_group(
                 "Database",
                 Database::ALL,
@@ -736,7 +720,7 @@ impl NewProjectWizard {
         };
         let extra_arguments = parse_extra_arguments(&self.extra_arguments_input.read(cx).text(cx))
             .unwrap_or_default();
-        let preview = command_preview(&self.options.arguments(app_name, &extra_arguments));
+        let preview = command_preview("rails", &self.options.arguments(app_name, &extra_arguments));
 
         Section::new()
             .child(
@@ -772,11 +756,7 @@ impl NewProjectWizard {
                             .border_1()
                             .border_color(cx.theme().colors().border_variant)
                             .bg(cx.theme().colors().editor_background)
-                            .child(
-                                Label::new(preview)
-                                    .buffer_font(cx)
-                                    .size(LabelSize::Small),
-                            ),
+                            .child(Label::new(preview).buffer_font(cx).size(LabelSize::Small)),
                     ),
             )
     }
@@ -787,9 +767,8 @@ impl NewProjectWizard {
 
         ModalFooter::new()
             .start_slot::<Button>(self.step.previous().map(|_| {
-                Button::new("back", "Back").on_click(cx.listener(|this, _, window, cx| {
-                    this.go_back(window, cx)
-                }))
+                Button::new("back", "Back")
+                    .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)))
             }))
             .end_slot(
                 Button::new("forward", forward_label)
@@ -799,9 +778,7 @@ impl NewProjectWizard {
                         KeyBinding::for_action_in(&menu::Confirm, &self.focus_handle, cx)
                             .size(rems_from_px(12_f32)),
                     )
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.go_forward(window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| this.go_forward(window, cx))),
             )
     }
 }
@@ -813,49 +790,19 @@ fn run_rails_new(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
-    let quoted_arguments = quote_arguments(&arguments)?;
-    let command_label = command_preview(&arguments);
-    let spawn_task = workspace.update(cx, |workspace, cx| {
-        let cwd = Some(destination.parent_directory.clone());
-        let shell = workspace
-            .project()
-            .read(cx)
-            .terminal_settings(&cwd, cx)
-            .shell
-            .clone();
-        let spawn_in_terminal = SpawnInTerminal {
-            id: TaskId(format!("rails-new-{}", destination.app_name)),
-            full_label: command_label.clone(),
-            label: format!("rails new {}", destination.app_name),
-            command: Some("rails".to_string()),
-            args: quoted_arguments,
-            command_label,
-            cwd,
-            env: Default::default(),
-            use_new_terminal: true,
-            allow_concurrent_runs: true,
-            reveal: RevealStrategy::Always,
-            reveal_target: RevealTarget::Dock,
-            hide: HideStrategy::Never,
-            shell,
-            show_summary: true,
-            show_command: true,
-            show_rerun: false,
-            save: SaveStrategy::None,
-        };
-        workspace.spawn_in_terminal(spawn_in_terminal, window, cx)
-    })?;
+    let command = run_in_terminal(
+        &workspace,
+        "rails",
+        &arguments,
+        destination.parent_directory.clone(),
+        format!("rails new {}", destination.app_name),
+        window,
+        cx,
+    )?;
 
     window
         .spawn(cx, async move |cx| {
-            let result = match spawn_task.await {
-                Some(Ok(status)) if status.success() => Ok(()),
-                Some(Ok(status)) => Err(anyhow!("`rails new` failed ({status}).")),
-                Some(Err(error)) => Err(error.context("Failed to run `rails new`")),
-                None => Err(anyhow!(
-                    "`rails new` did not finish. Check the terminal for details."
-                )),
-            };
+            let result = command.await;
             workspace
                 .update_in(cx, |workspace, window, cx| match result {
                     Ok(()) => {
@@ -1020,7 +967,7 @@ mod tests {
             "--template=my template.rb".to_string(),
         ];
         assert_eq!(
-            command_preview(&arguments),
+            command_preview("rails", &arguments),
             "rails new blog '--template=my template.rb'"
         );
     }
@@ -1051,7 +998,10 @@ mod tests {
             parse_location(" ~/code ", home).unwrap(),
             Path::new("/home/rubyist/code")
         );
-        assert_eq!(parse_location("/srv/apps", home).unwrap(), Path::new("/srv/apps"));
+        assert_eq!(
+            parse_location("/srv/apps", home).unwrap(),
+            Path::new("/srv/apps")
+        );
         assert!(parse_location("relative/path", home).is_err());
         assert!(parse_location("   ", home).is_err());
     }
