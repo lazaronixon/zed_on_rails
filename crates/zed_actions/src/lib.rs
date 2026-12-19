@@ -378,6 +378,18 @@ pub mod git {
     );
 }
 
+pub mod rails {
+    use gpui::actions;
+
+    actions!(
+        rails,
+        [
+            /// Opens a wizard that creates a new Ruby on Rails application with `rails new`.
+            NewProject
+        ]
+    );
+}
+
 pub mod toast {
     use gpui::actions;
 

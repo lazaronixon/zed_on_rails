@@ -2996,13 +2996,9 @@ impl Editor {
         cx: &mut Context<Workspace>,
     ) -> Task<Result<Entity<Editor>>> {
         let project = workspace.project().clone();
-        let create = project.update(cx, |project, cx| project.create_buffer(None, true, cx));
 
         cx.spawn_in(window, async move |workspace, cx| {
-            let buffer = create.await?;
-            buffer.update(cx, |buffer, _| {
-                buffer.set_content_language_detection_enabled(true);
-            });
+            let buffer = Self::create_new_file_buffer(&project, cx).await?;
             workspace.update_in(cx, |workspace, window, cx| {
                 let editor =
                     cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
@@ -3010,6 +3006,27 @@ impl Editor {
                 editor
             })
         })
+    }
+
+    /// New files start out as Ruby, so saving them suggests a `.rb` name.
+    async fn create_new_file_buffer(
+        project: &Entity<Project>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<Entity<Buffer>> {
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        // Ruby is provided by the Ruby extension, so it can legitimately be missing;
+        // in that case fall back to detecting the language from the content.
+        let ruby = languages.language_for_name("Ruby").await.ok();
+        let detect_language = ruby.is_none();
+        let buffer = project
+            .update(cx, |project, cx| project.create_buffer(ruby, true, cx))
+            .await?;
+        if detect_language {
+            buffer.update(cx, |buffer, _| {
+                buffer.set_content_language_detection_enabled(true);
+            });
+        }
+        Ok(buffer)
     }
 
     fn new_file_vertical(
@@ -3046,13 +3063,9 @@ impl Editor {
         cx: &mut Context<Workspace>,
     ) {
         let project = workspace.project().clone();
-        let create = project.update(cx, |project, cx| project.create_buffer(None, true, cx));
 
         cx.spawn_in(window, async move |workspace, cx| {
-            let buffer = create.await?;
-            buffer.update(cx, |buffer, _| {
-                buffer.set_content_language_detection_enabled(true);
-            });
+            let buffer = Self::create_new_file_buffer(&project, cx).await?;
             workspace.update_in(cx, move |workspace, window, cx| {
                 workspace.split_item(
                     direction,

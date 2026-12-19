@@ -15225,6 +15225,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
+name = "rails"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fs",
+ "gpui",
+ "menu",
+ "settings",
+ "shlex 2.0.1",
+ "task",
+ "ui",
+ "ui_input",
+ "util",
+ "workspace",
+ "zed_actions",
+]
+
+[[package]]
 name = "rand"
 version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23338,6 +23356,7 @@ dependencies = [
  "project_panel",
  "project_symbols",
  "proto",
+ "rails",
  "rayon",
  "recent_projects",
  "release_channel",
