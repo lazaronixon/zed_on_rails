@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use fs::Fs;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
     WeakEntity, Window,
@@ -84,7 +85,7 @@ impl GenerateAuthenticationWizard {
     ) -> Self {
         let extra_arguments_input =
             cx.new(|cx| InputField::new(window, cx, "--skip-bundle").label("Additional arguments"));
-        let load_rails_version = Self::load_rails_version(&workspace, &project_root, cx);
+        let load_rails_version = Self::load_rails_version(&project_root, cx);
 
         Self {
             workspace,
@@ -98,17 +99,10 @@ impl GenerateAuthenticationWizard {
         }
     }
 
-    fn load_rails_version(
-        workspace: &WeakEntity<Workspace>,
-        project_root: &Path,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
-        let Some(fs) = workspace
-            .upgrade()
-            .map(|workspace| workspace.read(cx).app_state().fs.clone())
-        else {
-            return Task::ready(());
-        };
+    fn load_rails_version(project_root: &Path, cx: &mut Context<Self>) -> Task<()> {
+        // The wizard is built while the workspace is being updated, so the
+        // workspace can't be read here to get its filesystem.
+        let fs = <dyn Fs>::global(cx);
         let lockfile_path = project_root.join("Gemfile.lock");
         cx.spawn(async move |this, cx| {
             // A missing or unreadable lockfile just means no version warning.
