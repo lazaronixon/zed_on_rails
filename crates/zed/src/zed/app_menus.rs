@@ -273,6 +273,11 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Start Server", zed_actions::rails::Server),
                 MenuItem::separator(),
+                MenuItem::action("Console", zed_actions::rails::Console),
+                MenuItem::action("Database Console", zed_actions::rails::DatabaseConsole),
+                MenuItem::separator(),
+                MenuItem::action("All Tests", zed_actions::rails::RunAllTests),
+                MenuItem::separator(),
                 MenuItem::action(
                     "Spawn Task",
                     zed_actions::Spawn::ViaModal {
@@ -292,8 +297,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Toggle Breakpoint", editor::actions::ToggleBreakpoint),
                 MenuItem::action("Edit Breakpoint", editor::actions::EditLogBreakpoint),
                 MenuItem::action("Clear All Breakpoints", debugger_ui::ClearAllBreakpoints),
-                MenuItem::separator(),
-                MenuItem::action("All Tests", zed_actions::rails::RunAllTests),
             ],
         },
         Menu {

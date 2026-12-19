@@ -88,6 +88,16 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
                 start_server(workspace, window, cx);
             })
+            // Each console opens in a new tab, so running one again doesn't
+            // end a session that is still in use.
+            .register_action(|workspace, _: &zed_actions::rails::Console, window, cx| {
+                run_interactive_command(workspace, "console", true, window, cx);
+            })
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseConsole, window, cx| {
+                    run_interactive_command(workspace, "dbconsole", true, window, cx);
+                },
+            )
             .register_action(
                 |workspace, _: &zed_actions::rails::DatabaseCreate, window, cx| {
                     run_rails_command(workspace, vec!["db:create".to_string()], window, cx);
@@ -394,33 +404,45 @@ fn toggle_generator_wizard<V: ModalView>(
 /// running this again restarts the server rather than starting a second one
 /// that would fail on the port the first one holds.
 fn start_server(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    run_interactive_command(workspace, "server", false, window, cx);
+}
+
+/// Runs a `bin/rails` command the user works in until they quit it, such as
+/// the server or a console, in a terminal tab.
+fn run_interactive_command(
+    workspace: &mut Workspace,
+    subcommand: &'static str,
+    use_new_terminal: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     with_rails_project_root(
         workspace,
         window,
         cx,
-        |workspace, project_root, window, cx| {
-            let arguments = ["server".to_string()];
-            let server = match spawn_command(
+        move |workspace, project_root, window, cx| {
+            let arguments = [subcommand.to_string()];
+            let command = match spawn_command(
                 workspace,
                 "bin/rails",
                 &arguments,
                 project_root,
-                "rails server".to_string(),
-                false,
+                format!("rails {subcommand}"),
+                use_new_terminal,
                 window,
                 cx,
             ) {
-                Ok(server) => server,
+                Ok(command) => command,
                 Err(error) => {
                     workspace.show_error(format!("{error:#}"), cx);
                     return;
                 }
             };
-            // Stopping the server with Ctrl-C exits with a failure status, so
-            // only a failure to start it at all is worth reporting.
+            // Quitting with Ctrl-C or Ctrl-D can exit with a failure status, so
+            // only a failure to start the command at all is worth reporting.
             cx.spawn(async move |_, _| {
-                if let Some(Err(error)) = server.await {
-                    log::error!("Failed to run `rails server`: {error:#}");
+                if let Some(Err(error)) = command.await {
+                    log::error!("Failed to run `rails {subcommand}`: {error:#}");
                 }
             })
             .detach();
