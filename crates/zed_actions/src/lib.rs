@@ -384,17 +384,20 @@ pub mod rails {
     actions!(
         rails,
         [
-            /// Opens a wizard that creates a new Ruby on Rails application with `rails new`.
+            /// Opens a dialog that creates a new Ruby on Rails application with `rails new`.
             NewProject,
-            /// Opens a wizard that runs `rails generate controller` in the current Rails project.
+            /// Opens the form for `rails generate controller`, built from its `--help`.
             GenerateController,
-            /// Opens a wizard that runs `rails generate model` in the current Rails project.
+            /// Lists the generators `rails generate` reports; picking one opens a form built
+            /// from its `--help`.
+            Generate,
+            /// Opens the form for `rails generate model`, built from its `--help`.
             GenerateModel,
-            /// Opens a wizard that runs `rails generate resource` in the current Rails project.
+            /// Opens the form for `rails generate resource`, built from its `--help`.
             GenerateResource,
-            /// Opens a wizard that runs `rails generate scaffold` in the current Rails project.
+            /// Opens the form for `rails generate scaffold`, built from its `--help`.
             GenerateScaffold,
-            /// Opens a wizard that runs `rails generate authentication` in the current Rails project.
+            /// Opens the form for `rails generate authentication`, built from its `--help`.
             GenerateAuthentication,
             /// Starts `rails server` for the current Rails project, restarting it if it is already running.
             Server,

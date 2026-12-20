@@ -1,33 +1,24 @@
 mod command_picker;
-mod generate_authentication;
-mod generate_controller;
-mod generate_model;
+mod generator_form;
 mod new_project;
-mod routes_wizard;
+mod routes_dialog;
+mod settings_layout;
 mod test_tasks;
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitStatus;
 
 use anyhow::{Result, anyhow};
-use gpui::{App, Context, PromptLevel, Task, TaskExt as _, WeakEntity, Window};
+use gpui::{App, Context, PromptLevel, Task, WeakEntity, Window};
 use task::{HideStrategy, RevealStrategy, RevealTarget, SaveStrategy, SpawnInTerminal, TaskId};
 use util::ResultExt as _;
-use workspace::{ModalView, OpenOptions, Workspace};
+use workspace::{ModalView, Workspace};
 
 pub use command_picker::{Migration, MigrationDirection, parse_migration_file_name};
-pub use generate_authentication::{
-    AUTHENTICATION_CONCERN_PATH, AuthenticationGeneratorOptions, locked_rails_version,
-};
-pub use generate_controller::{ControllerGeneratorOptions, controller_file_path};
-pub use generate_model::{
-    AttributeType, ModelAttribute, ModelGenerator, ModelGeneratorOptions, ModelIndex,
-    model_file_path,
-};
 pub use new_project::{CssFramework, Database, JavaScriptBundler, RailsNewOptions, SkipOption};
-pub use routes_wizard::RoutesOptions;
-use routes_wizard::RoutesWizard;
+use routes_dialog::RoutesDialog;
+pub use routes_dialog::RoutesOptions;
 
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
@@ -35,57 +26,35 @@ pub fn init(cx: &mut App) {
         workspace
             .register_action(
                 |workspace, _: &zed_actions::rails::NewProject, window, cx| {
-                    new_project::NewProjectWizard::toggle(workspace, window, cx);
+                    new_project::NewProjectDialog::toggle(workspace, window, cx);
                 },
             )
+            .register_action(|workspace, _: &zed_actions::rails::Generate, window, cx| {
+                command_picker::toggle_generate_picker(workspace, window, cx);
+            })
             .register_action(
                 |workspace, _: &zed_actions::rails::GenerateController, window, cx| {
-                    toggle_generator_wizard(
-                        workspace,
-                        window,
-                        cx,
-                        generate_controller::GenerateControllerWizard::new,
-                    );
+                    command_picker::toggle_generator_form(workspace, "controller", window, cx);
                 },
             )
             .register_action(
                 |workspace, _: &zed_actions::rails::GenerateModel, window, cx| {
-                    toggle_generator_wizard(
-                        workspace,
-                        window,
-                        cx,
-                        generate_model::GenerateModelWizard::new_model,
-                    );
+                    command_picker::toggle_generator_form(workspace, "model", window, cx);
                 },
             )
             .register_action(
                 |workspace, _: &zed_actions::rails::GenerateResource, window, cx| {
-                    toggle_generator_wizard(
-                        workspace,
-                        window,
-                        cx,
-                        generate_model::GenerateModelWizard::new_resource,
-                    );
+                    command_picker::toggle_generator_form(workspace, "resource", window, cx);
                 },
             )
             .register_action(
                 |workspace, _: &zed_actions::rails::GenerateScaffold, window, cx| {
-                    toggle_generator_wizard(
-                        workspace,
-                        window,
-                        cx,
-                        generate_model::GenerateModelWizard::new_scaffold,
-                    );
+                    command_picker::toggle_generator_form(workspace, "scaffold", window, cx);
                 },
             )
             .register_action(
                 |workspace, _: &zed_actions::rails::GenerateAuthentication, window, cx| {
-                    toggle_generator_wizard(
-                        workspace,
-                        window,
-                        cx,
-                        generate_authentication::GenerateAuthenticationWizard::new,
-                    );
+                    command_picker::toggle_generator_form(workspace, "authentication", window, cx);
                 },
             )
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
@@ -111,8 +80,8 @@ pub fn init(cx: &mut App) {
                 run_rails_command(workspace, vec!["boot".to_string()], window, cx);
             })
             .register_action(|workspace, _: &zed_actions::rails::Routes, window, cx| {
-                toggle_generator_wizard(workspace, window, cx, |workspace, _, window, cx| {
-                    RoutesWizard::new(workspace, window, cx)
+                toggle_dialog(workspace, window, cx, |workspace, _, window, cx| {
+                    RoutesDialog::new(workspace, window, cx)
                 });
             })
             .register_action(|workspace, _: &zed_actions::rails::About, window, cx| {
@@ -399,107 +368,9 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-fn class_name_segments(name: &str) -> Vec<&str> {
-    name.split("::")
-        .flat_map(|segment| segment.split('/'))
-        .collect()
-}
-
-fn validate_class_name(name: &str) -> Result<(), &'static str> {
-    if name.is_empty() {
-        return Err("Enter a name.");
-    }
-    for segment in class_name_segments(name) {
-        let Some(first_character) = segment.chars().next() else {
-            return Err("Separate namespaces with :: or /, without empty parts.");
-        };
-        if !first_character.is_ascii_alphabetic() {
-            return Err("Each part of the name must start with a letter.");
-        }
-        if !segment
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_')
-        {
-            return Err("Use only letters, numbers and underscores, with :: or / for namespaces.");
-        }
-    }
-    Ok(())
-}
-
-/// Checks a Ruby method-style name such as a controller action or an attribute.
-fn is_method_name(name: &str) -> bool {
-    let mut characters = name.chars();
-    let starts_validly = characters
-        .next()
-        .is_some_and(|character| character.is_ascii_lowercase() || character == '_');
-    starts_validly
-        && characters.all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
-        })
-}
-
-fn parse_actions(text: &str) -> Result<Vec<String>, &'static str> {
-    let mut actions: Vec<String> = Vec::new();
-    for action in text
-        .split(|character: char| character.is_whitespace() || character == ',')
-        .filter(|action| !action.is_empty())
-    {
-        if !is_method_name(action) {
-            return Err("Actions must be lowercase method names, like index or show_all.");
-        }
-        if !actions.iter().any(|existing| existing == action) {
-            actions.push(action.to_string());
-        }
-    }
-    Ok(actions)
-}
-
-fn underscore(word: &str) -> String {
-    let characters: Vec<char> = word.chars().collect();
-    let mut result = String::with_capacity(word.len() + 4);
-    for (index, &character) in characters.iter().enumerate() {
-        if character.is_ascii_uppercase() {
-            let previous = index.checked_sub(1).and_then(|index| characters.get(index));
-            let next = characters.get(index + 1);
-            let starts_word = match previous {
-                Some(previous) if previous.is_ascii_lowercase() || previous.is_ascii_digit() => {
-                    true
-                }
-                // The last capital of an acronym starts a new word: "HTTPRequests" -> "http_requests".
-                Some(previous) if previous.is_ascii_uppercase() => {
-                    next.is_some_and(|next| next.is_ascii_lowercase())
-                }
-                _ => false,
-            };
-            if starts_word && !result.ends_with('_') {
-                result.push('_');
-            }
-            result.push(character.to_ascii_lowercase());
-        } else {
-            result.push(character);
-        }
-    }
-    result
-}
-
-/// Turns a class name like `Admin::UserProfile` into the relative file path
-/// Rails uses for it, `admin/user_profile`, with `suffix` appended to the file name.
-fn class_file_path(directory: &str, name: &str, suffix: &str) -> PathBuf {
-    let segments: Vec<String> = class_name_segments(name)
-        .into_iter()
-        .map(underscore)
-        .collect();
-    let mut path = PathBuf::from(directory);
-    if let Some((last, namespaces)) = segments.split_last() {
-        path.extend(namespaces);
-        path.push(format!("{last}{suffix}"));
-    }
-    path
-}
-
-/// Opens a generator wizard for the first open folder that is a Rails
+/// Opens a dialog for the first open folder that is a Rails
 /// application, or explains why it can't.
-fn toggle_generator_wizard<V: ModalView>(
+fn toggle_dialog<V: ModalView>(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -687,64 +558,6 @@ fn with_rails_project_root(
             .log_err();
     })
     .detach();
-}
-
-/// Runs `bin/rails generate …` in the project's terminal and, once it
-/// succeeds, opens `file_to_open` if the generator actually created it.
-fn run_generator(
-    workspace: WeakEntity<Workspace>,
-    project_root: &Path,
-    label: String,
-    arguments: &[String],
-    file_to_open: Option<PathBuf>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Result<()> {
-    let command = run_in_terminal(
-        &workspace,
-        "bin/rails",
-        arguments,
-        project_root.to_path_buf(),
-        label,
-        window,
-        cx,
-    )?;
-
-    window
-        .spawn(cx, async move |cx| {
-            if let Err(error) = command.await {
-                workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.show_error(format!("{error:#}"), cx)
-                    })
-                    .log_err();
-                return;
-            }
-            let Some(path) = file_to_open else {
-                return;
-            };
-            let Some(fs) = workspace
-                .read_with(cx, |workspace, _| workspace.app_state().fs.clone())
-                .log_err()
-            else {
-                return;
-            };
-            // Rails can name the file differently than predicted (for example by
-            // singularizing a model name), and opening a missing path would create it.
-            if !matches!(fs.metadata(&path).await, Ok(Some(_))) {
-                return;
-            }
-            workspace
-                .update_in(cx, |workspace, window, cx| {
-                    workspace
-                        .open_abs_path(path, OpenOptions::default(), window, cx)
-                        .detach_and_log_err(cx);
-                })
-                .log_err();
-        })
-        .detach();
-
-    Ok(())
 }
 
 fn parse_extra_arguments(text: &str) -> Result<Vec<String>, &'static str> {

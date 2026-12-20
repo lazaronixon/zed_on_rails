@@ -1,5 +1,9 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use anyhow::{Context as _, Result};
 use fs::Fs;
 use futures::StreamExt as _;
 use gpui::{
@@ -11,7 +15,11 @@ use ui::{ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
-use crate::{Database, run_rails_command, with_rails_project_root};
+use crate::{
+    Database,
+    generator_form::{GeneratorForm, parse_generator_help},
+    run_rails_command, with_rails_project_root,
+};
 
 /// The migration tasks that take a `VERSION`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,11 +63,19 @@ pub fn parse_migration_file_name(file_name: &str) -> Option<Migration> {
     })
 }
 
-/// One choice in a [`CommandPicker`]: picking it runs `bin/rails` with `arguments`.
+/// One choice in a [`CommandPicker`].
 struct CommandChoice {
     label: String,
     detail: String,
-    arguments: Vec<String>,
+    run: ChoiceRun,
+}
+
+/// What picking a [`CommandChoice`] does.
+enum ChoiceRun {
+    /// Runs `bin/rails` with these arguments.
+    RailsCommand(Vec<String>),
+    /// Opens the form for this generator, built from its `--help`.
+    OpenGeneratorForm(String),
 }
 
 /// Lists the project's migrations and runs `db:migrate:up` or `db:migrate:down`
@@ -81,10 +97,10 @@ pub(crate) fn toggle_migration_picker(
                 let choices = migrations
                     .into_iter()
                     .map(|migration| CommandChoice {
-                        arguments: vec![
+                        run: ChoiceRun::RailsCommand(vec![
                             direction.task().to_string(),
                             format!("VERSION={}", migration.version),
-                        ],
+                        ]),
                         label: migration.name,
                         detail: migration.version,
                     })
@@ -144,7 +160,10 @@ pub(crate) fn toggle_rollback_picker(
                     .map(|(index, migration)| {
                         let step = index + 1;
                         CommandChoice {
-                            arguments: vec!["db:rollback".to_string(), format!("STEP={step}")],
+                            run: ChoiceRun::RailsCommand(vec![
+                                "db:rollback".to_string(),
+                                format!("STEP={step}"),
+                            ]),
                             label: migration.name,
                             detail: format!("STEP={step}"),
                         }
@@ -225,10 +244,10 @@ pub(crate) fn toggle_database_system_picker(
         .map(|database| CommandChoice {
             label: database.label().to_string(),
             detail: database.flag_value().to_string(),
-            arguments: vec![
+            run: ChoiceRun::RailsCommand(vec![
                 "db:system:change".to_string(),
                 format!("--to={}", database.flag_value()),
-            ],
+            ]),
         })
         .collect();
     toggle_command_picker(
@@ -253,7 +272,7 @@ pub(crate) fn toggle_notes_picker(
             .map(|annotation| CommandChoice {
                 label: annotation.to_string(),
                 detail: "rails notes --annotations".to_string(),
-                arguments: notes_arguments(annotation),
+                run: ChoiceRun::RailsCommand(notes_arguments(annotation)),
             })
             .collect();
         let workspace_handle = cx.weak_entity();
@@ -261,11 +280,11 @@ pub(crate) fn toggle_notes_picker(
             CommandPicker::new(
                 "Pick an annotation or type tags, such as HACK REVIEW… (rails notes)",
                 choices,
-                Some(|tags: &str| CommandChoice {
+                Some(Box::new(|tags: &str| CommandChoice {
                     label: tags.to_string(),
                     detail: "rails notes --annotations".to_string(),
-                    arguments: notes_arguments(tags),
-                }),
+                    run: ChoiceRun::RailsCommand(notes_arguments(tags)),
+                })),
                 workspace_handle,
                 window,
                 cx,
@@ -293,11 +312,11 @@ pub(crate) fn toggle_run_code_picker(
             CommandPicker::new(
                 "Type Ruby code to run… (rails runner)",
                 Vec::new(),
-                Some(|code: &str| CommandChoice {
+                Some(Box::new(|code: &str| CommandChoice {
                     label: code.to_string(),
                     detail: "rails runner".to_string(),
-                    arguments: vec!["runner".to_string(), code.to_string()],
-                }),
+                    run: ChoiceRun::RailsCommand(vec!["runner".to_string(), code.to_string()]),
+                })),
                 workspace_handle,
                 window,
                 cx,
@@ -343,7 +362,7 @@ pub(crate) fn toggle_run_script_picker(
                 let choices = scripts
                     .into_iter()
                     .map(|script| CommandChoice {
-                        arguments: vec!["runner".to_string(), script.clone()],
+                        run: ChoiceRun::RailsCommand(vec!["runner".to_string(), script.clone()]),
                         label: script,
                         detail: "rails runner".to_string(),
                     })
@@ -373,6 +392,160 @@ pub(crate) fn toggle_run_script_picker(
     );
 }
 
+/// One generator listed by `rails generate`.
+#[derive(Debug, PartialEq)]
+pub struct Generator {
+    pub name: String,
+    /// The heading it is listed under, such as `Rails` or `ActiveRecord`.
+    pub group: String,
+}
+
+/// Reads the generators from the output of `rails generate`, which lists them
+/// under unindented `Group:` headings after "Please choose a generator below.".
+pub fn parse_generators(output: &str) -> Vec<Generator> {
+    let mut generators = Vec::new();
+    let mut group = None;
+    let lines = output
+        .lines()
+        .skip_while(|line| !line.starts_with("Please choose a generator"))
+        .skip(1);
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            group = line.strip_suffix(':').map(str::to_string);
+        } else if let Some(group) = &group {
+            generators.push(Generator {
+                name: line.trim().to_string(),
+                group: group.clone(),
+            });
+        }
+    }
+    generators
+}
+
+/// Lists the generators the project's `rails generate` reports. Picking one
+/// opens a form built from its `--help`.
+pub(crate) fn toggle_generate_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        |workspace, project_root, window, cx| {
+            let output = rails_output(workspace, project_root, vec!["generate".to_string()], cx);
+            cx.spawn_in(window, async move |workspace, cx| {
+                let output = output.await;
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let generators = match output {
+                            Ok(output) => parse_generators(&output),
+                            Err(error) => {
+                                workspace.show_error(format!("{error:#}"), cx);
+                                return;
+                            }
+                        };
+                        if generators.is_empty() {
+                            workspace.show_error(
+                                "`rails generate` listed no generators.".to_string(),
+                                cx,
+                            );
+                            return;
+                        }
+                        let choices = generators
+                            .into_iter()
+                            .map(|generator| CommandChoice {
+                                run: ChoiceRun::OpenGeneratorForm(generator.name.clone()),
+                                label: generator.name,
+                                detail: generator.group,
+                            })
+                            .collect();
+                        toggle_command_picker(workspace, "Generate…", choices, window, cx);
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
+/// Opens a form for a generator, built from what its `--help` says it takes.
+pub(crate) fn toggle_generator_form(
+    workspace: &mut Workspace,
+    generator: impl Into<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let generator = generator.into();
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let output = rails_output(
+                workspace,
+                project_root,
+                vec![
+                    "generate".to_string(),
+                    generator.clone(),
+                    "--help".to_string(),
+                ],
+                cx,
+            );
+            cx.spawn_in(window, async move |workspace, cx| {
+                let output = output.await;
+                workspace
+                    .update_in(cx, |workspace, window, cx| match output {
+                        Ok(output) => {
+                            let help = parse_generator_help(&generator, &output);
+                            let workspace_handle = cx.weak_entity();
+                            workspace.toggle_modal(window, cx, |window, cx| {
+                                GeneratorForm::new(workspace_handle, generator, help, window, cx)
+                            });
+                        }
+                        Err(error) => workspace.show_error(format!("{error:#}"), cx),
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
+/// Runs `bin/rails` with `arguments` in the background, with the project's
+/// shell environment, and returns what it printed.
+fn rails_output(
+    workspace: &Workspace,
+    project_root: PathBuf,
+    arguments: Vec<String>,
+    cx: &mut App,
+) -> Task<Result<String>> {
+    let environment = workspace
+        .project()
+        .read(cx)
+        .environment()
+        .clone()
+        .update(cx, |environment, cx| {
+            environment.directory_environment(project_root.as_path().into(), cx)
+        });
+    cx.background_spawn(async move {
+        let environment = environment.await.unwrap_or_default();
+        let command = format!("rails {}", arguments.join(" "));
+        let output = util::command::new_command(project_root.join("bin/rails"))
+            .args(&arguments)
+            .envs(environment)
+            .current_dir(&project_root)
+            .output()
+            .await
+            .with_context(|| format!("Failed to run `{command}`"))?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
+
 fn toggle_command_picker(
     workspace: &mut Workspace,
     placeholder: &'static str,
@@ -386,15 +559,17 @@ fn toggle_command_picker(
     });
 }
 
+type TypedChoiceFor = Box<dyn Fn(&str) -> CommandChoice>;
+
 struct CommandPicker {
     picker: Entity<Picker<CommandPickerDelegate>>,
 }
 
 impl CommandPicker {
     fn new(
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
         choices: Vec<CommandChoice>,
-        typed_choice_for: Option<fn(&str) -> CommandChoice>,
+        typed_choice_for: Option<TypedChoiceFor>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -402,7 +577,7 @@ impl CommandPicker {
         let delegate = CommandPickerDelegate {
             command_picker: cx.weak_entity(),
             workspace,
-            placeholder,
+            placeholder: placeholder.into(),
             matches: (0..choices.len()).collect(),
             choices,
             typed_choice_for,
@@ -433,12 +608,12 @@ impl ModalView for CommandPicker {}
 struct CommandPickerDelegate {
     command_picker: WeakEntity<CommandPicker>,
     workspace: WeakEntity<Workspace>,
-    placeholder: &'static str,
+    placeholder: SharedString,
     choices: Vec<CommandChoice>,
     /// Indices into `choices` that match the query.
     matches: Vec<usize>,
     /// Builds a choice from the typed query, listed after the matches.
-    typed_choice_for: Option<fn(&str) -> CommandChoice>,
+    typed_choice_for: Option<TypedChoiceFor>,
     typed_choice: Option<CommandChoice>,
     selected_index: usize,
 }
@@ -461,7 +636,7 @@ impl PickerDelegate for CommandPickerDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        self.placeholder.into()
+        self.placeholder.as_ref().into()
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
@@ -505,6 +680,7 @@ impl PickerDelegate for CommandPickerDelegate {
             .collect();
         self.typed_choice = self
             .typed_choice_for
+            .as_ref()
             .filter(|_| !typed.is_empty())
             .map(|typed_choice_for| typed_choice_for(typed));
         self.selected_index = 0;
@@ -515,13 +691,30 @@ impl PickerDelegate for CommandPickerDelegate {
         let Some(choice) = self.choice_at(self.selected_index) else {
             return;
         };
-        let arguments = choice.arguments.clone();
-        self.dismissed(window, cx);
-        self.workspace
-            .update(cx, |workspace, cx| {
-                run_rails_command(workspace, arguments, window, cx)
-            })
-            .log_err();
+        match &choice.run {
+            ChoiceRun::RailsCommand(arguments) => {
+                let arguments = arguments.clone();
+                self.dismissed(window, cx);
+                self.workspace
+                    .update(cx, |workspace, cx| {
+                        run_rails_command(workspace, arguments, window, cx)
+                    })
+                    .log_err();
+            }
+            ChoiceRun::OpenGeneratorForm(generator) => {
+                let generator = generator.clone();
+                let workspace = self.workspace.clone();
+                self.dismissed(window, cx);
+                // Deferred so this picker is closed before the next one opens.
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            toggle_generator_form(workspace, generator, window, cx)
+                        })
+                        .log_err();
+                });
+            }
+        }
     }
 
     fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -577,6 +770,29 @@ mod tests {
         );
         assert_eq!(parse_migration_file_name("_create_users.rb"), None);
         assert_eq!(parse_migration_file_name(".keep"), None);
+    }
+
+    #[test]
+    fn test_parse_generators() {
+        let help = "Usage:\n  bin/rails generate GENERATOR [args] [options]\n\nGeneral options:\n  -h, [--help]     # Print generator's options and usage\n\nPlease choose a generator below.\n\nRails:\n  controller\n  model\n\nActiveRecord:\n  active_record:multi_db\n";
+        assert_eq!(
+            parse_generators(help),
+            [
+                Generator {
+                    name: "controller".to_string(),
+                    group: "Rails".to_string(),
+                },
+                Generator {
+                    name: "model".to_string(),
+                    group: "Rails".to_string(),
+                },
+                Generator {
+                    name: "active_record:multi_db".to_string(),
+                    group: "ActiveRecord".to_string(),
+                },
+            ]
+        );
+        assert_eq!(parse_generators("Usage:\n  -h, [--help]\n"), []);
     }
 
     #[test]

@@ -299,17 +299,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             name: "Rails".into(),
             disabled: false,
             items: vec![
-                MenuItem::submenu(Menu::new("Generate").items([
-                    MenuItem::action("Controller…", zed_actions::rails::GenerateController),
-                    MenuItem::action("Model…", zed_actions::rails::GenerateModel),
-                    MenuItem::action("Resource…", zed_actions::rails::GenerateResource),
-                    MenuItem::action("Scaffold…", zed_actions::rails::GenerateScaffold),
-                    MenuItem::separator(),
-                    MenuItem::action(
-                        "Authentication…",
-                        zed_actions::rails::GenerateAuthentication,
-                    ),
-                ])),
+                MenuItem::action("Generate…", zed_actions::rails::Generate),
                 MenuItem::submenu(Menu::new("Interact").items([
                     MenuItem::action("Console", zed_actions::rails::Console),
                     MenuItem::action("DB Console", zed_actions::rails::DatabaseConsole),

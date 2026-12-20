@@ -1,23 +1,24 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use fs::Fs;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PathPromptOptions,
-    Render, Task, TaskExt as _, WeakEntity, Window,
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    PathPromptOptions, Render, ScrollHandle, Task, TaskExt as _, WeakEntity, Window,
 };
 use settings::{DefaultOpenBehavior, Settings as _};
-use ui::{
-    Checkbox, KeyBinding, Modal, ModalFooter, ModalHeader, Section, SwitchField, ToggleButtonGroup,
-    ToggleButtonGroupStyle, ToggleButtonSimple, prelude::*,
-};
+use ui::{KeyBinding, Modal, ModalFooter, ModalHeader, Section, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, OpenMode, Workspace, WorkspaceSettings};
 
-use crate::{parse_extra_arguments, run_in_terminal};
+use crate::{
+    parse_extra_arguments, run_in_terminal,
+    settings_layout::{self, DropdownEntry},
+};
 
 /// Names that `rails new` refuses to generate an application for.
 const RESERVED_APP_NAMES: &[&str] = &["application", "destroy", "plugin", "runner", "test"];
@@ -333,55 +334,20 @@ async fn check_destination(fs: &dyn Fs, destination: &Destination) -> Result<()>
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WizardStep {
-    Project,
-    Stack,
-    Options,
-}
-
-impl WizardStep {
-    const COUNT: usize = 3;
-
-    fn number(self) -> usize {
-        match self {
-            Self::Project => 1,
-            Self::Stack => 2,
-            Self::Options => 3,
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Project => "Name and location",
-            Self::Stack => "Stack",
-            Self::Options => "Options and review",
-        }
-    }
-
-    fn previous(self) -> Option<Self> {
-        match self {
-            Self::Project => None,
-            Self::Stack => Some(Self::Project),
-            Self::Options => Some(Self::Stack),
-        }
-    }
-}
-
-pub(crate) struct NewProjectWizard {
+pub(crate) struct NewProjectDialog {
     workspace: WeakEntity<Workspace>,
     fs: Arc<dyn Fs>,
     focus_handle: FocusHandle,
-    step: WizardStep,
     name_input: Entity<InputField>,
     location_input: Entity<InputField>,
     extra_arguments_input: Entity<InputField>,
     options: RailsNewOptions,
     error: Option<SharedString>,
     pending_validation: Option<Task<()>>,
+    scroll_handle: ScrollHandle,
 }
 
-impl NewProjectWizard {
+impl NewProjectDialog {
     pub(crate) fn toggle(
         workspace: &mut Workspace,
         window: &mut Window,
@@ -423,13 +389,13 @@ impl NewProjectWizard {
             workspace,
             fs,
             focus_handle: cx.focus_handle(),
-            step: WizardStep::Project,
             name_input,
             location_input,
             extra_arguments_input,
             options: RailsNewOptions::default(),
             error: None,
             pending_validation: None,
+            scroll_handle: ScrollHandle::new(),
         }
     }
 
@@ -451,42 +417,15 @@ impl NewProjectWizard {
         cx.notify();
     }
 
-    fn set_step(&mut self, step: WizardStep, window: &mut Window, cx: &mut Context<Self>) {
-        self.step = step;
-        self.error = None;
-        let focus_handle = self.focus_handle(cx);
-        window.focus(&focus_handle, cx);
-        cx.notify();
-    }
-
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        self.go_forward(window, cx);
+        self.create(window, cx);
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(DismissEvent);
     }
 
-    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(previous) = self.step.previous() {
-            self.set_step(previous, window, cx);
-        }
-    }
-
-    fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_validation.is_some() {
-            return;
-        }
-        match self.step {
-            WizardStep::Project => self.validate_then(window, cx, |this, _, window, cx| {
-                this.set_step(WizardStep::Stack, window, cx)
-            }),
-            WizardStep::Stack => self.set_step(WizardStep::Options, window, cx),
-            WizardStep::Options => self.create(window, cx),
-        }
-    }
-
-    /// Checks the destination on disk before continuing, because the wizard
+    /// Checks the destination on disk before continuing, because the dialog
     /// may stay open while the file system changes underneath it.
     fn validate_then(
         &mut self,
@@ -497,9 +436,6 @@ impl NewProjectWizard {
         let destination = match self.destination(cx) {
             Ok(destination) => destination,
             Err(error) => {
-                if self.step != WizardStep::Project {
-                    self.set_step(WizardStep::Project, window, cx);
-                }
                 self.set_error(error, cx);
                 return;
             }
@@ -512,12 +448,7 @@ impl NewProjectWizard {
                 this.pending_validation = None;
                 match result {
                     Ok(()) => on_valid(this, destination, window, cx),
-                    Err(error) => {
-                        if this.step != WizardStep::Project {
-                            this.set_step(WizardStep::Project, window, cx);
-                        }
-                        this.set_error(error.to_string(), cx);
-                    }
+                    Err(error) => this.set_error(error.to_string(), cx),
                 }
             })
             .log_err();
@@ -526,6 +457,9 @@ impl NewProjectWizard {
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_validation.is_some() {
+            return;
+        }
         let extra_arguments =
             match parse_extra_arguments(&self.extra_arguments_input.read(cx).text(cx)) {
                 Ok(arguments) => arguments,
@@ -576,62 +510,67 @@ impl NewProjectWizard {
         .detach();
     }
 
-    fn render_choice_group<T, const COLS: usize>(
+    #[allow(clippy::too_many_arguments)]
+    fn render_choice_row<T, const COLS: usize>(
         &self,
-        group_name: &'static str,
+        title: &'static str,
+        description: &'static str,
         choices: [T; COLS],
         selected: T,
         label: fn(T) -> &'static str,
         apply: fn(&mut RailsNewOptions, T),
-        cx: &Context<Self>,
-    ) -> impl IntoElement
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement
     where
         T: Copy + PartialEq + 'static,
     {
         let this = cx.weak_entity();
-        let selected_index = choices
-            .iter()
-            .position(|choice| *choice == selected)
-            .unwrap_or_default();
-        let buttons = choices.map(|choice| {
-            let this = this.clone();
-            ToggleButtonSimple::new(label(choice), move |_, _, cx| {
-                this.update(cx, |this, cx| {
-                    apply(&mut this.options, choice);
-                    cx.notify();
-                })
-                .log_err();
+        let entries = choices
+            .into_iter()
+            .map(|choice| {
+                let this = this.clone();
+                DropdownEntry {
+                    label: label(choice).into(),
+                    on_select: Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            apply(&mut this.options, choice);
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                }
             })
-            .selected(choice == selected)
-        });
-
-        v_flex()
-            .gap_1()
-            .child(Label::new(group_name).size(LabelSize::Small))
-            .child(
-                ToggleButtonGroup::single_row(group_name, buttons)
-                    .style(ToggleButtonGroupStyle::Outlined)
-                    .label_size(LabelSize::Small)
-                    .selected_index(selected_index)
-                    .full_width(),
-            )
+            .collect();
+        let dropdown = settings_layout::dropdown(
+            &format!("rails-new-{title}"),
+            label(selected),
+            entries,
+            window,
+            cx,
+        );
+        settings_layout::row(title, Some(description.into()), dropdown)
     }
 
-    fn render_skip_option(&self, option: SkipOption, cx: &Context<Self>) -> impl IntoElement {
+    fn render_skip_option(&self, option: SkipOption, cx: &Context<Self>) -> AnyElement {
         let this = cx.weak_entity();
-        Checkbox::new(option.flag(), self.options.skipped.contains(&option).into())
-            .label(option.label())
-            .label_size(LabelSize::Small)
-            .on_click(move |state, _, cx| {
-                this.update(cx, |this, cx| {
-                    this.options.set_skipped(option, state.selected());
-                    cx.notify();
-                })
-                .log_err();
-            })
+        settings_layout::row(
+            option.label(),
+            None,
+            Switch::new(option.flag(), self.options.skipped.contains(&option).into()).on_click(
+                move |state, _, cx| {
+                    let skipped = *state == ToggleState::Selected;
+                    this.update(cx, |this, cx| {
+                        this.options.set_skipped(option, skipped);
+                        cx.notify();
+                    })
+                    .log_err();
+                },
+            ),
+        )
     }
 
-    fn render_project_step(&self, cx: &Context<Self>) -> Section {
+    fn render_project_section(&self, cx: &Context<Self>) -> Section {
         let destination_hint = match self.destination(cx) {
             Ok(destination) => format!(
                 "The project will be created in {}",
@@ -641,6 +580,7 @@ impl NewProjectWizard {
         };
 
         Section::new()
+            .child(settings_layout::section_header("Project", cx))
             .child(self.name_input.clone())
             .child(
                 h_flex()
@@ -663,96 +603,94 @@ impl NewProjectWizard {
             )
     }
 
-    fn render_stack_step(&self, cx: &Context<Self>) -> Section {
+    fn render_stack_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Section {
         let this = cx.weak_entity();
-        Section::new()
-            .child(SwitchField::new(
-                "api-only",
-                Some("API only"),
-                Some(
-                    "Generate a slimmed-down app for API backends, without views or assets.".into(),
-                ),
-                self.options.api_only,
-                move |state, _, cx| {
-                    this.update(cx, |this, cx| {
-                        this.options.api_only = state.selected();
-                        cx.notify();
-                    })
-                    .log_err();
-                },
-            ))
-            .child(self.render_choice_group(
-                "Database",
-                Database::ALL,
-                self.options.database,
-                Database::label,
-                |options, database| options.database = database,
+        let mut rows = vec![settings_layout::row(
+            "API only",
+            Some("A slimmed-down app for API backends, without views or assets.".into()),
+            Switch::new("api-only", self.options.api_only.into()).on_click(move |state, _, cx| {
+                let api_only = *state == ToggleState::Selected;
+                this.update(cx, |this, cx| {
+                    this.options.api_only = api_only;
+                    cx.notify();
+                })
+                .log_err();
+            }),
+        )];
+        rows.push(self.render_choice_row(
+            "Database",
+            "The database the app is configured for.",
+            Database::ALL,
+            self.options.database,
+            Database::label,
+            |options, database| options.database = database,
+            window,
+            cx,
+        ));
+        if !self.options.api_only {
+            rows.push(self.render_choice_row(
+                "JavaScript",
+                "How JavaScript is bundled.",
+                JavaScriptBundler::ALL,
+                self.options.javascript,
+                JavaScriptBundler::label,
+                |options, javascript| options.javascript = javascript,
+                window,
                 cx,
-            ))
-            .when(!self.options.api_only, |section| {
-                section
-                    .child(self.render_choice_group(
-                        "JavaScript",
-                        JavaScriptBundler::ALL,
-                        self.options.javascript,
-                        JavaScriptBundler::label,
-                        |options, javascript| options.javascript = javascript,
-                        cx,
-                    ))
-                    .child(self.render_choice_group(
-                        "CSS",
-                        CssFramework::ALL,
-                        self.options.css,
-                        CssFramework::label,
-                        |options, css| options.css = css,
-                        cx,
-                    ))
-            })
+            ));
+            rows.push(self.render_choice_row(
+                "CSS",
+                "The CSS framework or processor.",
+                CssFramework::ALL,
+                self.options.css,
+                CssFramework::label,
+                |options, css| options.css = css,
+                window,
+                cx,
+            ));
+        }
+        Section::new().child(settings_layout::group("Stack", rows, cx))
     }
 
-    fn render_options_step(&self, cx: &Context<Self>) -> Section {
+    fn render_options_section(&self, cx: &Context<Self>) -> Section {
+        let skip_rows = |options: [SkipOption; 8]| {
+            options
+                .into_iter()
+                .map(|option| self.render_skip_option(option, cx))
+                .collect::<Vec<_>>()
+        };
         Section::new()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap_4()
-                    .child(
-                        v_flex().flex_1().gap_1().children(
-                            SkipOption::TOOLING
-                                .into_iter()
-                                .map(|option| self.render_skip_option(option, cx)),
-                        ),
-                    )
-                    .child(
-                        v_flex().flex_1().gap_1().children(
-                            SkipOption::FRAMEWORKS
-                                .into_iter()
-                                .map(|option| self.render_skip_option(option, cx)),
-                        ),
-                    ),
-            )
+            .child(settings_layout::group(
+                "Tooling",
+                skip_rows(SkipOption::TOOLING),
+                cx,
+            ))
+            .child(settings_layout::group(
+                "Frameworks",
+                skip_rows(SkipOption::FRAMEWORKS),
+                cx,
+            ))
+            .child(settings_layout::section_header("Advanced", cx))
             .child(self.extra_arguments_input.clone())
     }
 
+    /// The footer shows any error, so it stays in view wherever the dialog is scrolled.
     fn render_footer(&self, cx: &Context<Self>) -> ModalFooter {
-        let is_last_step = self.step == WizardStep::Options;
-        let forward_label = if is_last_step { "Create" } else { "Next" };
-
         ModalFooter::new()
-            .start_slot::<Button>(self.step.previous().map(|_| {
-                Button::new("back", "Back")
-                    .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx)))
-            }))
+            .start_slot::<Label>(
+                self.error
+                    .clone()
+                    .map(|error| Label::new(error).size(LabelSize::Small).color(Color::Error)),
+            )
             .end_slot(
-                Button::new("forward", forward_label)
+                Button::new("create", "Create")
                     .style(ButtonStyle::Filled)
                     .disabled(self.pending_validation.is_some())
                     .key_binding(
                         KeyBinding::for_action_in(&menu::Confirm, &self.focus_handle, cx)
                             .size(rems_from_px(12_f32)),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.go_forward(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
             )
     }
 }
@@ -812,51 +750,37 @@ fn run_rails_new(
     Ok(())
 }
 
-impl EventEmitter<DismissEvent> for NewProjectWizard {}
+impl EventEmitter<DismissEvent> for NewProjectDialog {}
 
-impl ModalView for NewProjectWizard {}
+impl ModalView for NewProjectDialog {}
 
-impl Focusable for NewProjectWizard {
+impl Focusable for NewProjectDialog {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        match self.step {
-            WizardStep::Project => self.name_input.read(cx).focus_handle(cx),
-            WizardStep::Stack | WizardStep::Options => self.focus_handle.clone(),
-        }
+        self.name_input.read(cx).focus_handle(cx)
     }
 }
 
-impl Render for NewProjectWizard {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let section = match self.step {
-            WizardStep::Project => self.render_project_step(cx),
-            WizardStep::Stack => self.render_stack_step(cx),
-            WizardStep::Options => self.render_options_step(cx),
-        }
-        .when_some(self.error.clone(), |section, error| {
-            section.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
-        });
-
+impl Render for NewProjectDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .key_context("RailsNewProjectWizard")
+            .key_context("RailsNewProjectDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .elevation_3(cx)
-            .w(rems(38.))
+            .w(rems(40.))
+            .max_h(rems(44.))
             .child(
-                Modal::new("rails-new-project", None)
+                Modal::new("rails-new-project", Some(self.scroll_handle.clone()))
                     .header(
                         ModalHeader::new()
                             .headline("New Project")
-                            .description(format!(
-                                "Step {} of {}: {}",
-                                self.step.number(),
-                                WizardStep::COUNT,
-                                self.step.title()
-                            ))
+                            .description("Creates a Rails application with rails new.")
                             .show_dismiss_button(true),
                     )
-                    .section(section)
+                    .section(self.render_project_section(cx))
+                    .section(self.render_stack_section(window, cx))
+                    .section(self.render_options_section(cx))
                     .footer(self.render_footer(cx)),
             )
     }
