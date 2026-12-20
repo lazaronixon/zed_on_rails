@@ -402,6 +402,59 @@ pub mod rails {
             Console,
             /// Opens `rails dbconsole` for the current Rails project in a new terminal tab.
             DatabaseConsole,
+            /// Asks for Ruby code and runs it with `rails runner` in the current Rails project.
+            RunCode,
+            /// Picks a script in `script/` and runs it with `rails runner` in the current Rails project.
+            RunScript,
+            /// Runs `rails boot`, which loads the current Rails project and exits, to check that it starts.
+            Boot,
+            /// Opens a form for `rails routes` options (controller, search, expanded) and lists
+            /// the current Rails project's routes.
+            Routes,
+            /// Shows the versions and environment of the current Rails project with `rails about`.
+            About,
+            /// Lists the current Rails project's initializers in the order they run, with
+            /// `rails initializers`.
+            Initializers,
+            /// Lists the current Rails project's Rack middleware stack with `rails middleware`.
+            Middleware,
+            /// Shows code statistics (lines, classes, methods, test ratio) for the current Rails
+            /// project with `rails stats`.
+            Stats,
+            /// Lists every time zone Rails knows, with `rails time:zones:all`.
+            TimeZones,
+            /// Compiles the current Rails project's assets with `rails assets:precompile`.
+            AssetsPrecompile,
+            /// Removes old compiled assets with `rails assets:clean`.
+            AssetsClean,
+            /// Lists the TODO, FIXME and OPTIMIZE comments in the current Rails project with
+            /// `rails notes`.
+            Notes,
+            /// Picks annotation tags and lists those comments with `rails notes --annotations`.
+            NotesByAnnotation,
+            /// Clears the cache, sockets and screenshots in `tmp/` with `rails tmp:clear`.
+            TmpClear,
+            /// Clears `tmp/cache` with `rails tmp:cache:clear`.
+            TmpCacheClear,
+            /// Clears `tmp/sockets` with `rails tmp:sockets:clear`.
+            TmpSocketsClear,
+            /// Clears `tmp/screenshots` with `rails tmp:screenshots:clear`.
+            TmpScreenshotsClear,
+            /// Creates the `tmp/` directories for cache, sockets and pids with `rails tmp:create`.
+            TmpCreate,
+            /// Generates a random secret key with `rails secret`.
+            Secret,
+            /// Opens the current Rails project's encrypted credentials in `$EDITOR` with
+            /// `rails credentials:edit`.
+            CredentialsEdit,
+            /// Prints the current Rails project's decrypted credentials with `rails credentials:show`.
+            CredentialsShow,
+            /// Removes all compiled assets with `rails assets:clobber`.
+            AssetsClobber,
+            /// Lists the assets available in the asset paths with `rails assets:reveal`.
+            AssetsReveal,
+            /// Lists the full paths of the available assets with `rails assets:reveal:full`.
+            AssetsRevealFull,
             /// Runs the current Rails project's whole test suite with `rails test`, or `rspec` in RSpec projects.
             RunAllTests,
             /// Runs `rails db:create` in the current Rails project.
@@ -428,6 +481,9 @@ pub mod rails {
             DatabaseMigrateDown,
             /// Runs `rails db:rollback` in the current Rails project.
             DatabaseRollback,
+            /// Asks how far back to go and runs `rails db:rollback STEP=n` in the
+            /// current Rails project.
+            DatabaseRollbackSteps,
             /// Runs `rails db:migrate:redo` in the current Rails project.
             DatabaseMigrateRedo,
             /// Runs `rails db:migrate:status` in the current Rails project.

@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
+use fs::Fs;
 use futures::StreamExt as _;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
@@ -75,25 +76,8 @@ pub(crate) fn toggle_migration_picker(
         cx,
         move |workspace, project_root, window, cx| {
             let fs = workspace.app_state().fs.clone();
-            let migrate_directory = project_root.join("db/migrate");
             cx.spawn_in(window, async move |workspace, cx| {
-                let mut migrations = Vec::new();
-                if let Some(mut entries) = fs.read_dir(&migrate_directory).await.log_err() {
-                    while let Some(entry) = entries.next().await {
-                        let Some(path) = entry.log_err() else {
-                            continue;
-                        };
-                        if let Some(migration) = path
-                            .file_name()
-                            .and_then(|file_name| file_name.to_str())
-                            .and_then(parse_migration_file_name)
-                        {
-                            migrations.push(migration);
-                        }
-                    }
-                }
-                // Versions are timestamps, so the newest migrations come first.
-                migrations.sort_by(|left, right| right.version.cmp(&left.version));
+                let migrations = read_migrations(fs.as_ref(), &project_root).await;
                 let choices = migrations
                     .into_iter()
                     .map(|migration| CommandChoice {
@@ -130,6 +114,105 @@ pub(crate) fn toggle_migration_picker(
     );
 }
 
+/// Lists the migrations that have run, newest first, and runs `db:rollback`
+/// with the `STEP` that reverts back through the one the user picks.
+pub(crate) fn toggle_rollback_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let mut migrations = read_migrations(fs.as_ref(), &project_root).await;
+                let schema_version = fs
+                    .load(&project_root.join("db/schema.rb"))
+                    .await
+                    .ok()
+                    .and_then(|contents| parse_schema_version(&contents));
+                // Pending migrations are not counted by `STEP`, so leave them out.
+                if let Some(schema_version) = schema_version {
+                    migrations.retain(|migration| migration.version <= schema_version);
+                }
+                let choices = migrations
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, migration)| {
+                        let step = index + 1;
+                        CommandChoice {
+                            arguments: vec!["db:rollback".to_string(), format!("STEP={step}")],
+                            label: migration.name,
+                            detail: format!("STEP={step}"),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        if choices.is_empty() {
+                            workspace.show_error(
+                                "This project has no migrations to roll back.".to_string(),
+                                cx,
+                            );
+                            return;
+                        }
+                        toggle_command_picker(
+                            workspace,
+                            "Roll back through migration… (db:rollback STEP=n)",
+                            choices,
+                            window,
+                            cx,
+                        );
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
+/// Reads `db/migrate`, newest migration first.
+async fn read_migrations(fs: &dyn Fs, project_root: &Path) -> Vec<Migration> {
+    let mut migrations = Vec::new();
+    if let Some(mut entries) = fs
+        .read_dir(&project_root.join("db/migrate"))
+        .await
+        .log_err()
+    {
+        while let Some(entry) = entries.next().await {
+            let Some(path) = entry.log_err() else {
+                continue;
+            };
+            if let Some(migration) = path
+                .file_name()
+                .and_then(|file_name| file_name.to_str())
+                .and_then(parse_migration_file_name)
+            {
+                migrations.push(migration);
+            }
+        }
+    }
+    // Versions are timestamps of equal length, so comparing them as strings orders them by time.
+    migrations.sort_by(|left, right| right.version.cmp(&left.version));
+    migrations
+}
+
+/// Reads the version from `ActiveRecord::Schema[8.1].define(version: 2024_01_01_120000)`.
+pub fn parse_schema_version(schema: &str) -> Option<String> {
+    let after_key = &schema[schema.find("define(version:")? + "define(version:".len()..];
+    let version = after_key
+        .trim_start()
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || *character == '_')
+        .filter(|character| *character != '_')
+        .collect::<String>();
+    (!version.is_empty()).then_some(version)
+}
+
 /// Asks which database adapter to switch to and runs
 /// `db:system:change --to=<adapter>`.
 pub(crate) fn toggle_database_system_picker(
@@ -157,6 +240,139 @@ pub(crate) fn toggle_database_system_picker(
     );
 }
 
+/// Offers the annotations Rails looks for by default, or takes typed tags, and
+/// runs `rails notes --annotations` with them.
+pub(crate) fn toggle_notes_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(workspace, window, cx, |workspace, _, window, cx| {
+        let choices = ["TODO", "FIXME", "OPTIMIZE"]
+            .into_iter()
+            .map(|annotation| CommandChoice {
+                label: annotation.to_string(),
+                detail: "rails notes --annotations".to_string(),
+                arguments: notes_arguments(annotation),
+            })
+            .collect();
+        let workspace_handle = cx.weak_entity();
+        workspace.toggle_modal(window, cx, |window, cx| {
+            CommandPicker::new(
+                "Pick an annotation or type tags, such as HACK REVIEW… (rails notes)",
+                choices,
+                Some(|tags: &str| CommandChoice {
+                    label: tags.to_string(),
+                    detail: "rails notes --annotations".to_string(),
+                    arguments: notes_arguments(tags),
+                }),
+                workspace_handle,
+                window,
+                cx,
+            )
+        });
+    });
+}
+
+/// Arguments for `rails notes --annotations` with space-separated tags.
+pub fn notes_arguments(tags: &str) -> Vec<String> {
+    let mut arguments = vec!["notes".to_string(), "--annotations".to_string()];
+    arguments.extend(tags.split_whitespace().map(str::to_string));
+    arguments
+}
+
+/// Asks for Ruby code and runs it with `rails runner`.
+pub(crate) fn toggle_run_code_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(workspace, window, cx, |workspace, _, window, cx| {
+        let workspace_handle = cx.weak_entity();
+        workspace.toggle_modal(window, cx, |window, cx| {
+            CommandPicker::new(
+                "Type Ruby code to run… (rails runner)",
+                Vec::new(),
+                Some(|code: &str| CommandChoice {
+                    label: code.to_string(),
+                    detail: "rails runner".to_string(),
+                    arguments: vec!["runner".to_string(), code.to_string()],
+                }),
+                workspace_handle,
+                window,
+                cx,
+            )
+        });
+    });
+}
+
+/// Lists the Ruby files in `script/` and runs `rails runner` with the one the
+/// user picks.
+pub(crate) fn toggle_run_script_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let mut scripts = Vec::new();
+                let mut directories = vec![project_root.join("script")];
+                while let Some(directory) = directories.pop() {
+                    let Ok(mut entries) = fs.read_dir(&directory).await else {
+                        continue;
+                    };
+                    while let Some(entry) = entries.next().await {
+                        let Some(path) = entry.log_err() else {
+                            continue;
+                        };
+                        if fs.is_dir(&path).await {
+                            directories.push(path);
+                        } else if path.extension().is_some_and(|extension| extension == "rb")
+                            && let Ok(relative_path) = path.strip_prefix(&project_root)
+                        {
+                            scripts.push(relative_path.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                scripts.sort();
+                let choices = scripts
+                    .into_iter()
+                    .map(|script| CommandChoice {
+                        arguments: vec!["runner".to_string(), script.clone()],
+                        label: script,
+                        detail: "rails runner".to_string(),
+                    })
+                    .collect::<Vec<_>>();
+
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        if choices.is_empty() {
+                            workspace.show_error(
+                                "This project has no Ruby scripts in script/.".to_string(),
+                                cx,
+                            );
+                            return;
+                        }
+                        toggle_command_picker(
+                            workspace,
+                            "Choose a script to run… (rails runner)",
+                            choices,
+                            window,
+                            cx,
+                        );
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
 fn toggle_command_picker(
     workspace: &mut Workspace,
     placeholder: &'static str,
@@ -166,7 +382,7 @@ fn toggle_command_picker(
 ) {
     let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |window, cx| {
-        CommandPicker::new(placeholder, choices, workspace_handle, window, cx)
+        CommandPicker::new(placeholder, choices, None, workspace_handle, window, cx)
     });
 }
 
@@ -178,6 +394,7 @@ impl CommandPicker {
     fn new(
         placeholder: &'static str,
         choices: Vec<CommandChoice>,
+        typed_choice_for: Option<fn(&str) -> CommandChoice>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -188,6 +405,8 @@ impl CommandPicker {
             placeholder,
             matches: (0..choices.len()).collect(),
             choices,
+            typed_choice_for,
+            typed_choice: None,
             selected_index: 0,
         };
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
@@ -218,7 +437,20 @@ struct CommandPickerDelegate {
     choices: Vec<CommandChoice>,
     /// Indices into `choices` that match the query.
     matches: Vec<usize>,
+    /// Builds a choice from the typed query, listed after the matches.
+    typed_choice_for: Option<fn(&str) -> CommandChoice>,
+    typed_choice: Option<CommandChoice>,
     selected_index: usize,
+}
+
+impl CommandPickerDelegate {
+    fn choice_at(&self, index: usize) -> Option<&CommandChoice> {
+        match self.matches.get(index) {
+            Some(choice_index) => self.choices.get(*choice_index),
+            None if index == self.matches.len() => self.typed_choice.as_ref(),
+            None => None,
+        }
+    }
 }
 
 impl PickerDelegate for CommandPickerDelegate {
@@ -237,7 +469,7 @@ impl PickerDelegate for CommandPickerDelegate {
     }
 
     fn match_count(&self) -> usize {
-        self.matches.len()
+        self.matches.len() + usize::from(self.typed_choice.is_some())
     }
 
     fn selected_index(&self) -> usize {
@@ -259,7 +491,8 @@ impl PickerDelegate for CommandPickerDelegate {
         _window: &mut Window,
         _cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        let query = query.trim().to_lowercase();
+        let typed = query.trim();
+        let query = typed.to_lowercase();
         self.matches = self
             .choices
             .iter()
@@ -270,16 +503,16 @@ impl PickerDelegate for CommandPickerDelegate {
             })
             .map(|(index, _)| index)
             .collect();
+        self.typed_choice = self
+            .typed_choice_for
+            .filter(|_| !typed.is_empty())
+            .map(|typed_choice_for| typed_choice_for(typed));
         self.selected_index = 0;
         Task::ready(())
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let Some(choice) = self
-            .matches
-            .get(self.selected_index)
-            .and_then(|index| self.choices.get(*index))
-        else {
+        let Some(choice) = self.choice_at(self.selected_index) else {
             return;
         };
         let arguments = choice.arguments.clone();
@@ -304,7 +537,7 @@ impl PickerDelegate for CommandPickerDelegate {
         _window: &mut Window,
         _cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
-        let choice = self.choices.get(*self.matches.get(index)?)?;
+        let choice = self.choice_at(index)?;
         Some(
             ListItem::new(index)
                 .inset(true)
@@ -344,5 +577,29 @@ mod tests {
         );
         assert_eq!(parse_migration_file_name("_create_users.rb"), None);
         assert_eq!(parse_migration_file_name(".keep"), None);
+    }
+
+    #[test]
+    fn test_notes_arguments() {
+        assert_eq!(
+            notes_arguments(" HACK  REVIEW "),
+            ["notes", "--annotations", "HACK", "REVIEW"]
+        );
+        assert_eq!(notes_arguments("TODO"), ["notes", "--annotations", "TODO"]);
+    }
+
+    #[test]
+    fn test_parse_schema_version() {
+        assert_eq!(
+            parse_schema_version(
+                "ActiveRecord::Schema[8.1].define(version: 2024_01_01_120000) do\nend\n"
+            ),
+            Some("20240101120000".to_string())
+        );
+        assert_eq!(
+            parse_schema_version("ActiveRecord::Schema.define(version: 0) do\nend\n"),
+            Some("0".to_string())
+        );
+        assert_eq!(parse_schema_version("# empty"), None);
     }
 }

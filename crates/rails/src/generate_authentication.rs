@@ -10,7 +10,7 @@ use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
-use crate::{command_preview, parse_extra_arguments, run_generator};
+use crate::{parse_extra_arguments, run_generator};
 
 /// The concern every generated controller includes; it is the entry point to
 /// how the generated authentication works, so it is the file worth opening.
@@ -180,9 +180,6 @@ impl GenerateAuthenticationWizard {
     }
 
     fn render_section(&self, cx: &Context<Self>) -> Section {
-        let extra_arguments = parse_extra_arguments(&self.extra_arguments_input.read(cx).text(cx))
-            .unwrap_or_default();
-        let preview = command_preview("bin/rails", &self.options.arguments(&extra_arguments));
         let options = &self.options;
         let version_warning = self
             .rails_version
@@ -254,21 +251,6 @@ impl GenerateAuthenticationWizard {
                     ),
             )
             .child(self.extra_arguments_input.clone())
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(Label::new("Command").size(LabelSize::Small))
-                    .child(
-                        div()
-                            .w_full()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().colors().border_variant)
-                            .bg(cx.theme().colors().editor_background)
-                            .child(Label::new(preview).buffer_font(cx).size(LabelSize::Small)),
-                    ),
-            )
     }
 }
 

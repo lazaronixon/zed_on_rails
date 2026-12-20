@@ -10,8 +10,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    class_file_path, command_preview, parse_actions, parse_extra_arguments, run_generator,
-    validate_class_name,
+    class_file_path, parse_actions, parse_extra_arguments, run_generator, validate_class_name,
 };
 
 const DEFAULT_PARENT_CLASS: &str = "ApplicationController";
@@ -279,25 +278,6 @@ impl GenerateControllerWizard {
     }
 
     fn render_options_step(&self, cx: &Context<Self>) -> Section {
-        let request = self.request(cx).ok();
-        let name = request
-            .as_ref()
-            .map_or("Users", |request| request.name.as_str());
-        let actions = request
-            .as_ref()
-            .map(|request| request.actions.as_slice())
-            .unwrap_or_default();
-        let parent = request
-            .as_ref()
-            .and_then(|request| request.parent.as_deref());
-        let extra_arguments = parse_extra_arguments(&self.extra_arguments_input.read(cx).text(cx))
-            .unwrap_or_default();
-        let preview = command_preview(
-            "bin/rails",
-            &self
-                .options
-                .arguments(name, actions, parent, &extra_arguments),
-        );
         let options = &self.options;
 
         Section::new()
@@ -353,21 +333,6 @@ impl GenerateControllerWizard {
                     ),
             )
             .child(self.extra_arguments_input.clone())
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(Label::new("Command").size(LabelSize::Small))
-                    .child(
-                        div()
-                            .w_full()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().colors().border_variant)
-                            .bg(cx.theme().colors().editor_background)
-                            .child(Label::new(preview).buffer_font(cx).size(LabelSize::Small)),
-                    ),
-            )
     }
 
     fn render_footer(&self, cx: &Context<Self>) -> ModalFooter {

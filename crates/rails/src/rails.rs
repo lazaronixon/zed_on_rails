@@ -3,6 +3,7 @@ mod generate_authentication;
 mod generate_controller;
 mod generate_model;
 mod new_project;
+mod routes_wizard;
 mod test_tasks;
 
 use std::future::Future;
@@ -25,6 +26,8 @@ pub use generate_model::{
     model_file_path,
 };
 pub use new_project::{CssFramework, Database, JavaScriptBundler, RailsNewOptions, SkipOption};
+pub use routes_wizard::RoutesOptions;
+use routes_wizard::RoutesWizard;
 
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
@@ -96,6 +99,116 @@ pub fn init(cx: &mut App) {
             .register_action(
                 |workspace, _: &zed_actions::rails::DatabaseConsole, window, cx| {
                     run_interactive_command(workspace, "dbconsole", true, window, cx);
+                },
+            )
+            .register_action(|workspace, _: &zed_actions::rails::RunCode, window, cx| {
+                command_picker::toggle_run_code_picker(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::RunScript, window, cx| {
+                command_picker::toggle_run_script_picker(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::Boot, window, cx| {
+                run_rails_command(workspace, vec!["boot".to_string()], window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::Routes, window, cx| {
+                toggle_generator_wizard(workspace, window, cx, |workspace, _, window, cx| {
+                    RoutesWizard::new(workspace, window, cx)
+                });
+            })
+            .register_action(|workspace, _: &zed_actions::rails::About, window, cx| {
+                run_rails_command(workspace, vec!["about".to_string()], window, cx);
+            })
+            .register_action(
+                |workspace, _: &zed_actions::rails::Initializers, window, cx| {
+                    run_rails_command(workspace, vec!["initializers".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::Middleware, window, cx| {
+                    run_rails_command(workspace, vec!["middleware".to_string()], window, cx);
+                },
+            )
+            .register_action(|workspace, _: &zed_actions::rails::Stats, window, cx| {
+                run_rails_command(workspace, vec!["stats".to_string()], window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::TimeZones, window, cx| {
+                run_rails_command(workspace, vec!["time:zones:all".to_string()], window, cx);
+            })
+            .register_action(
+                |workspace, _: &zed_actions::rails::AssetsPrecompile, window, cx| {
+                    run_rails_command(workspace, vec!["assets:precompile".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::AssetsClean, window, cx| {
+                    run_rails_command(workspace, vec!["assets:clean".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::AssetsClobber, window, cx| {
+                    run_rails_command(workspace, vec!["assets:clobber".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::AssetsReveal, window, cx| {
+                    run_rails_command(workspace, vec!["assets:reveal".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::AssetsRevealFull, window, cx| {
+                    run_rails_command(
+                        workspace,
+                        vec!["assets:reveal:full".to_string()],
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(|workspace, _: &zed_actions::rails::Notes, window, cx| {
+                run_rails_command(workspace, vec!["notes".to_string()], window, cx);
+            })
+            .register_action(
+                |workspace, _: &zed_actions::rails::NotesByAnnotation, window, cx| {
+                    command_picker::toggle_notes_picker(workspace, window, cx);
+                },
+            )
+            .register_action(|workspace, _: &zed_actions::rails::TmpClear, window, cx| {
+                run_rails_command(workspace, vec!["tmp:clear".to_string()], window, cx);
+            })
+            .register_action(
+                |workspace, _: &zed_actions::rails::TmpCacheClear, window, cx| {
+                    run_rails_command(workspace, vec!["tmp:cache:clear".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::TmpSocketsClear, window, cx| {
+                    run_rails_command(workspace, vec!["tmp:sockets:clear".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::TmpScreenshotsClear, window, cx| {
+                    run_rails_command(
+                        workspace,
+                        vec!["tmp:screenshots:clear".to_string()],
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(|workspace, _: &zed_actions::rails::TmpCreate, window, cx| {
+                run_rails_command(workspace, vec!["tmp:create".to_string()], window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::Secret, window, cx| {
+                run_rails_command(workspace, vec!["secret".to_string()], window, cx);
+            })
+            .register_action(
+                |workspace, _: &zed_actions::rails::CredentialsEdit, window, cx| {
+                    run_interactive_command(workspace, "credentials:edit", true, window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::CredentialsShow, window, cx| {
+                    run_rails_command(workspace, vec!["credentials:show".to_string()], window, cx);
                 },
             )
             .register_action(
@@ -197,6 +310,11 @@ pub fn init(cx: &mut App) {
             .register_action(
                 |workspace, _: &zed_actions::rails::DatabaseRollback, window, cx| {
                     run_rails_command(workspace, vec!["db:rollback".to_string()], window, cx);
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseRollbackSteps, window, cx| {
+                    command_picker::toggle_rollback_picker(workspace, window, cx);
                 },
             )
             .register_action(

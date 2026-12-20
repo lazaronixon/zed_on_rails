@@ -17,7 +17,7 @@ use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, OpenMode, Workspace, WorkspaceSettings};
 
-use crate::{command_preview, parse_extra_arguments, run_in_terminal};
+use crate::{parse_extra_arguments, run_in_terminal};
 
 /// Names that `rails new` refuses to generate an application for.
 const RESERVED_APP_NAMES: &[&str] = &["application", "destroy", "plugin", "runner", "test"];
@@ -711,17 +711,6 @@ impl NewProjectWizard {
     }
 
     fn render_options_step(&self, cx: &Context<Self>) -> Section {
-        let app_name = self.name_input.read(cx).text(cx);
-        let app_name = app_name.trim();
-        let app_name = if app_name.is_empty() {
-            "my_app"
-        } else {
-            app_name
-        };
-        let extra_arguments = parse_extra_arguments(&self.extra_arguments_input.read(cx).text(cx))
-            .unwrap_or_default();
-        let preview = command_preview("rails", &self.options.arguments(app_name, &extra_arguments));
-
         Section::new()
             .child(
                 h_flex()
@@ -744,21 +733,6 @@ impl NewProjectWizard {
                     ),
             )
             .child(self.extra_arguments_input.clone())
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(Label::new("Command").size(LabelSize::Small))
-                    .child(
-                        div()
-                            .w_full()
-                            .p_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().colors().border_variant)
-                            .bg(cx.theme().colors().editor_background)
-                            .child(Label::new(preview).buffer_font(cx).size(LabelSize::Small)),
-                    ),
-            )
     }
 
     fn render_footer(&self, cx: &Context<Self>) -> ModalFooter {
@@ -891,6 +865,7 @@ impl Render for NewProjectWizard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command_preview;
 
     fn arguments(options: &RailsNewOptions) -> Vec<String> {
         options.arguments("blog", &[])
