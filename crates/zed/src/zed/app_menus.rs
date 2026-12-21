@@ -323,7 +323,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                                 zed_actions::rails::DatabaseMigrateDown,
                             ),
                             MenuItem::separator(),
-                            MenuItem::action("Rollback", zed_actions::rails::DatabaseRollback),
                             MenuItem::action(
                                 "Rollback…",
                                 zed_actions::rails::DatabaseRollbackSteps,

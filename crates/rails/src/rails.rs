@@ -282,11 +282,6 @@ pub fn init(cx: &mut App) {
                 },
             )
             .register_action(
-                |workspace, _: &zed_actions::rails::DatabaseRollback, window, cx| {
-                    run_rails_command(workspace, vec!["db:rollback".to_string()], window, cx);
-                },
-            )
-            .register_action(
                 |workspace, _: &zed_actions::rails::DatabaseRollbackSteps, window, cx| {
                     command_picker::toggle_rollback_picker(workspace, window, cx);
                 },

@@ -481,8 +481,6 @@ pub mod rails {
             DatabaseMigrateUp,
             /// Picks a migration and runs `rails db:migrate:down` for it in the current Rails project.
             DatabaseMigrateDown,
-            /// Runs `rails db:rollback` in the current Rails project.
-            DatabaseRollback,
             /// Asks how far back to go and runs `rails db:rollback STEP=n` in the
             /// current Rails project.
             DatabaseRollbackSteps,
