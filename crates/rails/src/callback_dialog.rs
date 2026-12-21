@@ -1,0 +1,549 @@
+use std::rc::Rc;
+
+use editor::Editor;
+use gpui::{
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
+    WeakEntity, Window,
+};
+use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
+use ui_input::InputField;
+use util::ResultExt as _;
+use workspace::{ModalView, Workspace};
+
+use crate::{
+    settings_layout::{self, DropdownEntry},
+    validation_dialog::{condition_option, is_identifier},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallbackEvent {
+    BeforeValidation,
+    AfterValidation,
+    #[default]
+    BeforeSave,
+    AroundSave,
+    AfterSave,
+    BeforeCreate,
+    AroundCreate,
+    AfterCreate,
+    BeforeUpdate,
+    AroundUpdate,
+    AfterUpdate,
+    BeforeDestroy,
+    AroundDestroy,
+    AfterDestroy,
+    AfterCommit,
+    AfterCreateCommit,
+    AfterUpdateCommit,
+    AfterSaveCommit,
+    AfterDestroyCommit,
+    AfterRollback,
+    AfterInitialize,
+    AfterFind,
+    AfterTouch,
+}
+
+impl CallbackEvent {
+    /// In the order Rails runs them: `after_save` comes after the create or
+    /// update callbacks it wraps, and the commit callbacks after everything.
+    const ALL: [Self; 23] = [
+        Self::AfterFind,
+        Self::AfterInitialize,
+        Self::BeforeValidation,
+        Self::AfterValidation,
+        Self::BeforeSave,
+        Self::AroundSave,
+        Self::BeforeCreate,
+        Self::AroundCreate,
+        Self::AfterCreate,
+        Self::BeforeUpdate,
+        Self::AroundUpdate,
+        Self::AfterUpdate,
+        Self::AfterSave,
+        Self::BeforeDestroy,
+        Self::AroundDestroy,
+        Self::AfterDestroy,
+        Self::AfterTouch,
+        Self::AfterCommit,
+        Self::AfterCreateCommit,
+        Self::AfterUpdateCommit,
+        Self::AfterSaveCommit,
+        Self::AfterDestroyCommit,
+        Self::AfterRollback,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::BeforeValidation => "before_validation",
+            Self::AfterValidation => "after_validation",
+            Self::BeforeSave => "before_save",
+            Self::AroundSave => "around_save",
+            Self::AfterSave => "after_save",
+            Self::BeforeCreate => "before_create",
+            Self::AroundCreate => "around_create",
+            Self::AfterCreate => "after_create",
+            Self::BeforeUpdate => "before_update",
+            Self::AroundUpdate => "around_update",
+            Self::AfterUpdate => "after_update",
+            Self::BeforeDestroy => "before_destroy",
+            Self::AroundDestroy => "around_destroy",
+            Self::AfterDestroy => "after_destroy",
+            Self::AfterCommit => "after_commit",
+            Self::AfterCreateCommit => "after_create_commit",
+            Self::AfterUpdateCommit => "after_update_commit",
+            Self::AfterSaveCommit => "after_save_commit",
+            Self::AfterDestroyCommit => "after_destroy_commit",
+            Self::AfterRollback => "after_rollback",
+            Self::AfterInitialize => "after_initialize",
+            Self::AfterFind => "after_find",
+            Self::AfterTouch => "after_touch",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::BeforeValidation => "Runs before the record is validated.",
+            Self::AfterValidation => "Runs after the record is validated.",
+            Self::BeforeSave => "Runs before the record is created or updated.",
+            Self::AroundSave => "Wraps creating or updating the record; the method must yield.",
+            Self::AfterSave => "Runs after the record is created or updated.",
+            Self::BeforeCreate => "Runs before a new record is inserted.",
+            Self::AroundCreate => "Wraps inserting a new record; the method must yield.",
+            Self::AfterCreate => "Runs after a new record is inserted.",
+            Self::BeforeUpdate => "Runs before an existing record is updated.",
+            Self::AroundUpdate => "Wraps updating an existing record; the method must yield.",
+            Self::AfterUpdate => "Runs after an existing record is updated.",
+            Self::BeforeDestroy => "Runs before the record is deleted.",
+            Self::AroundDestroy => "Wraps deleting the record; the method must yield.",
+            Self::AfterDestroy => "Runs after the record is deleted.",
+            Self::AfterCommit => "Runs once the transaction that changed the record commits.",
+            Self::AfterCreateCommit => "Runs once the transaction that created the record commits.",
+            Self::AfterUpdateCommit => "Runs once the transaction that updated the record commits.",
+            Self::AfterSaveCommit => {
+                "Runs once the transaction that created or updated the record commits."
+            }
+            Self::AfterDestroyCommit => {
+                "Runs once the transaction that deleted the record commits."
+            }
+            Self::AfterRollback => "Runs when the transaction that changed the record rolls back.",
+            Self::AfterInitialize => "Runs whenever a record is built or loaded.",
+            Self::AfterFind => "Runs whenever a record is loaded from the database.",
+            Self::AfterTouch => "Runs after the record is touched.",
+        }
+    }
+
+    fn is_around(self) -> bool {
+        matches!(
+            self,
+            Self::AroundSave | Self::AroundCreate | Self::AroundUpdate | Self::AroundDestroy
+        )
+    }
+
+    /// The `on:` values Rails accepts for this callback.
+    fn run_on_choices(self) -> &'static [RunOn] {
+        match self {
+            Self::BeforeValidation | Self::AfterValidation => &[RunOn::Create, RunOn::Update],
+            Self::AfterCommit | Self::AfterRollback => {
+                &[RunOn::Create, RunOn::Update, RunOn::Destroy]
+            }
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOn {
+    Create,
+    Update,
+    Destroy,
+}
+
+impl RunOn {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Create => "On create",
+            Self::Update => "On update",
+            Self::Destroy => "On destroy",
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Create => ":create",
+            Self::Update => ":update",
+            Self::Destroy => ":destroy",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallbackOptions {
+    pub event: CallbackEvent,
+    pub method_name: String,
+    /// The `on:` values picked; none means the callback always runs.
+    pub run_on: Vec<RunOn>,
+    /// A method name, or a Ruby expression.
+    pub if_condition: String,
+    /// A method name, or a Ruby expression.
+    pub unless_condition: String,
+    /// Runs this callback before the ones declared earlier.
+    pub prepend: bool,
+}
+
+impl CallbackOptions {
+    /// The Ruby code for this callback, or what is missing to write it.
+    pub fn code(&self) -> Result<String, &'static str> {
+        let method_name = self.method_name.trim().trim_start_matches(':');
+        if method_name.is_empty() {
+            return Err("Enter the name of the method.");
+        }
+        if !is_identifier(method_name) {
+            return Err("The method name must be a Ruby identifier.");
+        }
+        let mut declaration = format!("{} :{method_name}", self.event.name());
+        let run_on: Vec<&str> = self
+            .event
+            .run_on_choices()
+            .iter()
+            .filter(|run_on| self.run_on.contains(run_on))
+            .map(|run_on| run_on.symbol())
+            .collect();
+        match run_on.as_slice() {
+            [] => {}
+            [single] => declaration.push_str(&format!(", on: {single}")),
+            several => declaration.push_str(&format!(", on: [{}]", several.join(", "))),
+        }
+        for option in condition_option("if", &self.if_condition)
+            .into_iter()
+            .chain(condition_option("unless", &self.unless_condition))
+        {
+            declaration.push_str(", ");
+            declaration.push_str(&option);
+        }
+        if self.prepend {
+            declaration.push_str(", prepend: true");
+        }
+        let body = if self.event.is_around() {
+            "  yield\n"
+        } else {
+            ""
+        };
+        Ok(format!("{declaration}\n\ndef {method_name}\n{body}end"))
+    }
+}
+
+pub(crate) struct CallbackDialog {
+    editor: WeakEntity<Editor>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    event: CallbackEvent,
+    method_name_input: Entity<InputField>,
+    if_input: Entity<InputField>,
+    unless_input: Entity<InputField>,
+    run_on: Vec<RunOn>,
+    prepend: bool,
+    error: Option<SharedString>,
+}
+
+impl CallbackDialog {
+    /// Opens the dialog for the active editor, or reports that there is none.
+    pub(crate) fn toggle(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
+            workspace.show_error("Open a file to insert code into.".to_string(), cx);
+            return;
+        };
+        let editor = editor.downgrade();
+        workspace.toggle_modal(window, cx, |window, cx| Self::new(editor, window, cx));
+    }
+
+    fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let defaults = CallbackOptions::default();
+        Self {
+            editor,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            event: defaults.event,
+            method_name_input: cx.new(|cx| InputField::new(window, cx, "normalize_email")),
+            if_input: cx.new(|cx| InputField::new(window, cx, "email_changed?")),
+            unless_input: cx.new(|cx| InputField::new(window, cx, "imported?")),
+            run_on: defaults.run_on,
+            prepend: defaults.prepend,
+            error: None,
+        }
+    }
+
+    fn options(&self, cx: &App) -> CallbackOptions {
+        CallbackOptions {
+            event: self.event,
+            method_name: self.method_name_input.read(cx).text(cx),
+            run_on: self.run_on.clone(),
+            if_condition: self.if_input.read(cx).text(cx),
+            unless_condition: self.unless_input.read(cx).text(cx),
+            prepend: self.prepend,
+        }
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert(window, cx);
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = match self.options(cx).code() {
+            Ok(code) => code,
+            Err(missing) => {
+                self.error = Some(missing.into());
+                cx.notify();
+                return;
+            }
+        };
+        cx.emit(DismissEvent);
+        self.editor
+            .update(cx, |editor, cx| {
+                editor.insert(&code, window, cx);
+                window.focus(&editor.focus_handle(cx), cx);
+            })
+            .log_err();
+    }
+
+    fn set_run_on(&mut self, run_on: RunOn, selected: bool) {
+        self.run_on.retain(|picked| *picked != run_on);
+        if selected {
+            self.run_on.push(run_on);
+        }
+    }
+
+    fn render_callback_section(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let event_entries = CallbackEvent::ALL
+            .into_iter()
+            .map(|event| {
+                let this = cx.weak_entity();
+                DropdownEntry {
+                    label: event.name().into(),
+                    on_select: Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.event = event;
+                            this.run_on
+                                .retain(|run_on| event.run_on_choices().contains(run_on));
+                            this.error = None;
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                }
+            })
+            .collect();
+        let rows = vec![
+            settings_layout::row(
+                "Event",
+                Some(self.event.description().into()),
+                settings_layout::dropdown(
+                    "callback-event",
+                    self.event.name(),
+                    event_entries,
+                    window,
+                    cx,
+                ),
+            ),
+            settings_layout::row(
+                "Method name",
+                Some("The method the callback calls; it is added below.".into()),
+                settings_layout::text_input(&self.method_name_input),
+            ),
+        ];
+        settings_layout::group("Callback", rows, cx).into_any_element()
+    }
+
+    fn render_options_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = Vec::new();
+        for run_on in self.event.run_on_choices() {
+            let set: fn(&mut Self, bool) = match run_on {
+                RunOn::Create => |this, value| this.set_run_on(RunOn::Create, value),
+                RunOn::Update => |this, value| this.set_run_on(RunOn::Update, value),
+                RunOn::Destroy => |this, value| this.set_run_on(RunOn::Destroy, value),
+            };
+            rows.push(settings_layout::row(
+                run_on.label(),
+                Some("Leave every On switch off to run it always.".into()),
+                settings_layout::switch(
+                    SharedString::from(format!("run-on-{}", run_on.label())),
+                    self.run_on.contains(run_on),
+                    cx.weak_entity(),
+                    set,
+                ),
+            ));
+        }
+        rows.push(settings_layout::row(
+            "If",
+            Some("A method or Ruby expression. The callback only runs when it is true.".into()),
+            settings_layout::text_input(&self.if_input),
+        ));
+        rows.push(settings_layout::row(
+            "Unless",
+            Some("A method or Ruby expression. The callback is skipped when it is true.".into()),
+            settings_layout::text_input(&self.unless_input),
+        ));
+        rows.push(settings_layout::row(
+            "Prepend",
+            Some("Run it before the callbacks declared earlier for this event.".into()),
+            settings_layout::switch("prepend", self.prepend, cx.weak_entity(), |this, value| {
+                this.prepend = value
+            }),
+        ));
+        settings_layout::group("Options", rows, cx).into_any_element()
+    }
+}
+
+impl EventEmitter<DismissEvent> for CallbackDialog {}
+
+impl ModalView for CallbackDialog {}
+
+impl Focusable for CallbackDialog {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.method_name_input.read(cx).focus_handle(cx)
+    }
+}
+
+impl Render for CallbackDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = self.error.clone();
+        v_flex()
+            .key_context("RailsCallbackDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .elevation_3(cx)
+            .w(rems(44.))
+            .max_h(rems(44.))
+            .child(
+                Modal::new("rails-callback", Some(self.scroll_handle.clone()))
+                    .header(
+                        ModalHeader::new()
+                            .headline("Insert Callback")
+                            .description(
+                                "Adds an Active Record callback and its method at the cursor.",
+                            )
+                            .show_dismiss_button(true),
+                    )
+                    .section(
+                        Section::new()
+                            .child(self.render_callback_section(window, cx))
+                            .child(self.render_options_section(cx)),
+                    )
+                    .footer(
+                        ModalFooter::new()
+                            .start_slot::<Label>(
+                                error.map(|error| Label::new(error).color(Color::Error)),
+                            )
+                            .end_slot(
+                                Button::new("insert", "Insert")
+                                    .style(ButtonStyle::Subtle)
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.insert(window, cx)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn callback(event: CallbackEvent, method_name: &str) -> CallbackOptions {
+        CallbackOptions {
+            event,
+            method_name: method_name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_code() {
+        assert_eq!(
+            callback(CallbackEvent::BeforeSave, "normalize_email").code(),
+            Ok("before_save :normalize_email\n\ndef normalize_email\nend".to_string())
+        );
+        assert_eq!(
+            callback(CallbackEvent::AroundSave, "log_timing").code(),
+            Ok("around_save :log_timing\n\ndef log_timing\n  yield\nend".to_string())
+        );
+        assert_eq!(
+            CallbackOptions {
+                run_on: vec![RunOn::Create],
+                ..callback(CallbackEvent::BeforeValidation, "set_slug")
+            }
+            .code(),
+            Ok("before_validation :set_slug, on: :create\n\ndef set_slug\nend".to_string())
+        );
+        assert_eq!(
+            CallbackOptions {
+                run_on: vec![RunOn::Destroy],
+                ..callback(CallbackEvent::AfterCommit, "purge_cache")
+            }
+            .code(),
+            Ok("after_commit :purge_cache, on: :destroy\n\ndef purge_cache\nend".to_string())
+        );
+        assert_eq!(
+            CallbackOptions {
+                run_on: vec![RunOn::Update, RunOn::Create],
+                prepend: true,
+                ..callback(CallbackEvent::AfterCommit, "reindex")
+            }
+            .code(),
+            Ok(
+                "after_commit :reindex, on: [:create, :update], prepend: true\n\n\
+                 def reindex\nend"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_conditions() {
+        assert_eq!(
+            CallbackOptions {
+                if_condition: "email_changed?".to_string(),
+                unless_condition: "Current.user.nil?".to_string(),
+                ..callback(CallbackEvent::BeforeSave, "normalize_email")
+            }
+            .code(),
+            Ok("before_save :normalize_email, if: :email_changed?, \
+                unless: -> { Current.user.nil? }\n\n\
+                def normalize_email\nend"
+                .to_string())
+        );
+    }
+
+    #[test]
+    fn test_run_on_ignored_where_rails_does_not_take_it() {
+        assert_eq!(
+            CallbackOptions {
+                run_on: vec![RunOn::Create],
+                ..callback(CallbackEvent::AfterSave, "notify")
+            }
+            .code(),
+            Ok("after_save :notify\n\ndef notify\nend".to_string())
+        );
+    }
+
+    #[test]
+    fn test_method_name_required() {
+        assert_eq!(
+            callback(CallbackEvent::AfterSave, " ").code(),
+            Err("Enter the name of the method.")
+        );
+        assert_eq!(
+            callback(CallbackEvent::AfterSave, "Notify").code(),
+            Err("The method name must be a Ruby identifier.")
+        );
+    }
+}

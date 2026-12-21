@@ -165,6 +165,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Find", search::buffer_search::Deploy::find()),
                 MenuItem::action("Find in Project", workspace::DeploySearch::default()),
                 MenuItem::separator(),
+                MenuItem::action("Insert Code…", zed_actions::rails::InsertCode),
                 MenuItem::action(
                     "Toggle Line Comment",
                     editor::actions::ToggleComments::default(),

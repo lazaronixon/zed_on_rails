@@ -1,4 +1,6 @@
+mod association_dialog;
 mod bundle_add_dialog;
+mod callback_dialog;
 mod command_picker;
 mod controller_generator_dialog;
 mod generator_form;
@@ -8,6 +10,7 @@ mod new_project;
 mod routes_dialog;
 mod settings_layout;
 mod test_tasks;
+mod validation_dialog;
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -37,6 +40,9 @@ pub fn init(cx: &mut App) {
             )
             .register_action(|workspace, _: &zed_actions::rails::Generate, window, cx| {
                 command_picker::toggle_generate_picker(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::InsertCode, window, cx| {
+                command_picker::toggle_insert_code_picker(workspace, window, cx);
             })
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
                 start_server(workspace, window, cx);

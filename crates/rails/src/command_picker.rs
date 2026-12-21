@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use editor::Editor;
 use fs::Fs;
 use futures::StreamExt as _;
 use gpui::{
@@ -17,11 +18,15 @@ use workspace::{ModalView, Workspace};
 
 use crate::{
     Database,
+    association_dialog::AssociationDialog,
+    callback_dialog::CallbackDialog,
     controller_generator_dialog::ControllerGeneratorDialog,
     generator_form::{GeneratorForm, parse_generator_help},
     migration_generator_dialog::MigrationGeneratorDialog,
     model_generator_dialog::{ModelGenerator, ModelGeneratorDialog},
-    run_bundle_command, run_rails_command, with_rails_project_root,
+    run_bundle_command, run_rails_command,
+    validation_dialog::ValidationDialog,
+    with_rails_project_root,
 };
 
 /// The migration tasks that take a `VERSION`.
@@ -83,6 +88,38 @@ enum ChoiceRun {
     OpenGem(String),
     /// Opens the form for this generator, built from its `--help`.
     OpenGeneratorForm(String),
+    /// Opens a dialog on the workspace.
+    OpenDialog(fn(&mut Workspace, &mut Window, &mut Context<Workspace>)),
+}
+
+/// Lists the kinds of code Insert Code… can write; picking one opens its dialog.
+pub(crate) fn toggle_insert_code_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if workspace.active_item_as::<Editor>(cx).is_none() {
+        workspace.show_error("Open a file to insert code into.".to_string(), cx);
+        return;
+    }
+    let choices = vec![
+        CommandChoice {
+            label: "Association".to_string(),
+            detail: "Active Record".to_string(),
+            run: ChoiceRun::OpenDialog(AssociationDialog::toggle),
+        },
+        CommandChoice {
+            label: "Callback".to_string(),
+            detail: "Active Record".to_string(),
+            run: ChoiceRun::OpenDialog(CallbackDialog::toggle),
+        },
+        CommandChoice {
+            label: "Validation".to_string(),
+            detail: "Active Record".to_string(),
+            run: ChoiceRun::OpenDialog(ValidationDialog::toggle),
+        },
+    ];
+    toggle_command_picker(workspace, "Insert Code…", choices, window, cx);
 }
 
 /// Lists the project's migrations and runs `db:migrate:up` or `db:migrate:down`
@@ -1066,6 +1103,17 @@ impl PickerDelegate for CommandPickerDelegate {
                         .update(cx, |workspace, cx| {
                             toggle_generator_form(workspace, generator, window, cx)
                         })
+                        .log_err();
+                });
+            }
+            ChoiceRun::OpenDialog(toggle_dialog) => {
+                let toggle_dialog = *toggle_dialog;
+                let workspace = self.workspace.clone();
+                self.dismissed(window, cx);
+                // Deferred so this picker is closed before the dialog opens.
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| toggle_dialog(workspace, window, cx))
                         .log_err();
                 });
             }
