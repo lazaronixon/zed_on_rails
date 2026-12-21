@@ -1,6 +1,5 @@
 mod bundle_add_dialog;
 mod command_picker;
-mod generator_form;
 mod new_project;
 mod routes_dialog;
 mod settings_layout;
@@ -30,34 +29,6 @@ pub fn init(cx: &mut App) {
             .register_action(
                 |workspace, _: &zed_actions::rails::NewProject, window, cx| {
                     new_project::NewProjectDialog::toggle(workspace, window, cx);
-                },
-            )
-            .register_action(|workspace, _: &zed_actions::rails::Generate, window, cx| {
-                command_picker::toggle_generate_picker(workspace, window, cx);
-            })
-            .register_action(
-                |workspace, _: &zed_actions::rails::GenerateController, window, cx| {
-                    command_picker::toggle_generator_form(workspace, "controller", window, cx);
-                },
-            )
-            .register_action(
-                |workspace, _: &zed_actions::rails::GenerateModel, window, cx| {
-                    command_picker::toggle_generator_form(workspace, "model", window, cx);
-                },
-            )
-            .register_action(
-                |workspace, _: &zed_actions::rails::GenerateResource, window, cx| {
-                    command_picker::toggle_generator_form(workspace, "resource", window, cx);
-                },
-            )
-            .register_action(
-                |workspace, _: &zed_actions::rails::GenerateScaffold, window, cx| {
-                    command_picker::toggle_generator_form(workspace, "scaffold", window, cx);
-                },
-            )
-            .register_action(
-                |workspace, _: &zed_actions::rails::GenerateAuthentication, window, cx| {
-                    command_picker::toggle_generator_form(workspace, "authentication", window, cx);
                 },
             )
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
