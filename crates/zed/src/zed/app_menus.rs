@@ -372,6 +372,16 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         ),
                     ])),
                 ])),
+                MenuItem::submenu(Menu::new("Dependency").items([
+                    MenuItem::action("Install", zed_actions::rails::BundleInstall),
+                    MenuItem::action("Add…", zed_actions::rails::BundleAdd),
+                    MenuItem::action("Remove…", zed_actions::rails::BundleRemove),
+                    MenuItem::action("Update…", zed_actions::rails::BundleUpdateGems),
+                    MenuItem::action("Update All…", zed_actions::rails::BundleUpdate),
+                    MenuItem::separator(),
+                    MenuItem::action("Outdated", zed_actions::rails::BundleOutdated),
+                    MenuItem::action("Open…", zed_actions::rails::BundleOpen),
+                ])),
                 MenuItem::submenu(Menu::new("Other").items([
                     MenuItem::action("Notes", zed_actions::rails::Notes),
                     MenuItem::action(

@@ -452,6 +452,20 @@ pub mod rails {
             CredentialsEdit,
             /// Prints the current Rails project's decrypted credentials with `rails credentials:show`.
             CredentialsShow,
+            /// Installs the current Rails project's gems with `bundle install`.
+            BundleInstall,
+            /// Updates every gem to its latest allowed version with `bundle update`, once confirmed.
+            BundleUpdate,
+            /// Picks gems from the Gemfile, or takes typed gem names, and updates them with `bundle update`.
+            BundleUpdateGems,
+            /// Opens a dialog that adds a gem to the Gemfile and installs it with `bundle add`.
+            BundleAdd,
+            /// Picks gems from the Gemfile, or takes typed gem names, and removes them with `bundle remove`.
+            BundleRemove,
+            /// Picks a gem in the bundle and opens its installed source in a new window, like `bundle open`.
+            BundleOpen,
+            /// Lists the gems that have newer versions with `bundle outdated`.
+            BundleOutdated,
             /// Removes all compiled assets with `rails assets:clobber`.
             AssetsClobber,
             /// Lists the assets available in the asset paths with `rails assets:reveal`.

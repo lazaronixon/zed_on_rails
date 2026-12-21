@@ -18,7 +18,7 @@ use workspace::{ModalView, Workspace};
 use crate::{
     Database,
     generator_form::{GeneratorForm, parse_generator_help},
-    run_rails_command, with_rails_project_root,
+    run_bundle_command, run_rails_command, with_rails_project_root,
 };
 
 /// The migration tasks that take a `VERSION`.
@@ -74,6 +74,10 @@ struct CommandChoice {
 enum ChoiceRun {
     /// Runs `bin/rails` with these arguments.
     RailsCommand(Vec<String>),
+    /// Runs `bundle` with these arguments.
+    BundleCommand(Vec<String>),
+    /// Opens this gem's installed source in a new window.
+    OpenGem(String),
     /// Opens the form for this generator, built from its `--help`.
     OpenGeneratorForm(String),
 }
@@ -291,6 +295,282 @@ pub(crate) fn toggle_notes_picker(
             )
         });
     });
+}
+
+/// Lists the gems the Gemfile depends on, or takes typed gem names, and runs
+/// `bundle update` with them.
+pub(crate) fn toggle_bundle_update_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    toggle_bundle_gem_picker(
+        workspace,
+        "Pick a gem or type gem names to update… (bundle update)",
+        "update",
+        window,
+        cx,
+    );
+}
+
+/// Lists every gem in the bundle, dependencies included, and opens the
+/// chosen one's source in a new window.
+pub(crate) fn toggle_bundle_open_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    toggle_bundle_spec_picker(
+        workspace,
+        "Pick a gem to open its source… (bundle open)",
+        "bundle open",
+        |gem| ChoiceRun::OpenGem(gem.to_string()),
+        window,
+        cx,
+    );
+}
+
+/// A picker over every gem in `Gemfile.lock`, dependencies included, that
+/// also takes a typed gem name, and runs `run_for` with the chosen gem.
+fn toggle_bundle_spec_picker(
+    workspace: &mut Workspace,
+    placeholder: &'static str,
+    detail: &'static str,
+    run_for: fn(&str) -> ChoiceRun,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let gems = fs
+                    .load(&project_root.join("Gemfile.lock"))
+                    .await
+                    .map(|lockfile| parse_lockfile_specs(&lockfile))
+                    .unwrap_or_default();
+                let choices = gems
+                    .into_iter()
+                    .map(|(gem, version)| CommandChoice {
+                        run: run_for(&gem),
+                        label: gem,
+                        detail: version,
+                    })
+                    .collect();
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let workspace_handle = cx.weak_entity();
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            CommandPicker::new(
+                                placeholder,
+                                choices,
+                                Some(Box::new(move |gem: &str| CommandChoice {
+                                    label: gem.trim().to_string(),
+                                    detail: detail.to_string(),
+                                    run: run_for(gem.trim()),
+                                })),
+                                workspace_handle,
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
+/// Finds where a gem is installed with `bundle info --path` and opens that
+/// folder in a new window, the way `bundle open` would in `$EDITOR`.
+fn open_gem(
+    workspace: &mut Workspace,
+    gem: String,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let output = project_output(
+                workspace,
+                PathBuf::from("bundle"),
+                "bundle",
+                project_root,
+                vec!["info".to_string(), "--path".to_string(), gem.clone()],
+                true,
+                cx,
+            );
+            let app_state = workspace.app_state().clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let result = async {
+                    let output = output.await?;
+                    let path = output
+                        .lines()
+                        .map(str::trim)
+                        .rfind(|line| !line.is_empty())
+                        .map(PathBuf::from)
+                        .with_context(|| format!("Bundler didn't say where {gem} is installed."))?;
+                    cx.update(|_, cx| {
+                        workspace::open_paths(
+                            &[path],
+                            app_state,
+                            workspace::OpenOptions {
+                                open_mode: workspace::OpenMode::NewWindow,
+                                add_dirs_to_sidebar: false,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    })?
+                    .await?;
+                    anyhow::Ok(())
+                }
+                .await;
+                if let Err(error) = result {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.show_error(format!("{error:#}"), cx)
+                        })
+                        .log_err();
+                }
+            })
+            .detach();
+        },
+    );
+}
+
+/// Every gem a `Gemfile.lock` resolves, with its version, sorted by name.
+/// Specs are the lines indented four spaces under a source's `specs:`.
+pub fn parse_lockfile_specs(lockfile: &str) -> Vec<(String, String)> {
+    let mut specs = Vec::new();
+    for line in lockfile.lines() {
+        let Some(spec) = line.strip_prefix("    ") else {
+            continue;
+        };
+        if spec.starts_with(' ') {
+            continue;
+        }
+        let mut parts = spec.splitn(2, ' ');
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let version = parts
+            .next()
+            .unwrap_or_default()
+            .trim_matches(|character| character == '(' || character == ')')
+            .to_string();
+        specs.push((name.to_string(), version));
+    }
+    specs.sort();
+    specs.dedup_by(|a, b| a.0 == b.0);
+    specs
+}
+
+/// Lists the gems the Gemfile depends on, or takes typed gem names, and
+/// removes them from the Gemfile with `bundle remove`.
+pub(crate) fn toggle_bundle_remove_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    toggle_bundle_gem_picker(
+        workspace,
+        "Pick a gem or type gem names to remove… (bundle remove)",
+        "remove",
+        window,
+        cx,
+    );
+}
+
+/// A picker over the Gemfile's gems that also takes typed gem names, and
+/// runs `bundle <subcommand>` with the chosen ones.
+fn toggle_bundle_gem_picker(
+    workspace: &mut Workspace,
+    placeholder: &'static str,
+    subcommand: &'static str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let gems = fs
+                    .load(&project_root.join("Gemfile.lock"))
+                    .await
+                    .map(|lockfile| parse_lockfile_dependencies(&lockfile))
+                    .unwrap_or_default();
+                let choices = gems
+                    .into_iter()
+                    .map(|gem| CommandChoice {
+                        run: ChoiceRun::BundleCommand(bundle_arguments(subcommand, &gem)),
+                        label: gem,
+                        detail: format!("bundle {subcommand}"),
+                    })
+                    .collect();
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let workspace_handle = cx.weak_entity();
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            CommandPicker::new(
+                                placeholder,
+                                choices,
+                                Some(Box::new(move |gems: &str| CommandChoice {
+                                    label: gems.to_string(),
+                                    detail: format!("bundle {subcommand}"),
+                                    run: ChoiceRun::BundleCommand(bundle_arguments(
+                                        subcommand, gems,
+                                    )),
+                                })),
+                                workspace_handle,
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
+/// Arguments for `bundle <subcommand>`, with the typed text split like a shell would.
+pub fn bundle_arguments(subcommand: &str, text: &str) -> Vec<String> {
+    let mut arguments = vec![subcommand.to_string()];
+    match shlex::split(text) {
+        Some(words) => arguments.extend(words),
+        None => arguments.extend(text.split_whitespace().map(str::to_string)),
+    }
+    arguments
+}
+
+/// The gems listed under `DEPENDENCIES` in a `Gemfile.lock`, which are the
+/// ones the Gemfile names, without their version requirements.
+pub fn parse_lockfile_dependencies(lockfile: &str) -> Vec<String> {
+    let mut gems = Vec::new();
+    let mut in_dependencies = false;
+    for line in lockfile.lines() {
+        if !line.starts_with(' ') {
+            in_dependencies = line.trim() == "DEPENDENCIES";
+            continue;
+        }
+        if in_dependencies && let Some(name) = line.split_whitespace().next() {
+            // A trailing `!` marks a gem that comes from a git or path source.
+            gems.push(name.trim_end_matches('!').to_string());
+        }
+    }
+    gems
 }
 
 /// Arguments for `rails notes --annotations` with space-separated tags.
@@ -524,6 +804,30 @@ fn rails_output(
     arguments: Vec<String>,
     cx: &mut App,
 ) -> Task<Result<String>> {
+    let program = project_root.join("bin/rails");
+    project_output(
+        workspace,
+        program,
+        "rails",
+        project_root,
+        arguments,
+        false,
+        cx,
+    )
+}
+
+/// Runs `program` with `arguments` in the background, in the project's
+/// directory and shell environment, and returns what it printed. With
+/// `require_success`, an exit with an error fails with what it reported.
+fn project_output(
+    workspace: &Workspace,
+    program: PathBuf,
+    display_name: &'static str,
+    project_root: PathBuf,
+    arguments: Vec<String>,
+    require_success: bool,
+    cx: &mut App,
+) -> Task<Result<String>> {
     let environment = workspace
         .project()
         .read(cx)
@@ -534,14 +838,24 @@ fn rails_output(
         });
     cx.background_spawn(async move {
         let environment = environment.await.unwrap_or_default();
-        let command = format!("rails {}", arguments.join(" "));
-        let output = util::command::new_command(project_root.join("bin/rails"))
+        let command = format!("{display_name} {}", arguments.join(" "));
+        let output = util::command::new_command(program)
             .args(&arguments)
             .envs(environment)
             .current_dir(&project_root)
             .output()
             .await
             .with_context(|| format!("Failed to run `{command}`"))?;
+        if require_success && !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let message = if stderr.trim().is_empty() {
+                stdout.trim().to_string()
+            } else {
+                stderr.trim().to_string()
+            };
+            anyhow::bail!("`{command}` failed: {message}");
+        }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     })
 }
@@ -701,6 +1015,22 @@ impl PickerDelegate for CommandPickerDelegate {
                     })
                     .log_err();
             }
+            ChoiceRun::BundleCommand(arguments) => {
+                let arguments = arguments.clone();
+                self.dismissed(window, cx);
+                self.workspace
+                    .update(cx, |workspace, cx| {
+                        run_bundle_command(workspace, arguments, window, cx)
+                    })
+                    .log_err();
+            }
+            ChoiceRun::OpenGem(gem) => {
+                let gem = gem.clone();
+                self.dismissed(window, cx);
+                self.workspace
+                    .update(cx, |workspace, cx| open_gem(workspace, gem, window, cx))
+                    .log_err();
+            }
             ChoiceRun::OpenGeneratorForm(generator) => {
                 let generator = generator.clone();
                 let workspace = self.workspace.clone();
@@ -793,6 +1123,75 @@ mod tests {
             ]
         );
         assert_eq!(parse_generators("Usage:\n  -h, [--help]\n"), []);
+    }
+
+    #[test]
+    fn test_parse_lockfile_specs() {
+        let lockfile = "GIT
+  remote: https://github.com/rails/solid_queue.git
+  specs:
+    solid_queue (1.2.0)
+      activejob (>= 7.1)
+
+GEM
+  remote: https://rubygems.org/
+  specs:
+    puma (6.4.2)
+      nio4r (~> 2.0)
+    nio4r (2.7.3)
+    nokogiri (1.16.7-arm64-darwin)
+    nokogiri (1.16.7-x86_64-linux)
+
+DEPENDENCIES
+  puma (>= 5.0)
+";
+        assert_eq!(
+            parse_lockfile_specs(lockfile),
+            [
+                ("nio4r".to_string(), "2.7.3".to_string()),
+                ("nokogiri".to_string(), "1.16.7-arm64-darwin".to_string()),
+                ("puma".to_string(), "6.4.2".to_string()),
+                ("solid_queue".to_string(), "1.2.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_lockfile_dependencies() {
+        let lockfile = "GEM
+  remote: https://rubygems.org/
+  specs:
+    puma (6.4.2)
+      nio4r (~> 2.0)
+
+PLATFORMS
+  arm64-darwin
+
+DEPENDENCIES
+  debug
+  puma (>= 5.0)
+  rails (~> 8.1.0)
+  solid_queue!
+
+BUNDLED WITH
+   2.5.22
+";
+        assert_eq!(
+            parse_lockfile_dependencies(lockfile),
+            ["debug", "puma", "rails", "solid_queue"]
+        );
+    }
+
+    #[test]
+    fn test_bundle_arguments() {
+        assert_eq!(
+            bundle_arguments("add", "rspec-rails --group 'development, test'"),
+            ["add", "rspec-rails", "--group", "development, test"]
+        );
+        assert_eq!(
+            bundle_arguments("update", " rails  puma "),
+            ["update", "rails", "puma"]
+        );
     }
 
     #[test]

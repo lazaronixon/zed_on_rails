@@ -1,3 +1,4 @@
+mod bundle_add_dialog;
 mod command_picker;
 mod generator_form;
 mod new_project;
@@ -15,6 +16,8 @@ use task::{HideStrategy, RevealStrategy, RevealTarget, SaveStrategy, SpawnInTerm
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
+use bundle_add_dialog::BundleAddDialog;
+pub use bundle_add_dialog::{BundleAddOptions, GemGroup};
 pub use command_picker::{Migration, MigrationDirection, parse_migration_file_name};
 pub use new_project::{CssFramework, Database, JavaScriptBundler, RailsNewOptions, SkipOption};
 use routes_dialog::RoutesDialog;
@@ -133,6 +136,40 @@ pub fn init(cx: &mut App) {
                     );
                 },
             )
+            .register_action(|workspace, _: &zed_actions::rails::BundleInstall, window, cx| {
+                run_bundle_command(workspace, vec!["install".to_string()], window, cx);
+            })
+            .register_action(|_, _: &zed_actions::rails::BundleUpdate, window, cx| {
+                after_confirmation(
+                    "Update all gems?",
+                    "bundle update updates every gem to the newest version the Gemfile allows and rewrites Gemfile.lock.",
+                    "Update",
+                    window,
+                    cx,
+                    |workspace, window, cx| {
+                        run_bundle_command(workspace, vec!["update".to_string()], window, cx)
+                    },
+                );
+            })
+            .register_action(
+                |workspace, _: &zed_actions::rails::BundleUpdateGems, window, cx| {
+                    command_picker::toggle_bundle_update_picker(workspace, window, cx);
+                },
+            )
+            .register_action(|workspace, _: &zed_actions::rails::BundleAdd, window, cx| {
+                toggle_dialog(workspace, window, cx, |workspace, _, window, cx| {
+                    BundleAddDialog::new(workspace, window, cx)
+                });
+            })
+            .register_action(|workspace, _: &zed_actions::rails::BundleOpen, window, cx| {
+                command_picker::toggle_bundle_open_picker(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::BundleRemove, window, cx| {
+                command_picker::toggle_bundle_remove_picker(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::BundleOutdated, window, cx| {
+                run_bundle_command(workspace, vec!["outdated".to_string()], window, cx);
+            })
             .register_action(|workspace, _: &zed_actions::rails::Notes, window, cx| {
                 run_rails_command(workspace, vec!["notes".to_string()], window, cx);
             })
@@ -449,6 +486,25 @@ fn run_rails_command_after_confirmation(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    after_confirmation(
+        message,
+        detail,
+        confirm_label,
+        window,
+        cx,
+        move |workspace, window, cx| run_rails_command(workspace, arguments, window, cx),
+    );
+}
+
+/// Asks the user to confirm with a warning prompt, then runs `then`.
+fn after_confirmation(
+    message: &str,
+    detail: &str,
+    confirm_label: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    then: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) {
     let answer = window.prompt(
         PromptLevel::Warning,
         message,
@@ -461,9 +517,7 @@ fn run_rails_command_after_confirmation(
             return;
         }
         workspace
-            .update_in(cx, |workspace, window, cx| {
-                run_rails_command(workspace, arguments, window, cx);
-            })
+            .update_in(cx, |workspace, window, cx| then(workspace, window, cx))
             .log_err();
     })
     .detach();
@@ -477,15 +531,39 @@ fn run_rails_command(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    run_project_command(workspace, "bin/rails", "rails", arguments, window, cx);
+}
+
+/// Runs a `bundle` command, such as `install`, in the Rails project's
+/// directory in a new terminal tab and reports a failure as an error.
+fn run_bundle_command(
+    workspace: &mut Workspace,
+    arguments: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    run_project_command(workspace, "bundle", "bundle", arguments, window, cx);
+}
+
+/// Runs `program` in the Rails project's directory in a new terminal tab,
+/// labelled with `display_name` and the arguments.
+fn run_project_command(
+    workspace: &mut Workspace,
+    program: &'static str,
+    display_name: &'static str,
+    arguments: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     with_rails_project_root(
         workspace,
         window,
         cx,
         move |workspace, project_root, window, cx| {
-            let label = command_preview("rails", &arguments);
+            let label = command_preview(display_name, &arguments);
             let command = match spawn_command(
                 workspace,
-                "bin/rails",
+                program,
                 &arguments,
                 project_root,
                 label.clone(),
