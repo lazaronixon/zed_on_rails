@@ -74,9 +74,6 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &zed_actions::rails::Stats, window, cx| {
                 run_rails_command(workspace, vec!["stats".to_string()], window, cx);
             })
-            .register_action(|workspace, _: &zed_actions::rails::TimeZones, window, cx| {
-                run_rails_command(workspace, vec!["time:zones:all".to_string()], window, cx);
-            })
             .register_action(
                 |workspace, _: &zed_actions::rails::AssetsPrecompile, window, cx| {
                     run_rails_command(workspace, vec!["assets:precompile".to_string()], window, cx);

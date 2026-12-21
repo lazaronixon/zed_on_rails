@@ -411,8 +411,6 @@ pub mod rails {
             /// Shows code statistics (lines, classes, methods, test ratio) for the current Rails
             /// project with `rails stats`.
             Stats,
-            /// Lists every time zone Rails knows, with `rails time:zones:all`.
-            TimeZones,
             /// Compiles the current Rails project's assets with `rails assets:precompile`.
             AssetsPrecompile,
             /// Removes old compiled assets with `rails assets:clean`.

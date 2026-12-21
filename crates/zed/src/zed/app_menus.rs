@@ -290,7 +290,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         MenuItem::action("Initializers", zed_actions::rails::Initializers),
                         MenuItem::action("Middleware", zed_actions::rails::Middleware),
                         MenuItem::action("Stats", zed_actions::rails::Stats),
-                        MenuItem::action("All Time Zones", zed_actions::rails::TimeZones),
                     ])),
                     MenuItem::submenu(Menu::new("Assets").items([
                         MenuItem::action("Precompile", zed_actions::rails::AssetsPrecompile),
@@ -382,12 +381,14 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 ])),
                 MenuItem::submenu(Menu::new("Bundler").items([
                     MenuItem::action("Install", zed_actions::rails::BundleInstall),
+                    MenuItem::separator(),
                     MenuItem::action("Add…", zed_actions::rails::BundleAdd),
                     MenuItem::action("Remove…", zed_actions::rails::BundleRemove),
+                    MenuItem::separator(),
+                    MenuItem::action("Outdated", zed_actions::rails::BundleOutdated),
                     MenuItem::action("Update…", zed_actions::rails::BundleUpdateGems),
                     MenuItem::action("Update All…", zed_actions::rails::BundleUpdate),
                     MenuItem::separator(),
-                    MenuItem::action("Outdated", zed_actions::rails::BundleOutdated),
                     MenuItem::action("Open…", zed_actions::rails::BundleOpen),
                 ])),
                 MenuItem::separator(),
