@@ -1,5 +1,9 @@
 mod bundle_add_dialog;
 mod command_picker;
+mod controller_generator_dialog;
+mod generator_form;
+mod migration_generator_dialog;
+mod model_generator_dialog;
 mod new_project;
 mod routes_dialog;
 mod settings_layout;
@@ -31,6 +35,9 @@ pub fn init(cx: &mut App) {
                     new_project::NewProjectDialog::toggle(workspace, window, cx);
                 },
             )
+            .register_action(|workspace, _: &zed_actions::rails::Generate, window, cx| {
+                command_picker::toggle_generate_picker(workspace, window, cx);
+            })
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
                 start_server(workspace, window, cx);
             })

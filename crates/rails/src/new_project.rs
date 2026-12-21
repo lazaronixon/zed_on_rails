@@ -10,7 +10,7 @@ use gpui::{
     PathPromptOptions, Render, ScrollHandle, Task, TaskExt as _, WeakEntity, Window,
 };
 use settings::{DefaultOpenBehavior, Settings as _};
-use ui::{KeyBinding, Modal, ModalFooter, ModalHeader, Section, Switch, ToggleState, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, Section, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, OpenMode, Workspace, WorkspaceSettings};
@@ -684,12 +684,8 @@ impl NewProjectDialog {
             )
             .end_slot(
                 Button::new("create", "Create")
-                    .style(ButtonStyle::Filled)
+                    .style(ButtonStyle::Subtle)
                     .disabled(self.pending_validation.is_some())
-                    .key_binding(
-                        KeyBinding::for_action_in(&menu::Confirm, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
-                    )
                     .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
             )
     }

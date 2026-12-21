@@ -1,0 +1,1021 @@
+use std::rc::Rc;
+
+use gpui::{
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
+    WeakEntity, Window,
+};
+use ui::{IconButton, Modal, ModalFooter, ModalHeader, Section, Tooltip, prelude::*};
+use ui_input::InputField;
+use util::ResultExt as _;
+use workspace::{ModalView, Workspace};
+
+use crate::{
+    run_rails_command,
+    settings_layout::{self, DropdownEntry},
+};
+
+/// The column types offered for a field, as `rails generate model` spells them.
+const FIELD_TYPES: [(&str, &str); 17] = [
+    ("string", "String"),
+    ("text", "Text"),
+    ("integer", "Integer"),
+    ("float", "Float"),
+    ("decimal", "Decimal"),
+    ("boolean", "Boolean"),
+    ("date", "Date"),
+    ("datetime", "Date and time"),
+    ("time", "Time"),
+    ("binary", "Binary"),
+    ("references", "Reference"),
+    ("references{polymorphic}", "Polymorphic reference"),
+    ("attachment", "Attachment"),
+    ("attachments", "Attachments"),
+    ("rich_text", "Rich text"),
+    ("digest", "Password digest"),
+    ("token", "Secure token"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldIndex {
+    #[default]
+    None,
+    Index,
+    Unique,
+}
+
+impl FieldIndex {
+    const ALL: [Self; 3] = [Self::None, Self::Index, Self::Unique];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "No index",
+            Self::Index => "Index",
+            Self::Unique => "Unique",
+        }
+    }
+
+    fn suffix(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Index => Some("index"),
+            Self::Unique => Some("uniq"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelField {
+    pub name: String,
+    /// A type from the generator's list, such as `string` or `references`.
+    pub field_type: String,
+    pub index: FieldIndex,
+}
+
+impl ModelField {
+    /// The field as the generator takes it, such as `email:string:uniq`.
+    pub(crate) fn argument(&self) -> Option<String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let mut argument = format!("{name}:{}", self.field_type);
+        if let Some(suffix) = self.index.suffix() {
+            argument.push(':');
+            argument.push_str(suffix);
+        }
+        Some(argument)
+    }
+}
+
+/// The generators that create a model from a list of fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelGenerator {
+    /// A model with its migration.
+    #[default]
+    Model,
+    /// A model plus a controller and a `resources` route.
+    Resource,
+    /// A resource whose controller has every RESTful action, with views.
+    Scaffold,
+    /// A scaffold's controller and views for a model that already exists.
+    ScaffoldController,
+}
+
+impl ModelGenerator {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "model" => Some(Self::Model),
+            "resource" => Some(Self::Resource),
+            "scaffold" => Some(Self::Scaffold),
+            "scaffold_controller" => Some(Self::ScaffoldController),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Resource => "resource",
+            Self::Scaffold => "scaffold",
+            Self::ScaffoldController => "scaffold_controller",
+        }
+    }
+
+    fn has_model(self) -> bool {
+        self != Self::ScaffoldController
+    }
+
+    fn has_controller(self) -> bool {
+        self != Self::Model
+    }
+
+    /// Whether the controller gets every RESTful action, which brings the
+    /// API-only and system test options.
+    fn is_scaffold(self) -> bool {
+        matches!(self, Self::Scaffold | Self::ScaffoldController)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelGeneratorOptions {
+    pub generator: ModelGenerator,
+    pub name: String,
+    pub fields: Vec<ModelField>,
+    /// Only used by generators that make a model, like the switches from
+    /// `migration` to `fixture`.
+    pub parent: String,
+    /// The existing model a [`ModelGenerator::ScaffoldController`] is for,
+    /// when it isn't the one its name implies.
+    pub model_name: String,
+    /// The controller's action names, separated by spaces or commas. Only
+    /// used by [`ModelGenerator::Resource`].
+    pub actions: String,
+    /// Only used by scaffolds, like `system_tests`.
+    pub api: bool,
+    pub system_tests: bool,
+    /// Only used by generators that make a controller, like `helper` and `views`.
+    pub resource_route: bool,
+    pub helper: bool,
+    pub views: bool,
+    pub migration: bool,
+    pub timestamps: bool,
+    pub indexes: bool,
+    pub fixture: bool,
+    pub tests: bool,
+    pub pretend: bool,
+    pub force: bool,
+}
+
+impl Default for ModelGeneratorOptions {
+    fn default() -> Self {
+        Self {
+            generator: ModelGenerator::default(),
+            name: String::new(),
+            fields: Vec::new(),
+            parent: String::new(),
+            model_name: String::new(),
+            actions: String::new(),
+            api: false,
+            system_tests: false,
+            resource_route: true,
+            helper: true,
+            views: true,
+            migration: true,
+            timestamps: true,
+            indexes: true,
+            fixture: true,
+            tests: true,
+            pretend: false,
+            force: false,
+        }
+    }
+}
+
+impl ModelGeneratorOptions {
+    /// Arguments for `bin/rails`, unquoted.
+    pub fn arguments(&self) -> Vec<String> {
+        let mut arguments = vec![
+            "generate".to_string(),
+            self.generator.name().to_string(),
+            self.name.trim().to_string(),
+        ];
+        arguments.extend(self.fields.iter().filter_map(ModelField::argument));
+        let has_model = self.generator.has_model();
+        let parent = self.parent.trim();
+        if has_model && !parent.is_empty() {
+            arguments.push(format!("--parent={parent}"));
+        }
+        let model_name = self.model_name.trim();
+        if self.generator == ModelGenerator::ScaffoldController && !model_name.is_empty() {
+            arguments.push(format!("--model-name={model_name}"));
+        }
+        let has_controller = self.generator.has_controller();
+        let is_scaffold = self.generator.is_scaffold();
+        let has_views = !(is_scaffold && self.api);
+        if self.generator == ModelGenerator::Resource {
+            let actions: Vec<&str> = self
+                .actions
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .filter(|action| !action.is_empty())
+                .collect();
+            if !actions.is_empty() {
+                arguments.push("--actions".to_string());
+                arguments.extend(actions.into_iter().map(str::to_string));
+                // Otherwise the controller also adds a `get` route per action,
+                // which the `resources` route already covers.
+                if self.resource_route {
+                    arguments.push("--skip-routes".to_string());
+                }
+            }
+        }
+        let flags = [
+            (is_scaffold && self.api, "--api"),
+            (
+                has_controller && !self.resource_route,
+                "--no-resource-route",
+            ),
+            (has_controller && !self.helper, "--no-helper"),
+            (
+                has_controller && has_views && !self.views,
+                "--no-template-engine",
+            ),
+            (
+                is_scaffold && has_views && self.system_tests,
+                "--system-tests=true",
+            ),
+            (has_model && !self.migration, "--no-migration"),
+            (has_model && !self.timestamps, "--no-timestamps"),
+            (has_model && !self.indexes, "--no-indexes"),
+            (has_model && !self.fixture, "--no-fixture"),
+            (!self.tests, "--no-test-framework"),
+            (self.pretend, "--pretend"),
+            (self.force, "--force"),
+        ];
+        arguments.extend(
+            flags
+                .into_iter()
+                .filter(|(enabled, _)| *enabled)
+                .map(|(_, flag)| flag.to_string()),
+        );
+        arguments
+    }
+}
+
+/// A field row in the dialog. `id` stays the same while rows are added and
+/// removed, so each row keeps its own element ids.
+struct FieldRow {
+    id: usize,
+    name_input: Entity<InputField>,
+    field_type: &'static str,
+    index: FieldIndex,
+}
+
+/// The Fields section that the generator dialogs share: one row per column,
+/// with its name, type and index.
+pub(crate) struct FieldList {
+    rows: Vec<FieldRow>,
+    next_id: usize,
+    description: SharedString,
+}
+
+impl FieldList {
+    pub(crate) fn new(
+        description: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            rows: Vec::new(),
+            next_id: 0,
+            description: description.into(),
+        };
+        this.push(window, cx);
+        this
+    }
+
+    pub(crate) fn set_description(
+        &mut self,
+        description: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.description = description.into();
+        cx.notify();
+    }
+
+    pub(crate) fn fields(&self, cx: &App) -> Vec<ModelField> {
+        self.rows
+            .iter()
+            .map(|row| ModelField {
+                name: row.name_input.read(cx).text(cx),
+                field_type: row.field_type.to_string(),
+                index: row.index,
+            })
+            .collect()
+    }
+
+    fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputField> {
+        let name_input = cx.new(|cx| InputField::new(window, cx, "field name"));
+        self.rows.push(FieldRow {
+            id: self.next_id,
+            name_input: name_input.clone(),
+            field_type: FIELD_TYPES[0].0,
+            index: FieldIndex::default(),
+        });
+        self.next_id += 1;
+        name_input
+    }
+
+    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_input = self.push(window, cx);
+        window.focus(&name_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn remove(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.rows.retain(|row| row.id != id);
+        cx.notify();
+    }
+
+    fn update_row(&mut self, id: usize, update: impl FnOnce(&mut FieldRow)) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            update(row);
+        }
+    }
+
+    fn render_row(
+        &self,
+        row: &FieldRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let this = cx.weak_entity();
+        let id = row.id;
+        let type_label = FIELD_TYPES
+            .iter()
+            .find(|(field_type, _)| *field_type == row.field_type)
+            .map_or(row.field_type, |(_, label)| label);
+        let type_entries = FIELD_TYPES
+            .iter()
+            .map(|&(field_type, label)| {
+                let this = this.clone();
+                DropdownEntry {
+                    label: label.into(),
+                    on_select: Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.update_row(id, |row| row.field_type = field_type);
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                }
+            })
+            .collect();
+        let index_entries = FieldIndex::ALL
+            .into_iter()
+            .map(|index| {
+                let this = this.clone();
+                DropdownEntry {
+                    label: index.label().into(),
+                    on_select: Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.update_row(id, |row| row.index = index);
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                }
+            })
+            .collect();
+
+        h_flex()
+            .w_full()
+            .py_1()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(row.name_input.clone()))
+            .child(settings_layout::dropdown(
+                &format!("field-type-{id}"),
+                type_label,
+                type_entries,
+                window,
+                cx,
+            ))
+            .child(settings_layout::dropdown(
+                &format!("field-index-{id}"),
+                row.index.label(),
+                index_entries,
+                window,
+                cx,
+            ))
+            .child(
+                IconButton::new(("remove-field", id), IconName::Trash)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text("Remove Field"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for FieldList {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows: Vec<AnyElement> = self
+            .rows
+            .iter()
+            .map(|row| self.render_row(row, window, cx))
+            .collect();
+        v_flex()
+            .w_full()
+            .child(settings_layout::section_header("Fields", cx))
+            .child(
+                Label::new(self.description.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(v_flex().w_full().pt_1().children(rows))
+            .child(
+                h_flex().pt_1().child(
+                    Button::new("add-field", "Add Field")
+                        .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                        .style(ButtonStyle::Subtle)
+                        .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
+                ),
+            )
+    }
+}
+
+pub(crate) struct ModelGeneratorDialog {
+    generator: ModelGenerator,
+    workspace: WeakEntity<Workspace>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    name_input: Entity<InputField>,
+    parent_input: Entity<InputField>,
+    model_name_input: Entity<InputField>,
+    actions_input: Entity<InputField>,
+    fields: Entity<FieldList>,
+    api: bool,
+    system_tests: bool,
+    resource_route: bool,
+    helper: bool,
+    views: bool,
+    migration: bool,
+    timestamps: bool,
+    indexes: bool,
+    fixture: bool,
+    tests: bool,
+    pretend: bool,
+    force: bool,
+    error: Option<SharedString>,
+}
+
+impl ModelGeneratorDialog {
+    pub(crate) fn new(
+        generator: ModelGenerator,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let defaults = ModelGeneratorOptions::default();
+        Self {
+            generator,
+            workspace,
+            name_input: cx.new(|cx| InputField::new(window, cx, "admin/account")),
+            parent_input: cx.new(|cx| InputField::new(window, cx, "ApplicationRecord")),
+            model_name_input: cx.new(|cx| InputField::new(window, cx, "Account")),
+            actions_input: cx.new(|cx| InputField::new(window, cx, "index show")),
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            fields: cx.new(|cx| {
+                let description = if generator.has_model() {
+                    "The model's columns. Timestamps are added for you, and fields left \
+                     without a name are skipped."
+                } else {
+                    "The model's attributes, shown in the views and used by the tests. \
+                     Nothing is added to the database."
+                };
+                FieldList::new(description, window, cx)
+            }),
+            api: defaults.api,
+            system_tests: defaults.system_tests,
+            resource_route: defaults.resource_route,
+            helper: defaults.helper,
+            views: defaults.views,
+            migration: defaults.migration,
+            timestamps: defaults.timestamps,
+            indexes: defaults.indexes,
+            fixture: defaults.fixture,
+            tests: defaults.tests,
+            pretend: defaults.pretend,
+            force: defaults.force,
+            error: None,
+        }
+    }
+
+    fn options(&self, cx: &App) -> ModelGeneratorOptions {
+        ModelGeneratorOptions {
+            generator: self.generator,
+            name: self.name_input.read(cx).text(cx),
+            fields: self.fields.read(cx).fields(cx),
+            parent: self.parent_input.read(cx).text(cx),
+            model_name: self.model_name_input.read(cx).text(cx),
+            actions: self.actions_input.read(cx).text(cx),
+            api: self.api,
+            system_tests: self.system_tests,
+            resource_route: self.resource_route,
+            helper: self.helper,
+            views: self.views,
+            migration: self.migration,
+            timestamps: self.timestamps,
+            indexes: self.indexes,
+            fixture: self.fixture,
+            tests: self.tests,
+            pretend: self.pretend,
+            force: self.force,
+        }
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(window, cx);
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.options(cx);
+        if options.name.trim().is_empty() {
+            let noun = match self.generator {
+                ModelGenerator::Model | ModelGenerator::ScaffoldController => "model",
+                ModelGenerator::Resource => "resource",
+                ModelGenerator::Scaffold => "scaffold",
+            };
+            self.error = Some(format!("Enter the name of the {noun}.").into());
+            self.scroll_handle.set_offset(Default::default());
+            window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
+        let arguments = options.arguments();
+        cx.emit(DismissEvent);
+        self.workspace
+            .update(cx, |workspace, cx| {
+                run_rails_command(workspace, arguments, window, cx)
+            })
+            .log_err();
+    }
+
+    fn render_model_section(&self, cx: &Context<Self>) -> AnyElement {
+        if self.generator == ModelGenerator::ScaffoldController {
+            let rows = vec![
+                settings_layout::row(
+                    "Name",
+                    Some(
+                        "The model's name, singular. The controller takes its plural. Use a \
+                         path for a module."
+                            .into(),
+                    ),
+                    settings_layout::text_input(&self.name_input),
+                ),
+                settings_layout::row(
+                    "Model class",
+                    Some("The existing model, when the name doesn't match it.".into()),
+                    settings_layout::text_input(&self.model_name_input),
+                ),
+            ];
+            return settings_layout::group("Model", rows, cx).into_any_element();
+        }
+        let rows = vec![
+            settings_layout::row(
+                "Name",
+                Some("Singular, CamelCased or under_scored. Use a path for a module.".into()),
+                settings_layout::text_input(&self.name_input),
+            ),
+            settings_layout::row(
+                "Parent class",
+                Some("Name another model for single table inheritance.".into()),
+                settings_layout::text_input(&self.parent_input),
+            ),
+        ];
+        settings_layout::group("Model", rows, cx).into_any_element()
+    }
+
+    fn render_controller_section(&self, cx: &Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let is_scaffold = self.generator.is_scaffold();
+        let has_views = !(is_scaffold && self.api);
+        let mut rows = Vec::new();
+        if is_scaffold {
+            rows.push(settings_layout::row(
+                "API only",
+                Some("A controller that renders JSON, with no views.".into()),
+                settings_layout::switch("api", self.api, this.clone(), |this, value| {
+                    this.api = value
+                }),
+            ));
+        } else {
+            rows.push(settings_layout::row(
+                "Actions",
+                Some("Leave empty for a controller without actions.".into()),
+                settings_layout::text_input(&self.actions_input),
+            ));
+        }
+        rows.push(settings_layout::row(
+            "Route",
+            Some("Add resources for the model to config/routes.rb.".into()),
+            settings_layout::switch(
+                "resource-route",
+                self.resource_route,
+                this.clone(),
+                |this, value| this.resource_route = value,
+            ),
+        ));
+        rows.push(settings_layout::row(
+            "Helper",
+            Some("Create a helper module in app/helpers.".into()),
+            settings_layout::switch("helper", self.helper, this.clone(), |this, value| {
+                this.helper = value
+            }),
+        ));
+        if has_views {
+            rows.push(settings_layout::row(
+                "Views",
+                Some("Create a view for each action in app/views.".into()),
+                settings_layout::switch("views", self.views, this.clone(), |this, value| {
+                    this.views = value
+                }),
+            ));
+        }
+        if is_scaffold && has_views {
+            rows.push(settings_layout::row(
+                "System tests",
+                Some("Create browser tests that click through the pages.".into()),
+                settings_layout::switch("system-tests", self.system_tests, this, |this, value| {
+                    this.system_tests = value
+                }),
+            ));
+        }
+        settings_layout::group("Controller", rows, cx).into_any_element()
+    }
+
+    fn render_generate_section(&self, cx: &Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let tests_row = settings_layout::row(
+            "Tests",
+            Some(match self.generator {
+                ModelGenerator::Model => "Create a test for the model.".into(),
+                ModelGenerator::Resource | ModelGenerator::Scaffold => {
+                    "Create tests for the model and the controller.".into()
+                }
+                ModelGenerator::ScaffoldController => "Create a test for the controller.".into(),
+            }),
+            settings_layout::switch("tests", self.tests, this.clone(), |this, value| {
+                this.tests = value
+            }),
+        );
+        if !self.generator.has_model() {
+            return settings_layout::group("Generate", vec![tests_row], cx).into_any_element();
+        }
+        let rows = vec![
+            settings_layout::row(
+                "Migration",
+                Some("Create a migration that adds the table.".into()),
+                settings_layout::switch(
+                    "migration",
+                    self.migration,
+                    this.clone(),
+                    |this, value| this.migration = value,
+                ),
+            ),
+            settings_layout::row(
+                "Timestamps",
+                Some("Add created_at and updated_at columns.".into()),
+                settings_layout::switch(
+                    "timestamps",
+                    self.timestamps,
+                    this.clone(),
+                    |this, value| this.timestamps = value,
+                ),
+            ),
+            settings_layout::row(
+                "Indexes for references",
+                Some("Index every reference column.".into()),
+                settings_layout::switch("indexes", self.indexes, this.clone(), |this, value| {
+                    this.indexes = value
+                }),
+            ),
+            settings_layout::row(
+                "Fixture",
+                Some("Create sample records for tests.".into()),
+                settings_layout::switch("fixture", self.fixture, this, |this, value| {
+                    this.fixture = value
+                }),
+            ),
+            tests_row,
+        ];
+        settings_layout::group("Generate", rows, cx).into_any_element()
+    }
+
+    fn render_run_section(&self, cx: &Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let rows = vec![
+            settings_layout::row(
+                "Preview only",
+                Some("List the files it would create without changing anything.".into()),
+                settings_layout::switch("pretend", self.pretend, this.clone(), |this, value| {
+                    this.pretend = value
+                }),
+            ),
+            settings_layout::row(
+                "Overwrite existing files",
+                Some("Replace files that already exist instead of asking.".into()),
+                settings_layout::switch("force", self.force, this, |this, value| {
+                    this.force = value
+                }),
+            ),
+        ];
+        settings_layout::group("Run", rows, cx).into_any_element()
+    }
+}
+
+impl EventEmitter<DismissEvent> for ModelGeneratorDialog {}
+
+impl ModalView for ModelGeneratorDialog {}
+
+impl Focusable for ModelGeneratorDialog {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.name_input.read(cx).focus_handle(cx)
+    }
+}
+
+impl Render for ModelGeneratorDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = self.error.clone();
+        let (headline, description) = match self.generator {
+            ModelGenerator::Model => (
+                "Generate Model",
+                "Creates a model with its migration, fixture and test, with rails generate model.",
+            ),
+            ModelGenerator::Resource => (
+                "Generate Resource",
+                "Creates a model with its migration, a controller and a resources route, with \
+                 rails generate resource.",
+            ),
+            ModelGenerator::Scaffold => (
+                "Generate Scaffold",
+                "Creates a model, a controller with every action, its views and routes, with \
+                 rails generate scaffold.",
+            ),
+            ModelGenerator::ScaffoldController => (
+                "Generate Scaffold Controller",
+                "Creates a controller with every action and its views for an existing model, \
+                 with rails generate scaffold_controller.",
+            ),
+        };
+        v_flex()
+            .key_context("RailsModelGeneratorDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .elevation_3(cx)
+            .w(rems(44.))
+            .max_h(rems(44.))
+            .child(
+                Modal::new("rails-generate-model", Some(self.scroll_handle.clone()))
+                    .header(
+                        ModalHeader::new()
+                            .headline(headline)
+                            .description(description)
+                            .show_dismiss_button(true),
+                    )
+                    .section(
+                        Section::new()
+                            .child(self.render_model_section(cx))
+                            .child(self.fields.clone())
+                            .when(self.generator.has_controller(), |section| {
+                                section.child(self.render_controller_section(cx))
+                            })
+                            .child(self.render_generate_section(cx))
+                            .child(self.render_run_section(cx)),
+                    )
+                    .footer(
+                        ModalFooter::new()
+                            .start_slot::<Label>(
+                                error.map(|error| Label::new(error).color(Color::Error)),
+                            )
+                            .end_slot(settings_layout::generator_footer_buttons(
+                                self.generator.name(),
+                                self.workspace.clone(),
+                                Button::new("generate", "Generate").on_click(
+                                    cx.listener(|this, _, window, cx| this.run(window, cx)),
+                                ),
+                                cx,
+                            )),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(name: &str, field_type: &str, index: FieldIndex) -> ModelField {
+        ModelField {
+            name: name.to_string(),
+            field_type: field_type.to_string(),
+            index,
+        }
+    }
+
+    #[test]
+    fn test_arguments() {
+        let options = ModelGeneratorOptions {
+            name: " account ".to_string(),
+            fields: vec![field("  ", "string", FieldIndex::None)],
+            ..Default::default()
+        };
+        assert_eq!(options.arguments(), ["generate", "model", "account"]);
+
+        let options = ModelGeneratorOptions {
+            name: "product".to_string(),
+            fields: vec![
+                field("title", "string", FieldIndex::None),
+                field("sku", "string", FieldIndex::Unique),
+                field("supplier", "references{polymorphic}", FieldIndex::Index),
+            ],
+            parent: "Item".to_string(),
+            // Controller options only apply to resources.
+            actions: "index".to_string(),
+            resource_route: false,
+            helper: false,
+            views: false,
+            migration: false,
+            timestamps: false,
+            indexes: false,
+            fixture: false,
+            tests: false,
+            pretend: true,
+            force: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            options.arguments(),
+            [
+                "generate",
+                "model",
+                "product",
+                "title:string",
+                "sku:string:uniq",
+                "supplier:references{polymorphic}:index",
+                "--parent=Item",
+                "--no-migration",
+                "--no-timestamps",
+                "--no-indexes",
+                "--no-fixture",
+                "--no-test-framework",
+                "--pretend",
+                "--force",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_scaffold_arguments() {
+        let options = ModelGeneratorOptions {
+            generator: ModelGenerator::Scaffold,
+            name: "product".to_string(),
+            fields: vec![field("title", "string", FieldIndex::None)],
+            // Scaffolds always get every action.
+            actions: "index".to_string(),
+            views: false,
+            system_tests: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            options.arguments(),
+            [
+                "generate",
+                "scaffold",
+                "product",
+                "title:string",
+                "--no-template-engine",
+                "--system-tests=true",
+            ]
+        );
+
+        // An API controller has no views, so their options are left out.
+        let options = ModelGeneratorOptions {
+            generator: ModelGenerator::Scaffold,
+            name: "product".to_string(),
+            api: true,
+            views: false,
+            system_tests: true,
+            helper: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            options.arguments(),
+            ["generate", "scaffold", "product", "--api", "--no-helper"]
+        );
+    }
+
+    #[test]
+    fn test_scaffold_controller_arguments() {
+        // Model options are left out: this generator doesn't make a model.
+        let options = ModelGeneratorOptions {
+            generator: ModelGenerator::ScaffoldController,
+            name: "admin/product".to_string(),
+            fields: vec![field("title", "string", FieldIndex::None)],
+            parent: "Item".to_string(),
+            model_name: " Product ".to_string(),
+            api: true,
+            resource_route: false,
+            helper: false,
+            migration: false,
+            timestamps: false,
+            indexes: false,
+            fixture: false,
+            tests: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            options.arguments(),
+            [
+                "generate",
+                "scaffold_controller",
+                "admin/product",
+                "title:string",
+                "--model-name=Product",
+                "--api",
+                "--no-resource-route",
+                "--no-helper",
+                "--no-test-framework",
+            ]
+        );
+
+        let options = ModelGeneratorOptions {
+            generator: ModelGenerator::ScaffoldController,
+            name: "product".to_string(),
+            system_tests: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            options.arguments(),
+            [
+                "generate",
+                "scaffold_controller",
+                "product",
+                "--system-tests=true",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_resource_arguments() {
+        let options = ModelGeneratorOptions {
+            generator: ModelGenerator::Resource,
+            name: "product".to_string(),
+            fields: vec![field("title", "string", FieldIndex::None)],
+            actions: "index, show".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            options.arguments(),
+            [
+                "generate",
+                "resource",
+                "product",
+                "title:string",
+                "--actions",
+                "index",
+                "show",
+                "--skip-routes",
+            ]
+        );
+
+        let options = ModelGeneratorOptions {
+            generator: ModelGenerator::Resource,
+            name: "product".to_string(),
+            actions: "index".to_string(),
+            resource_route: false,
+            helper: false,
+            views: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            options.arguments(),
+            [
+                "generate",
+                "resource",
+                "product",
+                "--actions",
+                "index",
+                "--no-resource-route",
+                "--no-helper",
+                "--no-template-engine",
+            ]
+        );
+    }
+}

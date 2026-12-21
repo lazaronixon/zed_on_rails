@@ -2,7 +2,7 @@ use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
     Window,
 };
-use ui::{KeyBinding, Modal, ModalFooter, ModalHeader, Section, Switch, ToggleState, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, Section, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
@@ -149,15 +149,7 @@ impl Render for RoutesDialog {
                     .footer(
                         ModalFooter::new().end_slot(
                             Button::new("run", "Run")
-                                .style(ButtonStyle::Filled)
-                                .key_binding(
-                                    KeyBinding::for_action_in(
-                                        &menu::Confirm,
-                                        &self.focus_handle,
-                                        cx,
-                                    )
-                                    .size(rems_from_px(12_f32)),
-                                )
+                                .style(ButtonStyle::Subtle)
                                 .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
                         ),
                     ),

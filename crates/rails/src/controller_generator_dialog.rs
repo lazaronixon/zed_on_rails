@@ -1,0 +1,337 @@
+use gpui::{
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
+    WeakEntity, Window,
+};
+use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
+use ui_input::InputField;
+use util::ResultExt as _;
+use workspace::{ModalView, Workspace};
+
+use crate::{run_rails_command, settings_layout};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControllerGeneratorOptions {
+    pub name: String,
+    /// Action names, separated by spaces or commas.
+    pub actions: String,
+    pub parent: String,
+    pub routes: bool,
+    pub helper: bool,
+    pub views: bool,
+    pub tests: bool,
+    pub pretend: bool,
+    pub force: bool,
+}
+
+impl Default for ControllerGeneratorOptions {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            actions: String::new(),
+            parent: String::new(),
+            routes: true,
+            helper: true,
+            views: true,
+            tests: true,
+            pretend: false,
+            force: false,
+        }
+    }
+}
+
+impl ControllerGeneratorOptions {
+    /// Arguments for `bin/rails`, unquoted.
+    pub fn arguments(&self) -> Vec<String> {
+        let mut arguments = vec![
+            "generate".to_string(),
+            "controller".to_string(),
+            self.name.trim().to_string(),
+        ];
+        arguments.extend(
+            self.actions
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .filter(|action| !action.is_empty())
+                .map(str::to_string),
+        );
+        let parent = self.parent.trim();
+        if !parent.is_empty() {
+            arguments.push(format!("--parent={parent}"));
+        }
+        let flags = [
+            (!self.routes, "--skip-routes"),
+            (!self.helper, "--no-helper"),
+            (!self.views, "--no-template-engine"),
+            (!self.tests, "--no-test-framework"),
+            (self.pretend, "--pretend"),
+            (self.force, "--force"),
+        ];
+        arguments.extend(
+            flags
+                .into_iter()
+                .filter(|(enabled, _)| *enabled)
+                .map(|(_, flag)| flag.to_string()),
+        );
+        arguments
+    }
+}
+
+pub(crate) struct ControllerGeneratorDialog {
+    workspace: WeakEntity<Workspace>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    name_input: Entity<InputField>,
+    actions_input: Entity<InputField>,
+    parent_input: Entity<InputField>,
+    routes: bool,
+    helper: bool,
+    views: bool,
+    tests: bool,
+    pretend: bool,
+    force: bool,
+    error: Option<SharedString>,
+}
+
+impl ControllerGeneratorDialog {
+    pub(crate) fn new(
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut input = |placeholder: &str| cx.new(|cx| InputField::new(window, cx, placeholder));
+        let defaults = ControllerGeneratorOptions::default();
+        Self {
+            workspace,
+            name_input: input("admin/dashboard"),
+            actions_input: input("index show"),
+            parent_input: input("ApplicationController"),
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            routes: defaults.routes,
+            helper: defaults.helper,
+            views: defaults.views,
+            tests: defaults.tests,
+            pretend: defaults.pretend,
+            force: defaults.force,
+            error: None,
+        }
+    }
+
+    fn options(&self, cx: &App) -> ControllerGeneratorOptions {
+        ControllerGeneratorOptions {
+            name: self.name_input.read(cx).text(cx),
+            actions: self.actions_input.read(cx).text(cx),
+            parent: self.parent_input.read(cx).text(cx),
+            routes: self.routes,
+            helper: self.helper,
+            views: self.views,
+            tests: self.tests,
+            pretend: self.pretend,
+            force: self.force,
+        }
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(window, cx);
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.options(cx);
+        if options.name.trim().is_empty() {
+            self.error = Some("Enter the name of the controller.".into());
+            self.scroll_handle.set_offset(Default::default());
+            window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
+        let arguments = options.arguments();
+        cx.emit(DismissEvent);
+        self.workspace
+            .update(cx, |workspace, cx| {
+                run_rails_command(workspace, arguments, window, cx)
+            })
+            .log_err();
+    }
+
+    fn render_controller_section(&self, cx: &Context<Self>) -> AnyElement {
+        let rows = vec![
+            settings_layout::row(
+                "Name",
+                Some("CamelCased or under_scored. Use a path for a module.".into()),
+                settings_layout::text_input(&self.name_input),
+            ),
+            settings_layout::row(
+                "Actions",
+                Some("Each action gets a method, a view and a route.".into()),
+                settings_layout::text_input(&self.actions_input),
+            ),
+            settings_layout::row(
+                "Parent class",
+                Some("The class the controller inherits from.".into()),
+                settings_layout::text_input(&self.parent_input),
+            ),
+        ];
+        settings_layout::group("Controller", rows, cx).into_any_element()
+    }
+
+    fn render_generate_section(&self, cx: &Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let rows = vec![
+            settings_layout::row(
+                "Routes",
+                Some("Add a route for each action to config/routes.rb.".into()),
+                settings_layout::switch("routes", self.routes, this.clone(), |this, value| {
+                    this.routes = value
+                }),
+            ),
+            settings_layout::row(
+                "Helper",
+                Some("Create a helper module in app/helpers.".into()),
+                settings_layout::switch("helper", self.helper, this.clone(), |this, value| {
+                    this.helper = value
+                }),
+            ),
+            settings_layout::row(
+                "Views",
+                Some("Create a view for each action in app/views.".into()),
+                settings_layout::switch("views", self.views, this.clone(), |this, value| {
+                    this.views = value
+                }),
+            ),
+            settings_layout::row(
+                "Tests",
+                Some("Create a test for the controller.".into()),
+                settings_layout::switch("tests", self.tests, this, |this, value| {
+                    this.tests = value
+                }),
+            ),
+        ];
+        settings_layout::group("Generate", rows, cx).into_any_element()
+    }
+
+    fn render_run_section(&self, cx: &Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let rows = vec![
+            settings_layout::row(
+                "Preview only",
+                Some("List the files it would create without changing anything.".into()),
+                settings_layout::switch("pretend", self.pretend, this.clone(), |this, value| {
+                    this.pretend = value
+                }),
+            ),
+            settings_layout::row(
+                "Overwrite existing files",
+                Some("Replace files that already exist instead of asking.".into()),
+                settings_layout::switch("force", self.force, this, |this, value| {
+                    this.force = value
+                }),
+            ),
+        ];
+        settings_layout::group("Run", rows, cx).into_any_element()
+    }
+}
+
+impl EventEmitter<DismissEvent> for ControllerGeneratorDialog {}
+
+impl ModalView for ControllerGeneratorDialog {}
+
+impl Focusable for ControllerGeneratorDialog {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.name_input.read(cx).focus_handle(cx)
+    }
+}
+
+impl Render for ControllerGeneratorDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = self.error.clone();
+        v_flex()
+            .key_context("RailsControllerGeneratorDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .elevation_3(cx)
+            .w(rems(40.))
+            .max_h(rems(44.))
+            .child(
+                Modal::new(
+                    "rails-generate-controller",
+                    Some(self.scroll_handle.clone()),
+                )
+                .header(
+                    ModalHeader::new()
+                        .headline("Generate Controller")
+                        .description(
+                            "Creates a controller, with views, routes, a helper and a test, \
+                                 with rails generate controller.",
+                        )
+                        .show_dismiss_button(true),
+                )
+                .section(
+                    Section::new()
+                        .child(self.render_controller_section(cx))
+                        .child(self.render_generate_section(cx))
+                        .child(self.render_run_section(cx)),
+                )
+                .footer(
+                    ModalFooter::new()
+                        .start_slot::<Label>(
+                            error.map(|error| Label::new(error).color(Color::Error)),
+                        )
+                        .end_slot(settings_layout::generator_footer_buttons(
+                            "controller",
+                            self.workspace.clone(),
+                            Button::new("generate", "Generate")
+                                .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+                            cx,
+                        )),
+                ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_arguments() {
+        let options = ControllerGeneratorOptions {
+            name: " users ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(options.arguments(), ["generate", "controller", "users"]);
+
+        let options = ControllerGeneratorOptions {
+            name: "admin/dashboard".to_string(),
+            actions: "index, show  edit".to_string(),
+            parent: "AdminController".to_string(),
+            routes: false,
+            helper: false,
+            views: false,
+            tests: false,
+            pretend: true,
+            force: true,
+        };
+        assert_eq!(
+            options.arguments(),
+            [
+                "generate",
+                "controller",
+                "admin/dashboard",
+                "index",
+                "show",
+                "edit",
+                "--parent=AdminController",
+                "--skip-routes",
+                "--no-helper",
+                "--no-template-engine",
+                "--no-test-framework",
+                "--pretend",
+                "--force",
+            ]
+        );
+    }
+}

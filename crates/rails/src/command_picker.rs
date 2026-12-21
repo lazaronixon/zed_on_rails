@@ -15,7 +15,14 @@ use ui::{ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
-use crate::{Database, run_bundle_command, run_rails_command, with_rails_project_root};
+use crate::{
+    Database,
+    controller_generator_dialog::ControllerGeneratorDialog,
+    generator_form::{GeneratorForm, parse_generator_help},
+    migration_generator_dialog::MigrationGeneratorDialog,
+    model_generator_dialog::{ModelGenerator, ModelGeneratorDialog},
+    run_bundle_command, run_rails_command, with_rails_project_root,
+};
 
 /// The migration tasks that take a `VERSION`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +81,8 @@ enum ChoiceRun {
     BundleCommand(Vec<String>),
     /// Opens this gem's installed source in a new window.
     OpenGem(String),
+    /// Opens the form for this generator, built from its `--help`.
+    OpenGeneratorForm(String),
 }
 
 /// Lists the project's migrations and runs `db:migrate:up` or `db:migrate:down`
@@ -398,6 +407,7 @@ fn open_gem(
                 "bundle",
                 project_root,
                 vec!["info".to_string(), "--path".to_string(), gem.clone()],
+                true,
                 cx,
             );
             let app_state = workspace.app_state().clone();
@@ -665,15 +675,182 @@ pub(crate) fn toggle_run_script_picker(
     );
 }
 
+/// One generator listed by `rails generate`.
+#[derive(Debug, PartialEq)]
+pub struct Generator {
+    pub name: String,
+    /// The heading it is listed under, such as `Rails` or `ActiveRecord`.
+    pub group: String,
+}
+
+/// Reads the generators from the output of `rails generate`, which lists them
+/// under unindented `Group:` headings after "Please choose a generator below.".
+pub fn parse_generators(output: &str) -> Vec<Generator> {
+    let mut generators = Vec::new();
+    let mut group = None;
+    let lines = output
+        .lines()
+        .skip_while(|line| !line.starts_with("Please choose a generator"))
+        .skip(1);
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            group = line.strip_suffix(':').map(str::to_string);
+        } else if let Some(group) = &group {
+            generators.push(Generator {
+                name: line.trim().to_string(),
+                group: group.clone(),
+            });
+        }
+    }
+    generators
+}
+
+/// Lists the generators the project's `rails generate` reports. Picking one
+/// opens a form built from its `--help`.
+pub(crate) fn toggle_generate_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        |workspace, project_root, window, cx| {
+            let output = rails_output(workspace, project_root, vec!["generate".to_string()], cx);
+            cx.spawn_in(window, async move |workspace, cx| {
+                let output = output.await;
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let generators = match output {
+                            Ok(output) => parse_generators(&output),
+                            Err(error) => {
+                                workspace.show_error(format!("{error:#}"), cx);
+                                return;
+                            }
+                        };
+                        if generators.is_empty() {
+                            workspace.show_error(
+                                "`rails generate` listed no generators.".to_string(),
+                                cx,
+                            );
+                            return;
+                        }
+                        let choices = generators
+                            .into_iter()
+                            .map(|generator| CommandChoice {
+                                run: ChoiceRun::OpenGeneratorForm(generator.name.clone()),
+                                label: generator.name,
+                                detail: generator.group,
+                            })
+                            .collect();
+                        toggle_command_picker(workspace, "Generate…", choices, window, cx);
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
+/// Opens the dialog made for a generator, or else a form built from what its
+/// `--help` says it takes.
+fn toggle_generator_form(
+    workspace: &mut Workspace,
+    generator: String,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let workspace_handle = cx.weak_entity();
+    match generator.as_str() {
+        "controller" => {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                ControllerGeneratorDialog::new(workspace_handle, window, cx)
+            });
+            return;
+        }
+        "migration" => {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                MigrationGeneratorDialog::new(workspace_handle, window, cx)
+            });
+            return;
+        }
+        _ => {}
+    }
+    if let Some(model_generator) = ModelGenerator::from_name(&generator) {
+        workspace.toggle_modal(window, cx, |window, cx| {
+            ModelGeneratorDialog::new(model_generator, workspace_handle, window, cx)
+        });
+        return;
+    }
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let output = rails_output(
+                workspace,
+                project_root,
+                vec![
+                    "generate".to_string(),
+                    generator.clone(),
+                    "--help".to_string(),
+                ],
+                cx,
+            );
+            cx.spawn_in(window, async move |workspace, cx| {
+                let output = output.await;
+                workspace
+                    .update_in(cx, |workspace, window, cx| match output {
+                        Ok(output) => {
+                            let help = parse_generator_help(&generator, &output);
+                            let workspace_handle = cx.weak_entity();
+                            workspace.toggle_modal(window, cx, |window, cx| {
+                                GeneratorForm::new(workspace_handle, generator, help, window, cx)
+                            });
+                        }
+                        Err(error) => workspace.show_error(format!("{error:#}"), cx),
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
+/// Runs `bin/rails` with `arguments` in the background, with the project's
+/// shell environment, and returns what it printed.
+fn rails_output(
+    workspace: &Workspace,
+    project_root: PathBuf,
+    arguments: Vec<String>,
+    cx: &mut App,
+) -> Task<Result<String>> {
+    let program = project_root.join("bin/rails");
+    project_output(
+        workspace,
+        program,
+        "rails",
+        project_root,
+        arguments,
+        false,
+        cx,
+    )
+}
+
 /// Runs `program` with `arguments` in the background, in the project's
-/// directory and shell environment, and returns what it printed. An exit
-/// with an error fails with what the program reported.
+/// directory and shell environment, and returns what it printed. With
+/// `require_success`, an exit with an error fails with what it reported.
 fn project_output(
     workspace: &Workspace,
     program: PathBuf,
     display_name: &'static str,
     project_root: PathBuf,
     arguments: Vec<String>,
+    require_success: bool,
     cx: &mut App,
 ) -> Task<Result<String>> {
     let environment = workspace
@@ -694,7 +871,7 @@ fn project_output(
             .output()
             .await
             .with_context(|| format!("Failed to run `{command}`"))?;
-        if !output.status.success() {
+        if require_success && !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let message = if stderr.trim().is_empty() {
@@ -879,6 +1056,19 @@ impl PickerDelegate for CommandPickerDelegate {
                     .update(cx, |workspace, cx| open_gem(workspace, gem, window, cx))
                     .log_err();
             }
+            ChoiceRun::OpenGeneratorForm(generator) => {
+                let generator = generator.clone();
+                let workspace = self.workspace.clone();
+                self.dismissed(window, cx);
+                // Deferred so this picker is closed before the next one opens.
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            toggle_generator_form(workspace, generator, window, cx)
+                        })
+                        .log_err();
+                });
+            }
         }
     }
 
@@ -935,6 +1125,29 @@ mod tests {
         );
         assert_eq!(parse_migration_file_name("_create_users.rb"), None);
         assert_eq!(parse_migration_file_name(".keep"), None);
+    }
+
+    #[test]
+    fn test_parse_generators() {
+        let help = "Usage:\n  bin/rails generate GENERATOR [args] [options]\n\nGeneral options:\n  -h, [--help]     # Print generator's options and usage\n\nPlease choose a generator below.\n\nRails:\n  controller\n  model\n\nActiveRecord:\n  active_record:multi_db\n";
+        assert_eq!(
+            parse_generators(help),
+            [
+                Generator {
+                    name: "controller".to_string(),
+                    group: "Rails".to_string(),
+                },
+                Generator {
+                    name: "model".to_string(),
+                    group: "Rails".to_string(),
+                },
+                Generator {
+                    name: "active_record:multi_db".to_string(),
+                    group: "ActiveRecord".to_string(),
+                },
+            ]
+        );
+        assert_eq!(parse_generators("Usage:\n  -h, [--help]\n"), []);
     }
 
     #[test]

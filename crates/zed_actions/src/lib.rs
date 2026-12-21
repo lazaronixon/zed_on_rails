@@ -386,6 +386,9 @@ pub mod rails {
         [
             /// Opens a dialog that creates a new Ruby on Rails application with `rails new`.
             NewProject,
+            /// Lists the generators `rails generate` reports; picking one opens a form built
+            /// from its `--help`.
+            Generate,
             /// Starts `rails server` for the current Rails project, restarting it if it is already running.
             Server,
             /// Opens `rails console` for the current Rails project in a new terminal tab.

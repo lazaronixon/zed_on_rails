@@ -2,10 +2,48 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, Window};
+use gpui::{AnyElement, App, DismissEvent, Entity, EventEmitter, WeakEntity, Window};
 use ui::{
-    ContextMenu, Divider, DividerColor, DropdownMenu, DropdownStyle, IconPosition, prelude::*,
+    ContextMenu, Divider, DividerColor, DropdownMenu, DropdownStyle, IconPosition, Switch,
+    ToggleState, prelude::*,
 };
+use ui_input::InputField;
+use util::ResultExt as _;
+use workspace::Workspace;
+
+use crate::run_rails_command;
+
+/// The buttons at the end of a generator dialog's footer: Help, which closes
+/// the dialog and shows the generator's `--help` in a terminal, then the
+/// dialog's own Generate button.
+pub(crate) fn generator_footer_buttons<T: EventEmitter<DismissEvent>>(
+    generator: impl Into<String>,
+    workspace: WeakEntity<Workspace>,
+    generate_button: Button,
+    cx: &mut Context<T>,
+) -> impl IntoElement {
+    let generator = generator.into();
+    h_flex()
+        .gap_1()
+        .child(
+            Button::new("generator-help", "Help")
+                .style(ButtonStyle::Subtle)
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    let arguments = vec![
+                        "generate".to_string(),
+                        generator.clone(),
+                        "--help".to_string(),
+                    ];
+                    cx.emit(DismissEvent);
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            run_rails_command(workspace, arguments, window, cx)
+                        })
+                        .log_err();
+                })),
+        )
+        .child(generate_button.style(ButtonStyle::Subtle))
+}
 
 /// A small muted heading over a faint divider.
 pub(crate) fn section_header(title: impl Into<SharedString>, cx: &App) -> impl IntoElement {
@@ -69,6 +107,28 @@ pub(crate) fn group(
                     this.child(Divider::horizontal().color(DividerColor::BorderFaded))
                 })
         }))
+}
+
+/// A text input at the width the dialogs' rows give their controls.
+pub(crate) fn text_input(input: &Entity<InputField>) -> impl IntoElement {
+    div().w(rems(14.)).child(input.clone())
+}
+
+/// A switch that stores its new value in `this` with `set`.
+pub(crate) fn switch<T: 'static>(
+    id: impl Into<ElementId>,
+    value: bool,
+    this: WeakEntity<T>,
+    set: fn(&mut T, bool),
+) -> Switch {
+    Switch::new(id, value.into()).on_click(move |state, _, cx| {
+        let value = *state == ToggleState::Selected;
+        this.update(cx, |this, cx| {
+            set(this, value);
+            cx.notify();
+        })
+        .log_err();
+    })
 }
 
 /// One entry of a [`dropdown`].

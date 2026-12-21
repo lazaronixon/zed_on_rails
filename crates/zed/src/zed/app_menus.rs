@@ -275,6 +275,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Run Tests", zed_actions::rails::RunAllTests),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Rails").items([
+                    MenuItem::action("Generate…", zed_actions::rails::Generate),
+                    MenuItem::separator(),
                     MenuItem::submenu(Menu::new("Interact").items([
                         MenuItem::action("Console", zed_actions::rails::Console),
                         MenuItem::action("DB Console", zed_actions::rails::DatabaseConsole),
