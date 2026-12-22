@@ -2568,7 +2568,7 @@
       },
     },
     "HTML+ERB": {
-      "language_servers": ["herb", "!ruby-lsp", "..."],
+      "language_servers": ["herb", "ruby-lsp", "..."],
     },
     "Java": {
       "prettier": {
@@ -2593,7 +2593,7 @@
       },
     },
     "JS+ERB": {
-      "language_servers": ["!ruby-lsp", "..."],
+      "language_servers": ["ruby-lsp", "..."],
     },
     "Kotlin": {
       "format_on_save": "on",
@@ -2651,8 +2651,8 @@
     },
     "Ruby": {
       "language_servers": [
-        "solargraph",
-        "!ruby-lsp",
+        "ruby-lsp",
+        "!solargraph",
         "!rubocop",
         "!sorbet",
         "!steep",
@@ -2723,7 +2723,7 @@
       },
     },
     "YAML+ERB": {
-      "language_servers": ["!ruby-lsp", "..."],
+      "language_servers": ["ruby-lsp", "..."],
     },
     "Zig": {
       "format_on_save": "on",

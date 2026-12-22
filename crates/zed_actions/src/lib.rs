@@ -443,20 +443,6 @@ pub mod rails {
             CredentialsEdit,
             /// Prints the current Rails project's decrypted credentials with `rails credentials:show`.
             CredentialsShow,
-            /// Installs the current Rails project's gems with `bundle install`.
-            BundleInstall,
-            /// Updates every gem to its latest allowed version with `bundle update`, once confirmed.
-            BundleUpdate,
-            /// Picks gems from the Gemfile, or takes typed gem names, and updates them with `bundle update`.
-            BundleUpdateGems,
-            /// Opens a dialog that adds a gem to the Gemfile and installs it with `bundle add`.
-            BundleAdd,
-            /// Picks gems from the Gemfile, or takes typed gem names, and removes them with `bundle remove`.
-            BundleRemove,
-            /// Picks a gem in the bundle and opens its installed source in a new window, like `bundle open`.
-            BundleOpen,
-            /// Lists the gems that have newer versions with `bundle outdated`.
-            BundleOutdated,
             /// Removes all compiled assets with `rails assets:clobber`.
             AssetsClobber,
             /// Lists the assets available in the asset paths with `rails assets:reveal`.
@@ -487,6 +473,8 @@ pub mod rails {
             DatabaseMigrateUp,
             /// Picks a migration and runs `rails db:migrate:down` for it in the current Rails project.
             DatabaseMigrateDown,
+            /// Runs `rails db:rollback` in the current Rails project.
+            DatabaseRollback,
             /// Asks how far back to go and runs `rails db:rollback STEP=n` in the
             /// current Rails project.
             DatabaseRollbackSteps,
@@ -506,6 +494,30 @@ pub mod rails {
             DatabaseSystemChange,
             /// Runs `rails db:encryption:init` in the current Rails project.
             DatabaseEncryptionInit
+        ]
+    );
+}
+
+pub mod bundle {
+    use gpui::actions;
+
+    actions!(
+        bundle,
+        [
+            /// Installs the current Rails project's gems with `bundle install`.
+            Install,
+            /// Updates every gem to its latest allowed version with `bundle update`, once confirmed.
+            Update,
+            /// Picks gems from the Gemfile, or takes typed gem names, and updates them with `bundle update`.
+            UpdateGems,
+            /// Opens a dialog that adds a gem to the Gemfile and installs it with `bundle add`.
+            Add,
+            /// Picks gems from the Gemfile, or takes typed gem names, and removes them with `bundle remove`.
+            Remove,
+            /// Picks a gem in the bundle and opens its installed source in a new window, like `bundle open`.
+            Open,
+            /// Lists the gems that have newer versions with `bundle outdated`.
+            Outdated,
         ]
     );
 }

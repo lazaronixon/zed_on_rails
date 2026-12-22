@@ -1,17 +1,17 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, Section, Switch, ToggleState, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
     run_bundle_command,
-    settings_layout::{self, DropdownEntry},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
 };
 
 /// The Gemfile groups offered for a new gem.
@@ -95,7 +95,7 @@ impl BundleAddOptions {
 pub(crate) struct BundleAddDialog {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
     gem_input: Entity<InputField>,
     version_input: Entity<InputField>,
     git_input: Entity<InputField>,
@@ -114,7 +114,8 @@ impl BundleAddDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut input = |placeholder: &str| cx.new(|cx| InputField::new(window, cx, placeholder));
+        let mut input =
+            |placeholder: &str| cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0));
         Self {
             workspace,
             gem_input: input("pundit"),
@@ -125,7 +126,7 @@ impl BundleAddDialog {
             path_input: input("../my_gem"),
             require_input: input("false"),
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
             group: GemGroup::default(),
             skip_install: false,
             error: None,
@@ -158,7 +159,7 @@ impl BundleAddDialog {
         let options = self.options(cx);
         if options.gem.trim().is_empty() {
             self.error = Some("Enter the name of the gem to add.".into());
-            self.scroll_handle.set_offset(Default::default());
+            self.content.scroll_handle().set_offset(Default::default());
             window.focus(&self.gem_input.read(cx).focus_handle(cx), cx);
             cx.notify();
             return;
@@ -172,7 +173,7 @@ impl BundleAddDialog {
             .log_err();
     }
 
-    fn render_gem_section(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_gem_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let group_entries = GemGroup::ALL
             .into_iter()
@@ -213,10 +214,10 @@ impl BundleAddDialog {
                 ),
             ),
         ];
-        settings_layout::group("Gem", rows, cx).into_any_element()
+        settings_layout::group("Gem", rows, cx)
     }
 
-    fn render_source_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_source_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let rows = vec![
             settings_layout::row(
                 "Git",
@@ -239,10 +240,10 @@ impl BundleAddDialog {
                 input(&self.path_input),
             ),
         ];
-        settings_layout::group("Source", rows, cx).into_any_element()
+        settings_layout::group("Source", rows, cx)
     }
 
-    fn render_options_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_options_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let rows = vec![
             settings_layout::row(
@@ -253,19 +254,19 @@ impl BundleAddDialog {
             settings_layout::row(
                 "Skip install",
                 Some("Only change the Gemfile, without running bundle install.".into()),
-                Switch::new("skip-install", self.skip_install.into()).on_click(
-                    move |state, _, cx| {
+                Switch::new("skip-install", self.skip_install.into())
+                    .tab_index(0isize)
+                    .on_click(move |state, _, cx| {
                         let skip_install = *state == ToggleState::Selected;
                         this.update(cx, |this, cx| {
                             this.skip_install = skip_install;
                             cx.notify();
                         })
                         .log_err();
-                    },
-                ),
+                    }),
             ),
         ];
-        settings_layout::group("Options", rows, cx).into_any_element()
+        settings_layout::group("Options", rows, cx)
     }
 }
 
@@ -286,16 +287,36 @@ impl Focusable for BundleAddDialog {
 impl Render for BundleAddDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone();
+        let mut items = self.render_gem_section(window, cx);
+        items.extend(self.render_source_section(cx));
+        items.extend(self.render_options_section(cx));
+        let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsBundleAddDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(40.))
             .max_h(rems(44.))
             .child(
-                Modal::new("rails-bundle-add", Some(self.scroll_handle.clone()))
+                Modal::new("rails-bundle-add", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
                             .headline("Add Gem")
@@ -304,12 +325,7 @@ impl Render for BundleAddDialog {
                             )
                             .show_dismiss_button(true),
                     )
-                    .section(
-                        Section::new()
-                            .child(self.render_gem_section(window, cx))
-                            .child(self.render_source_section(cx))
-                            .child(self.render_options_section(cx)),
-                    )
+                    .children(items)
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(

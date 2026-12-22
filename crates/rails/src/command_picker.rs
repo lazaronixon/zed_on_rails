@@ -21,10 +21,12 @@ use crate::{
     association_dialog::AssociationDialog,
     callback_dialog::CallbackDialog,
     controller_generator_dialog::ControllerGeneratorDialog,
+    enum_dialog::EnumDialog,
     generator_form::{GeneratorForm, parse_generator_help},
     migration_generator_dialog::MigrationGeneratorDialog,
     model_generator_dialog::{ModelGenerator, ModelGeneratorDialog},
     run_bundle_command, run_rails_command,
+    scope_dialog::ScopeDialog,
     validation_dialog::ValidationDialog,
     with_rails_project_root,
 };
@@ -104,19 +106,34 @@ pub(crate) fn toggle_insert_code_picker(
     }
     let choices = vec![
         CommandChoice {
-            label: "Association".to_string(),
-            detail: "Active Record".to_string(),
-            run: ChoiceRun::OpenDialog(AssociationDialog::toggle),
+            label: "Active Record Validations".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(ValidationDialog::toggle),
         },
         CommandChoice {
-            label: "Callback".to_string(),
-            detail: "Active Record".to_string(),
+            label: "Active Record Callbacks".to_string(),
+            detail: String::new(),
             run: ChoiceRun::OpenDialog(CallbackDialog::toggle),
         },
         CommandChoice {
-            label: "Validation".to_string(),
-            detail: "Active Record".to_string(),
-            run: ChoiceRun::OpenDialog(ValidationDialog::toggle),
+            label: "Active Record Associations".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(AssociationDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Scope".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(ScopeDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Default Scope".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(ScopeDialog::toggle_default),
+        },
+        CommandChoice {
+            label: "Active Record Enum".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(EnumDialog::toggle),
         },
     ];
     toggle_command_picker(workspace, "Insert Code…", choices, window, cx);
@@ -781,7 +798,7 @@ pub(crate) fn toggle_generate_picker(
                             .map(|generator| CommandChoice {
                                 run: ChoiceRun::OpenGeneratorForm(generator.name.clone()),
                                 label: generator.name,
-                                detail: generator.group,
+                                detail: String::new(),
                             })
                             .collect();
                         toggle_command_picker(workspace, "Generate…", choices, window, cx);

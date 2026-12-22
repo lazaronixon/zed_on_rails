@@ -2,16 +2,16 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    settings_layout::{self, DropdownEntry},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{condition_option, is_identifier},
 };
 
@@ -132,13 +132,6 @@ impl CallbackEvent {
         }
     }
 
-    fn is_around(self) -> bool {
-        matches!(
-            self,
-            Self::AroundSave | Self::AroundCreate | Self::AroundUpdate | Self::AroundDestroy
-        )
-    }
-
     /// The `on:` values Rails accepts for this callback.
     fn run_on_choices(self) -> &'static [RunOn] {
         match self {
@@ -223,19 +216,14 @@ impl CallbackOptions {
         if self.prepend {
             declaration.push_str(", prepend: true");
         }
-        let body = if self.event.is_around() {
-            "  yield\n"
-        } else {
-            ""
-        };
-        Ok(format!("{declaration}\n\ndef {method_name}\n{body}end"))
+        Ok(declaration)
     }
 }
 
 pub(crate) struct CallbackDialog {
     editor: WeakEntity<Editor>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
     event: CallbackEvent,
     method_name_input: Entity<InputField>,
     if_input: Entity<InputField>,
@@ -265,11 +253,12 @@ impl CallbackDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
             event: defaults.event,
-            method_name_input: cx.new(|cx| InputField::new(window, cx, "normalize_email")),
-            if_input: cx.new(|cx| InputField::new(window, cx, "email_changed?")),
-            unless_input: cx.new(|cx| InputField::new(window, cx, "imported?")),
+            method_name_input: cx
+                .new(|cx| InputField::new(window, cx, "normalize_email").tab_index(0)),
+            if_input: cx.new(|cx| InputField::new(window, cx, "email_changed?").tab_index(0)),
+            unless_input: cx.new(|cx| InputField::new(window, cx, "imported?").tab_index(0)),
             run_on: defaults.run_on,
             prepend: defaults.prepend,
             error: None,
@@ -320,7 +309,11 @@ impl CallbackDialog {
         }
     }
 
-    fn render_callback_section(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_callback_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let event_entries = CallbackEvent::ALL
             .into_iter()
             .map(|event| {
@@ -354,14 +347,14 @@ impl CallbackDialog {
             ),
             settings_layout::row(
                 "Method name",
-                Some("The method the callback calls; it is added below.".into()),
+                Some("The method the callback calls.".into()),
                 settings_layout::text_input(&self.method_name_input),
             ),
         ];
-        settings_layout::group("Callback", rows, cx).into_any_element()
+        settings_layout::group("Callback", rows, cx)
     }
 
-    fn render_options_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_options_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
         for run_on in self.event.run_on_choices() {
             let set: fn(&mut Self, bool) = match run_on {
@@ -397,7 +390,7 @@ impl CallbackDialog {
                 this.prepend = value
             }),
         ));
-        settings_layout::group("Options", rows, cx).into_any_element()
+        settings_layout::group("Options", rows, cx)
     }
 }
 
@@ -414,39 +407,61 @@ impl Focusable for CallbackDialog {
 impl Render for CallbackDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone();
+        let mut items = self.render_callback_section(window, cx);
+        items.extend(self.render_options_section(cx));
+        let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsCallbackDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(44.))
             .max_h(rems(44.))
             .child(
-                Modal::new("rails-callback", Some(self.scroll_handle.clone()))
+                Modal::new("rails-callback", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
                             .headline("Insert Callback")
-                            .description(
-                                "Adds an Active Record callback and its method at the cursor.",
-                            )
+                            .description("Adds an Active Record callback at the cursor.")
                             .show_dismiss_button(true),
                     )
-                    .section(
-                        Section::new()
-                            .child(self.render_callback_section(window, cx))
-                            .child(self.render_options_section(cx)),
-                    )
+                    .children(items)
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
                                 error.map(|error| Label::new(error).color(Color::Error)),
                             )
                             .end_slot(
-                                Button::new("insert", "Insert")
-                                    .style(ButtonStyle::Subtle)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.insert(window, cx)),
+                                h_flex()
+                                    .gap_1()
+                                    .child(settings_layout::documentation_button(
+                                        settings_layout::api_documentation_url(
+                                            "classes/ActiveRecord/Callbacks.html",
+                                        ),
+                                    ))
+                                    .child(
+                                        Button::new("insert", "Insert")
+                                            .style(ButtonStyle::Subtle)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.insert(window, cx)
+                                            })),
                                     ),
                             ),
                     ),
@@ -470,11 +485,11 @@ mod tests {
     fn test_code() {
         assert_eq!(
             callback(CallbackEvent::BeforeSave, "normalize_email").code(),
-            Ok("before_save :normalize_email\n\ndef normalize_email\nend".to_string())
+            Ok("before_save :normalize_email".to_string())
         );
         assert_eq!(
             callback(CallbackEvent::AroundSave, "log_timing").code(),
-            Ok("around_save :log_timing\n\ndef log_timing\n  yield\nend".to_string())
+            Ok("around_save :log_timing".to_string())
         );
         assert_eq!(
             CallbackOptions {
@@ -482,7 +497,7 @@ mod tests {
                 ..callback(CallbackEvent::BeforeValidation, "set_slug")
             }
             .code(),
-            Ok("before_validation :set_slug, on: :create\n\ndef set_slug\nend".to_string())
+            Ok("before_validation :set_slug, on: :create".to_string())
         );
         assert_eq!(
             CallbackOptions {
@@ -490,7 +505,7 @@ mod tests {
                 ..callback(CallbackEvent::AfterCommit, "purge_cache")
             }
             .code(),
-            Ok("after_commit :purge_cache, on: :destroy\n\ndef purge_cache\nend".to_string())
+            Ok("after_commit :purge_cache, on: :destroy".to_string())
         );
         assert_eq!(
             CallbackOptions {
@@ -499,11 +514,7 @@ mod tests {
                 ..callback(CallbackEvent::AfterCommit, "reindex")
             }
             .code(),
-            Ok(
-                "after_commit :reindex, on: [:create, :update], prepend: true\n\n\
-                 def reindex\nend"
-                    .to_string()
-            )
+            Ok("after_commit :reindex, on: [:create, :update], prepend: true".to_string())
         );
     }
 
@@ -517,8 +528,7 @@ mod tests {
             }
             .code(),
             Ok("before_save :normalize_email, if: :email_changed?, \
-                unless: -> { Current.user.nil? }\n\n\
-                def normalize_email\nend"
+                unless: -> { Current.user.nil? }"
                 .to_string())
         );
     }
@@ -531,7 +541,7 @@ mod tests {
                 ..callback(CallbackEvent::AfterSave, "notify")
             }
             .code(),
-            Ok("after_save :notify\n\ndef notify\nend".to_string())
+            Ok("after_save :notify".to_string())
         );
     }
 

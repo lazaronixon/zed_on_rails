@@ -2,15 +2,15 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
-use crate::settings_layout::{self, DropdownEntry};
+use crate::settings_layout::{self, DropdownEntry, ScrollingContent};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ValidationKind {
@@ -80,6 +80,51 @@ impl ValidationKind {
             Self::Confirmation => "The value must match its _confirmation field.",
             Self::Associated => "The associated records must be valid too.",
             Self::CustomMethod => "A method of your own that adds errors.",
+        }
+    }
+
+    /// The Rails API page that documents this validation and its options.
+    fn documentation_page(self) -> &'static str {
+        match self {
+            Self::Presence => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_presence_of"
+            }
+            Self::Absence => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_absence_of"
+            }
+            Self::Uniqueness => {
+                "classes/ActiveRecord/Validations/ClassMethods.html#method-i-validates_uniqueness_of"
+            }
+            Self::Length => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_length_of"
+            }
+            Self::Numericality => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_numericality_of"
+            }
+            Self::Format => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_format_of"
+            }
+            Self::Inclusion => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_inclusion_of"
+            }
+            Self::Exclusion => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_exclusion_of"
+            }
+            Self::Comparison => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_comparison_of"
+            }
+            Self::Acceptance => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_acceptance_of"
+            }
+            Self::Confirmation => {
+                "classes/ActiveModel/Validations/HelperMethods.html#method-i-validates_confirmation_of"
+            }
+            Self::Associated => {
+                "classes/ActiveRecord/Validations/ClassMethods.html#method-i-validates_associated"
+            }
+            Self::CustomMethod => {
+                "classes/ActiveModel/Validations/ClassMethods.html#method-i-validate"
+            }
         }
     }
 
@@ -207,7 +252,7 @@ impl Default for ValidationOptions {
     }
 }
 
-fn words(text: &str) -> Vec<&str> {
+pub(crate) fn words(text: &str) -> Vec<&str> {
     text.split(|character: char| character.is_whitespace() || character == ',')
         .map(|word| word.trim_start_matches(':'))
         .filter(|word| !word.is_empty())
@@ -459,7 +504,7 @@ impl ValidationOptions {
 pub(crate) struct ValidationDialog {
     editor: WeakEntity<Editor>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
     kind: ValidationKind,
     attributes_input: Entity<InputField>,
     scope_input: Entity<InputField>,
@@ -507,7 +552,7 @@ impl ValidationDialog {
     fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let defaults = ValidationOptions::default();
         let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| InputField::new(window, cx, placeholder))
+            cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
         };
         let attributes_input = input("email", window, cx);
         let scope_input = input("account_id", window, cx);
@@ -533,7 +578,7 @@ impl ValidationDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
             kind: defaults.kind,
             attributes_input,
             scope_input,
@@ -622,7 +667,11 @@ impl ValidationDialog {
             .log_err();
     }
 
-    fn render_validation_section(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_validation_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let kind_entries = ValidationKind::ALL
             .into_iter()
             .map(|kind| {
@@ -796,7 +845,7 @@ impl ValidationDialog {
             | ValidationKind::Associated
             | ValidationKind::CustomMethod => {}
         }
-        settings_layout::group("Validation", rows, cx).into_any_element()
+        settings_layout::group("Validation", rows, cx)
     }
 
     fn case_sensitive_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -826,7 +875,11 @@ impl ValidationDialog {
             .collect()
     }
 
-    fn render_options_section(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_options_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let run_on_entries = RunOn::ALL
             .into_iter()
             .map(|run_on| {
@@ -896,7 +949,7 @@ impl ValidationDialog {
                 }),
             ));
         }
-        settings_layout::group("Options", rows, cx).into_any_element()
+        settings_layout::group("Options", rows, cx)
     }
 }
 
@@ -913,37 +966,61 @@ impl Focusable for ValidationDialog {
 impl Render for ValidationDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone();
+        let mut items = self.render_validation_section(window, cx);
+        items.extend(self.render_options_section(window, cx));
+        let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsValidationDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(44.))
             .max_h(rems(44.))
             .child(
-                Modal::new("rails-validation", Some(self.scroll_handle.clone()))
+                Modal::new("rails-validation", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
                             .headline("Insert Validation")
                             .description("Adds an Active Record validation at the cursor.")
                             .show_dismiss_button(true),
                     )
-                    .section(
-                        Section::new()
-                            .child(self.render_validation_section(window, cx))
-                            .child(self.render_options_section(window, cx)),
-                    )
+                    .children(items)
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
                                 error.map(|error| Label::new(error).color(Color::Error)),
                             )
                             .end_slot(
-                                Button::new("insert", "Insert")
-                                    .style(ButtonStyle::Subtle)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.insert(window, cx)),
+                                h_flex()
+                                    .gap_1()
+                                    .child(settings_layout::documentation_button(
+                                        settings_layout::api_documentation_url(
+                                            self.kind.documentation_page(),
+                                        ),
+                                    ))
+                                    .child(
+                                        Button::new("insert", "Insert")
+                                            .style(ButtonStyle::Subtle)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.insert(window, cx)
+                                            })),
                                     ),
                             ),
                     ),

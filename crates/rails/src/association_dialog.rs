@@ -2,16 +2,16 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    settings_layout::{self, DropdownEntry},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, ruby_string},
 };
 
@@ -444,7 +444,7 @@ impl AssociationOptions {
 pub(crate) struct AssociationDialog {
     editor: WeakEntity<Editor>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
     kind: AssociationKind,
     name_input: Entity<InputField>,
     scope_input: Entity<InputField>,
@@ -500,12 +500,12 @@ impl AssociationDialog {
     fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let defaults = AssociationOptions::default();
         let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| InputField::new(window, cx, placeholder))
+            cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
         };
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
             kind: defaults.kind,
             name_input: input(defaults.kind.name_placeholder(), window, cx),
             scope_input: input("order(created_at: :desc)", window, cx),
@@ -687,7 +687,7 @@ impl AssociationDialog {
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<AnyElement> {
         let kind = self.kind;
         let kind_entries = AssociationKind::ALL
             .into_iter()
@@ -812,10 +812,10 @@ impl AssociationDialog {
                 ),
             ));
         }
-        settings_layout::group("Association", rows, cx).into_any_element()
+        settings_layout::group("Association", rows, cx)
     }
 
-    fn render_keys_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_keys_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let kind = self.kind;
         let polymorphic_belongs_to = kind == AssociationKind::BelongsTo && self.polymorphic;
         let mut rows = Vec::new();
@@ -866,10 +866,14 @@ impl AssociationDialog {
                 &self.inverse_of_input,
             ));
         }
-        settings_layout::group("Keys", rows, cx).into_any_element()
+        settings_layout::group("Keys", rows, cx)
     }
 
-    fn render_options_section(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_options_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let kind = self.kind;
         let mut rows = Vec::new();
         if matches!(kind, AssociationKind::BelongsTo | AssociationKind::HasOne) {
@@ -977,12 +981,12 @@ impl AssociationDialog {
                 &self.extend_input,
             ));
         }
-        settings_layout::group("Options", rows, cx).into_any_element()
+        settings_layout::group("Options", rows, cx)
     }
 
-    fn render_collection_callbacks_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_collection_callbacks_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if !self.kind.is_collection() {
-            return None;
+            return Vec::new();
         }
         let rows = vec![
             Self::text_row(
@@ -1006,7 +1010,7 @@ impl AssociationDialog {
                 &self.after_remove_input,
             ),
         ];
-        Some(settings_layout::group("Collection Callbacks", rows, cx).into_any_element())
+        settings_layout::group("Collection Callbacks", rows, cx)
     }
 }
 
@@ -1023,40 +1027,61 @@ impl Focusable for AssociationDialog {
 impl Render for AssociationDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone();
+        let mut items = self.render_association_section(window, cx);
+        items.extend(self.render_keys_section(cx));
+        items.extend(self.render_options_section(window, cx));
+        items.extend(self.render_collection_callbacks_section(cx));
+        let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsAssociationDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(44.))
             .max_h(rems(44.))
             .child(
-                Modal::new("rails-association", Some(self.scroll_handle.clone()))
+                Modal::new("rails-association", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
                             .headline("Insert Association")
                             .description("Adds an Active Record association at the cursor.")
                             .show_dismiss_button(true),
                     )
-                    .section(
-                        Section::new()
-                            .child(self.render_association_section(window, cx))
-                            .child(self.render_keys_section(cx))
-                            .child(self.render_options_section(window, cx))
-                            .children(self.render_collection_callbacks_section(cx)),
-                    )
+                    .children(items)
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
                                 error.map(|error| Label::new(error).color(Color::Error)),
                             )
                             .end_slot(
-                                Button::new("insert", "Insert")
-                                    .style(ButtonStyle::Subtle)
-                                    .on_click(
+                                h_flex()
+                                    .gap_1()
+                                    .child(settings_layout::documentation_button(
+                                        settings_layout::api_documentation_url(&format!(
+                                            "classes/ActiveRecord/Associations/ClassMethods.html#method-i-{}",
+                                            self.kind.method()
+                                        )),
+                                    ))
+                                    .child(Button::new("insert", "Insert").style(ButtonStyle::Subtle).on_click(
                                         cx.listener(|this, _, window, cx| this.insert(window, cx)),
-                                    ),
+                                    )),
                             ),
                     ),
             )

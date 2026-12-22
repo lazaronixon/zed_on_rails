@@ -1,13 +1,16 @@
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
-use crate::{run_rails_command, settings_layout};
+use crate::{
+    run_rails_command,
+    settings_layout::{self, ScrollingContent},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerGeneratorOptions {
@@ -78,7 +81,7 @@ impl ControllerGeneratorOptions {
 pub(crate) struct ControllerGeneratorDialog {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
     name_input: Entity<InputField>,
     actions_input: Entity<InputField>,
     parent_input: Entity<InputField>,
@@ -97,7 +100,8 @@ impl ControllerGeneratorDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut input = |placeholder: &str| cx.new(|cx| InputField::new(window, cx, placeholder));
+        let mut input =
+            |placeholder: &str| cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0));
         let defaults = ControllerGeneratorOptions::default();
         Self {
             workspace,
@@ -105,7 +109,7 @@ impl ControllerGeneratorDialog {
             actions_input: input("index show"),
             parent_input: input("ApplicationController"),
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
             routes: defaults.routes,
             helper: defaults.helper,
             views: defaults.views,
@@ -142,7 +146,7 @@ impl ControllerGeneratorDialog {
         let options = self.options(cx);
         if options.name.trim().is_empty() {
             self.error = Some("Enter the name of the controller.".into());
-            self.scroll_handle.set_offset(Default::default());
+            self.content.scroll_handle().set_offset(Default::default());
             window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
             cx.notify();
             return;
@@ -156,7 +160,7 @@ impl ControllerGeneratorDialog {
             .log_err();
     }
 
-    fn render_controller_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_controller_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let rows = vec![
             settings_layout::row(
                 "Name",
@@ -174,10 +178,10 @@ impl ControllerGeneratorDialog {
                 settings_layout::text_input(&self.parent_input),
             ),
         ];
-        settings_layout::group("Controller", rows, cx).into_any_element()
+        settings_layout::group("Controller", rows, cx)
     }
 
-    fn render_generate_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_generate_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let rows = vec![
             settings_layout::row(
@@ -209,10 +213,10 @@ impl ControllerGeneratorDialog {
                 }),
             ),
         ];
-        settings_layout::group("Generate", rows, cx).into_any_element()
+        settings_layout::group("Generate", rows, cx)
     }
 
-    fn render_run_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_run_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let rows = vec![
             settings_layout::row(
@@ -230,7 +234,7 @@ impl ControllerGeneratorDialog {
                 }),
             ),
         ];
-        settings_layout::group("Run", rows, cx).into_any_element()
+        settings_layout::group("Run", rows, cx)
     }
 }
 
@@ -247,18 +251,38 @@ impl Focusable for ControllerGeneratorDialog {
 impl Render for ControllerGeneratorDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone();
+        let mut items = self.render_controller_section(cx);
+        items.extend(self.render_generate_section(cx));
+        items.extend(self.render_run_section(cx));
+        let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsControllerGeneratorDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(40.))
             .max_h(rems(44.))
             .child(
                 Modal::new(
                     "rails-generate-controller",
-                    Some(self.scroll_handle.clone()),
+                    Some(self.content.scroll_handle()),
                 )
                 .header(
                     ModalHeader::new()
@@ -269,24 +293,17 @@ impl Render for ControllerGeneratorDialog {
                         )
                         .show_dismiss_button(true),
                 )
-                .section(
-                    Section::new()
-                        .child(self.render_controller_section(cx))
-                        .child(self.render_generate_section(cx))
-                        .child(self.render_run_section(cx)),
-                )
+                .children(items)
                 .footer(
                     ModalFooter::new()
                         .start_slot::<Label>(
                             error.map(|error| Label::new(error).color(Color::Error)),
                         )
-                        .end_slot(settings_layout::generator_footer_buttons(
-                            "controller",
-                            self.workspace.clone(),
+                        .end_slot(
                             Button::new("generate", "Generate")
+                                .style(ButtonStyle::Subtle)
                                 .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
-                            cx,
-                        )),
+                        ),
                 ),
             )
     }

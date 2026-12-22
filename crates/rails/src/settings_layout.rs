@@ -2,47 +2,90 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, App, DismissEvent, Entity, EventEmitter, WeakEntity, Window};
+use gpui::{AnyElement, App, Entity, FocusHandle, ScrollHandle, WeakEntity, Window};
 use ui::{
     ContextMenu, Divider, DividerColor, DropdownMenu, DropdownStyle, IconPosition, Switch,
     ToggleState, prelude::*,
 };
 use ui_input::InputField;
 use util::ResultExt as _;
-use workspace::Workspace;
 
-use crate::run_rails_command;
+/// A dialog's scrolling content. Each item is a direct child of the `Modal`'s
+/// scroll area and tracks focus, so the item that holds focus can be scrolled
+/// into view after Tab, the way Settings does.
+pub(crate) struct ScrollingContent {
+    scroll_handle: ScrollHandle,
+    focus_handles: Vec<FocusHandle>,
+    end_focus_handle: FocusHandle,
+}
 
-/// The buttons at the end of a generator dialog's footer: Help, which closes
-/// the dialog and shows the generator's `--help` in a terminal, then the
-/// dialog's own Generate button.
-pub(crate) fn generator_footer_buttons<T: EventEmitter<DismissEvent>>(
-    generator: impl Into<String>,
-    workspace: WeakEntity<Workspace>,
-    generate_button: Button,
-    cx: &mut Context<T>,
-) -> impl IntoElement {
-    let generator = generator.into();
-    h_flex()
-        .gap_1()
-        .child(
-            Button::new("generator-help", "Help")
-                .style(ButtonStyle::Subtle)
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    let arguments = vec![
-                        "generate".to_string(),
-                        generator.clone(),
-                        "--help".to_string(),
-                    ];
-                    cx.emit(DismissEvent);
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            run_rails_command(workspace, arguments, window, cx)
-                        })
-                        .log_err();
-                })),
-        )
-        .child(generate_button.style(ButtonStyle::Subtle))
+impl ScrollingContent {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self {
+            scroll_handle: ScrollHandle::new(),
+            focus_handles: Vec::new(),
+            end_focus_handle: cx.focus_handle(),
+        }
+    }
+
+    pub(crate) fn scroll_handle(&self) -> ScrollHandle {
+        self.scroll_handle.clone()
+    }
+
+    /// Tracked after the last item, so that `focus_prev` from it reaches the
+    /// content's last tab stop.
+    pub(crate) fn end_focus_handle(&self) -> &FocusHandle {
+        &self.end_focus_handle
+    }
+
+    /// The items to give the `Modal`, padded like a `Section`.
+    pub(crate) fn render(&mut self, items: Vec<AnyElement>, cx: &mut App) -> Vec<AnyElement> {
+        while self.focus_handles.len() < items.len() {
+            self.focus_handles.push(cx.focus_handle());
+        }
+        let last_index = items.len().saturating_sub(1);
+        items
+            .into_iter()
+            .zip(&self.focus_handles)
+            .enumerate()
+            .map(|(index, (item, focus_handle))| {
+                div()
+                    .track_focus(focus_handle)
+                    .w_full()
+                    .px(DynamicSpacing::Base06.rems(cx) + DynamicSpacing::Base06.rems(cx))
+                    .when(index == last_index, |this| this.pb_2())
+                    .child(item)
+                    .when(index == last_index, |this| {
+                        this.child(div().track_focus(&self.end_focus_handle))
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// Scrolls the item that holds focus into view.
+    pub(crate) fn reveal_focused(&self, window: &Window, cx: &App) {
+        if let Some(index) = self
+            .focus_handles
+            .iter()
+            .position(|focus_handle| focus_handle.contains_focused(window, cx))
+        {
+            self.scroll_handle.scroll_to_item(index);
+        }
+    }
+}
+
+/// The Rails API documentation, for the page at `page` such as
+/// `classes/ActiveRecord/Enum.html`.
+pub(crate) fn api_documentation_url(page: &str) -> String {
+    format!("https://api.rubyonrails.org/{page}")
+}
+
+/// A footer button that opens `url` in the browser.
+pub(crate) fn documentation_button(url: String) -> Button {
+    Button::new("documentation", "Documentation")
+        .style(ButtonStyle::Subtle)
+        .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
 /// A small muted heading over a faint divider.
@@ -69,7 +112,8 @@ pub(crate) fn row(
     h_flex()
         .w_full()
         .min_w_0()
-        .py_2()
+        // With the gap between the modal's items, this spaces rows as `py_2` would.
+        .py_1()
         .gap_4()
         .justify_between()
         .child(
@@ -89,24 +133,25 @@ pub(crate) fn row(
         .into_any_element()
 }
 
-/// A heading followed by rows, with faint dividers between them.
+/// A heading followed by rows, with faint dividers between them, as separate
+/// items of a [`ScrollingContent`].
 pub(crate) fn group(
     title: impl Into<SharedString>,
     rows: Vec<AnyElement>,
     cx: &App,
-) -> impl IntoElement {
+) -> Vec<AnyElement> {
     let row_count = rows.len();
-    v_flex()
-        .w_full()
-        .child(section_header(title, cx))
-        .children(rows.into_iter().enumerate().map(move |(index, row)| {
-            v_flex()
-                .w_full()
-                .child(row)
-                .when(index + 1 < row_count, |this| {
-                    this.child(Divider::horizontal().color(DividerColor::BorderFaded))
-                })
-        }))
+    let mut items = vec![section_header(title, cx).into_any_element()];
+    items.extend(rows.into_iter().enumerate().map(|(index, row)| {
+        v_flex()
+            .w_full()
+            .child(row)
+            .when(index + 1 < row_count, |this| {
+                this.child(Divider::horizontal().color(DividerColor::BorderFaded))
+            })
+            .into_any_element()
+    }));
+    items
 }
 
 /// A text input at the width the dialogs' rows give their controls.
@@ -121,14 +166,16 @@ pub(crate) fn switch<T: 'static>(
     this: WeakEntity<T>,
     set: fn(&mut T, bool),
 ) -> Switch {
-    Switch::new(id, value.into()).on_click(move |state, _, cx| {
-        let value = *state == ToggleState::Selected;
-        this.update(cx, |this, cx| {
-            set(this, value);
-            cx.notify();
+    Switch::new(id, value.into())
+        .tab_index(0isize)
+        .on_click(move |state, _, cx| {
+            let value = *state == ToggleState::Selected;
+            this.update(cx, |this, cx| {
+                set(this, value);
+                cx.notify();
+            })
+            .log_err();
         })
-        .log_err();
-    })
 }
 
 /// One entry of a [`dropdown`].
@@ -170,5 +217,6 @@ pub(crate) fn dropdown(
         .trigger_size(ButtonSize::Medium)
         .style(DropdownStyle::Outlined)
         .attach(gpui::Anchor::BottomRight)
+        .tab_index(0)
         .into_any_element()
 }

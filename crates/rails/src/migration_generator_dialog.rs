@@ -1,10 +1,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
@@ -12,7 +12,7 @@ use workspace::{ModalView, Workspace};
 use crate::{
     model_generator_dialog::{FieldList, ModelField},
     run_rails_command,
-    settings_layout::{self, DropdownEntry},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
 };
 
 /// What the migration does. Rails writes the migration's body from its name,
@@ -206,7 +206,7 @@ impl MigrationOptions {
 pub(crate) struct MigrationGeneratorDialog {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
     kind: MigrationKind,
     name_input: Entity<InputField>,
     table_input: Entity<InputField>,
@@ -229,11 +229,12 @@ impl MigrationGeneratorDialog {
         Self {
             workspace,
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
             kind,
-            name_input: cx.new(|cx| InputField::new(window, cx, "backfill_user_names")),
-            table_input: cx.new(|cx| InputField::new(window, cx, "users")),
-            other_table_input: cx.new(|cx| InputField::new(window, cx, "roles")),
+            name_input: cx
+                .new(|cx| InputField::new(window, cx, "backfill_user_names").tab_index(0)),
+            table_input: cx.new(|cx| InputField::new(window, cx, "users").tab_index(0)),
+            other_table_input: cx.new(|cx| InputField::new(window, cx, "roles").tab_index(0)),
             fields: cx.new(|cx| FieldList::new(kind.fields_description(), window, cx)),
             timestamps: defaults.timestamps,
             pretend: defaults.pretend,
@@ -288,7 +289,11 @@ impl MigrationGeneratorDialog {
             .log_err();
     }
 
-    fn render_migration_section(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_migration_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let kind_entries = MigrationKind::ALL
             .into_iter()
@@ -347,10 +352,10 @@ impl MigrationGeneratorDialog {
                 }),
             ));
         }
-        settings_layout::group("Migration", rows, cx).into_any_element()
+        settings_layout::group("Migration", rows, cx)
     }
 
-    fn render_run_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_run_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let rows = vec![
             settings_layout::row(
@@ -368,7 +373,7 @@ impl MigrationGeneratorDialog {
                 }),
             ),
         ];
-        settings_layout::group("Run", rows, cx).into_any_element()
+        settings_layout::group("Run", rows, cx)
     }
 }
 
@@ -385,46 +390,61 @@ impl Focusable for MigrationGeneratorDialog {
 impl Render for MigrationGeneratorDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone();
+        let mut items = self.render_migration_section(window, cx);
+        if self.kind.has_fields() {
+            items.push(self.fields.clone().into_any_element());
+        }
+        items.extend(self.render_run_section(cx));
+        let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsMigrationGeneratorDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(44.))
             .max_h(rems(44.))
             .child(
-                Modal::new("rails-generate-migration", Some(self.scroll_handle.clone()))
-                    .header(
-                        ModalHeader::new()
-                            .headline("Generate Migration")
-                            .description(
-                                "Creates a migration in db/migrate, with rails generate migration.",
-                            )
-                            .show_dismiss_button(true),
-                    )
-                    .section(
-                        Section::new()
-                            .child(self.render_migration_section(window, cx))
-                            .when(self.kind.has_fields(), |section| {
-                                section.child(self.fields.clone())
-                            })
-                            .child(self.render_run_section(cx)),
-                    )
-                    .footer(
-                        ModalFooter::new()
-                            .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
-                            )
-                            .end_slot(settings_layout::generator_footer_buttons(
-                                "migration",
-                                self.workspace.clone(),
-                                Button::new("generate", "Generate").on_click(
-                                    cx.listener(|this, _, window, cx| this.run(window, cx)),
-                                ),
-                                cx,
-                            )),
-                    ),
+                Modal::new(
+                    "rails-generate-migration",
+                    Some(self.content.scroll_handle()),
+                )
+                .header(
+                    ModalHeader::new()
+                        .headline("Generate Migration")
+                        .description(
+                            "Creates a migration in db/migrate, with rails generate migration.",
+                        )
+                        .show_dismiss_button(true),
+                )
+                .children(items)
+                .footer(
+                    ModalFooter::new()
+                        .start_slot::<Label>(
+                            error.map(|error| Label::new(error).color(Color::Error)),
+                        )
+                        .end_slot(
+                            Button::new("generate", "Generate")
+                                .style(ButtonStyle::Subtle)
+                                .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+                        ),
+                ),
             )
     }
 }
@@ -439,6 +459,7 @@ mod tests {
             name: name.to_string(),
             field_type: field_type.to_string(),
             index: FieldIndex::None,
+            ..ModelField::default()
         }
     }
 

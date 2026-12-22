@@ -3,11 +3,13 @@ mod bundle_add_dialog;
 mod callback_dialog;
 mod command_picker;
 mod controller_generator_dialog;
+mod enum_dialog;
 mod generator_form;
 mod migration_generator_dialog;
 mod model_generator_dialog;
 mod new_project;
 mod routes_dialog;
+mod scope_dialog;
 mod settings_layout;
 mod test_tasks;
 mod validation_dialog;
@@ -117,10 +119,10 @@ pub fn init(cx: &mut App) {
                     );
                 },
             )
-            .register_action(|workspace, _: &zed_actions::rails::BundleInstall, window, cx| {
+            .register_action(|workspace, _: &zed_actions::bundle::Install, window, cx| {
                 run_bundle_command(workspace, vec!["install".to_string()], window, cx);
             })
-            .register_action(|_, _: &zed_actions::rails::BundleUpdate, window, cx| {
+            .register_action(|_, _: &zed_actions::bundle::Update, window, cx| {
                 after_confirmation(
                     "Update all gems?",
                     "bundle update updates every gem to the newest version the Gemfile allows and rewrites Gemfile.lock.",
@@ -132,23 +134,21 @@ pub fn init(cx: &mut App) {
                     },
                 );
             })
-            .register_action(
-                |workspace, _: &zed_actions::rails::BundleUpdateGems, window, cx| {
-                    command_picker::toggle_bundle_update_picker(workspace, window, cx);
-                },
-            )
-            .register_action(|workspace, _: &zed_actions::rails::BundleAdd, window, cx| {
+            .register_action(|workspace, _: &zed_actions::bundle::UpdateGems, window, cx| {
+                command_picker::toggle_bundle_update_picker(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::bundle::Add, window, cx| {
                 toggle_dialog(workspace, window, cx, |workspace, _, window, cx| {
                     BundleAddDialog::new(workspace, window, cx)
                 });
             })
-            .register_action(|workspace, _: &zed_actions::rails::BundleOpen, window, cx| {
+            .register_action(|workspace, _: &zed_actions::bundle::Open, window, cx| {
                 command_picker::toggle_bundle_open_picker(workspace, window, cx);
             })
-            .register_action(|workspace, _: &zed_actions::rails::BundleRemove, window, cx| {
+            .register_action(|workspace, _: &zed_actions::bundle::Remove, window, cx| {
                 command_picker::toggle_bundle_remove_picker(workspace, window, cx);
             })
-            .register_action(|workspace, _: &zed_actions::rails::BundleOutdated, window, cx| {
+            .register_action(|workspace, _: &zed_actions::bundle::Outdated, window, cx| {
                 run_bundle_command(workspace, vec!["outdated".to_string()], window, cx);
             })
             .register_action(|workspace, _: &zed_actions::rails::Notes, window, cx| {
@@ -292,6 +292,11 @@ pub fn init(cx: &mut App) {
                         window,
                         cx,
                     );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::DatabaseRollback, window, cx| {
+                    run_rails_command(workspace, vec!["db:rollback".to_string()], window, cx);
                 },
             )
             .register_action(

@@ -1,21 +1,21 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    Window,
 };
-use ui::{IconButton, Modal, ModalFooter, ModalHeader, Section, Tooltip, prelude::*};
+use ui::{IconButton, Modal, ModalFooter, ModalHeader, Tooltip, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
     run_rails_command,
-    settings_layout::{self, DropdownEntry},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
 };
 
 /// The column types offered for a field, as `rails generate model` spells them.
-const FIELD_TYPES: [(&str, &str); 17] = [
+const FIELD_TYPES: [(&str, &str); 18] = [
     ("string", "String"),
     ("text", "Text"),
     ("integer", "Integer"),
@@ -25,6 +25,7 @@ const FIELD_TYPES: [(&str, &str); 17] = [
     ("date", "Date"),
     ("datetime", "Date and time"),
     ("time", "Time"),
+    ("timestamp", "Timestamp"),
     ("binary", "Binary"),
     ("references", "Reference"),
     ("references{polymorphic}", "Polymorphic reference"),
@@ -63,22 +64,33 @@ impl FieldIndex {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Attachments and rich text are kept in other tables, so they have no column
+/// to make `null: false`.
+fn has_column(field_type: &str) -> bool {
+    !matches!(field_type, "attachment" | "attachments" | "rich_text")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelField {
     pub name: String,
     /// A type from the generator's list, such as `string` or `references`.
     pub field_type: String,
     pub index: FieldIndex,
+    /// Writes `!`, which makes the column `null: false`.
+    pub not_null: bool,
 }
 
 impl ModelField {
-    /// The field as the generator takes it, such as `email:string:uniq`.
+    /// The field as the generator takes it, such as `email:string!:uniq`.
     pub(crate) fn argument(&self) -> Option<String> {
         let name = self.name.trim();
         if name.is_empty() {
             return None;
         }
         let mut argument = format!("{name}:{}", self.field_type);
+        if self.not_null && has_column(&self.field_type) {
+            argument.push('!');
+        }
         if let Some(suffix) = self.index.suffix() {
             argument.push(':');
             argument.push_str(suffix);
@@ -268,6 +280,7 @@ struct FieldRow {
     name_input: Entity<InputField>,
     field_type: &'static str,
     index: FieldIndex,
+    not_null: bool,
 }
 
 /// The Fields section that the generator dialogs share: one row per column,
@@ -309,17 +322,19 @@ impl FieldList {
                 name: row.name_input.read(cx).text(cx),
                 field_type: row.field_type.to_string(),
                 index: row.index,
+                not_null: row.not_null,
             })
             .collect()
     }
 
     fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputField> {
-        let name_input = cx.new(|cx| InputField::new(window, cx, "field name"));
+        let name_input = cx.new(|cx| InputField::new(window, cx, "field name").tab_index(0));
         self.rows.push(FieldRow {
             id: self.next_id,
             name_input: name_input.clone(),
             field_type: FIELD_TYPES[0].0,
             index: FieldIndex::default(),
+            not_null: false,
         });
         self.next_id += 1;
         name_input
@@ -386,6 +401,23 @@ impl FieldList {
                 }
             })
             .collect();
+        let null_label = |not_null: bool| if not_null { "Not null" } else { "Nullable" };
+        let null_entries = [false, true]
+            .into_iter()
+            .map(|not_null| {
+                let this = this.clone();
+                DropdownEntry {
+                    label: null_label(not_null).into(),
+                    on_select: Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.update_row(id, |row| row.not_null = not_null);
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                }
+            })
+            .collect();
 
         h_flex()
             .w_full()
@@ -399,6 +431,15 @@ impl FieldList {
                 window,
                 cx,
             ))
+            .when(has_column(row.field_type), |this| {
+                this.child(settings_layout::dropdown(
+                    &format!("field-null-{id}"),
+                    null_label(row.not_null),
+                    null_entries,
+                    window,
+                    cx,
+                ))
+            })
             .child(settings_layout::dropdown(
                 &format!("field-index-{id}"),
                 row.index.label(),
@@ -411,6 +452,7 @@ impl FieldList {
                     .icon_size(IconSize::Small)
                     .icon_color(Color::Muted)
                     .tooltip(Tooltip::text("Remove Field"))
+                    .tab_index(0isize)
                     .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
             )
             .into_any_element()
@@ -438,6 +480,7 @@ impl Render for FieldList {
                     Button::new("add-field", "Add Field")
                         .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
                         .style(ButtonStyle::Subtle)
+                        .tab_index(0isize)
                         .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
                 ),
             )
@@ -448,7 +491,7 @@ pub(crate) struct ModelGeneratorDialog {
     generator: ModelGenerator,
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
     name_input: Entity<InputField>,
     parent_input: Entity<InputField>,
     model_name_input: Entity<InputField>,
@@ -480,12 +523,13 @@ impl ModelGeneratorDialog {
         Self {
             generator,
             workspace,
-            name_input: cx.new(|cx| InputField::new(window, cx, "admin/account")),
-            parent_input: cx.new(|cx| InputField::new(window, cx, "ApplicationRecord")),
-            model_name_input: cx.new(|cx| InputField::new(window, cx, "Account")),
-            actions_input: cx.new(|cx| InputField::new(window, cx, "index show")),
+            name_input: cx.new(|cx| InputField::new(window, cx, "admin/account").tab_index(0)),
+            parent_input: cx
+                .new(|cx| InputField::new(window, cx, "ApplicationRecord").tab_index(0)),
+            model_name_input: cx.new(|cx| InputField::new(window, cx, "Account").tab_index(0)),
+            actions_input: cx.new(|cx| InputField::new(window, cx, "index show").tab_index(0)),
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
             fields: cx.new(|cx| {
                 let description = if generator.has_model() {
                     "The model's columns. Timestamps are added for you, and fields left \
@@ -552,7 +596,7 @@ impl ModelGeneratorDialog {
                 ModelGenerator::Scaffold => "scaffold",
             };
             self.error = Some(format!("Enter the name of the {noun}.").into());
-            self.scroll_handle.set_offset(Default::default());
+            self.content.scroll_handle().set_offset(Default::default());
             window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
             cx.notify();
             return;
@@ -566,7 +610,7 @@ impl ModelGeneratorDialog {
             .log_err();
     }
 
-    fn render_model_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_model_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         if self.generator == ModelGenerator::ScaffoldController {
             let rows = vec![
                 settings_layout::row(
@@ -584,7 +628,7 @@ impl ModelGeneratorDialog {
                     settings_layout::text_input(&self.model_name_input),
                 ),
             ];
-            return settings_layout::group("Model", rows, cx).into_any_element();
+            return settings_layout::group("Model", rows, cx);
         }
         let rows = vec![
             settings_layout::row(
@@ -598,10 +642,10 @@ impl ModelGeneratorDialog {
                 settings_layout::text_input(&self.parent_input),
             ),
         ];
-        settings_layout::group("Model", rows, cx).into_any_element()
+        settings_layout::group("Model", rows, cx)
     }
 
-    fn render_controller_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_controller_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let is_scaffold = self.generator.is_scaffold();
         let has_views = !(is_scaffold && self.api);
@@ -656,10 +700,10 @@ impl ModelGeneratorDialog {
                 }),
             ));
         }
-        settings_layout::group("Controller", rows, cx).into_any_element()
+        settings_layout::group("Controller", rows, cx)
     }
 
-    fn render_generate_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_generate_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let tests_row = settings_layout::row(
             "Tests",
@@ -675,7 +719,7 @@ impl ModelGeneratorDialog {
             }),
         );
         if !self.generator.has_model() {
-            return settings_layout::group("Generate", vec![tests_row], cx).into_any_element();
+            return settings_layout::group("Generate", vec![tests_row], cx);
         }
         let rows = vec![
             settings_layout::row(
@@ -714,10 +758,10 @@ impl ModelGeneratorDialog {
             ),
             tests_row,
         ];
-        settings_layout::group("Generate", rows, cx).into_any_element()
+        settings_layout::group("Generate", rows, cx)
     }
 
-    fn render_run_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_run_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let rows = vec![
             settings_layout::row(
@@ -735,7 +779,7 @@ impl ModelGeneratorDialog {
                 }),
             ),
         ];
-        settings_layout::group("Run", rows, cx).into_any_element()
+        settings_layout::group("Run", rows, cx)
     }
 }
 
@@ -773,45 +817,59 @@ impl Render for ModelGeneratorDialog {
                  with rails generate scaffold_controller.",
             ),
         };
+        let mut items = self.render_model_section(cx);
+        items.push(self.fields.clone().into_any_element());
+        if self.generator.has_controller() {
+            items.extend(self.render_controller_section(cx));
+        }
+        items.extend(self.render_generate_section(cx));
+        items.extend(self.render_run_section(cx));
+        let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsModelGeneratorDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(44.))
             .max_h(rems(44.))
             .child(
-                Modal::new("rails-generate-model", Some(self.scroll_handle.clone()))
+                Modal::new("rails-generate-model", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
                             .headline(headline)
                             .description(description)
                             .show_dismiss_button(true),
                     )
-                    .section(
-                        Section::new()
-                            .child(self.render_model_section(cx))
-                            .child(self.fields.clone())
-                            .when(self.generator.has_controller(), |section| {
-                                section.child(self.render_controller_section(cx))
-                            })
-                            .child(self.render_generate_section(cx))
-                            .child(self.render_run_section(cx)),
-                    )
+                    .children(items)
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
                                 error.map(|error| Label::new(error).color(Color::Error)),
                             )
-                            .end_slot(settings_layout::generator_footer_buttons(
-                                self.generator.name(),
-                                self.workspace.clone(),
-                                Button::new("generate", "Generate").on_click(
-                                    cx.listener(|this, _, window, cx| this.run(window, cx)),
-                                ),
-                                cx,
-                            )),
+                            .end_slot(
+                                Button::new("generate", "Generate")
+                                    .style(ButtonStyle::Subtle)
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.run(window, cx)),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -826,7 +884,34 @@ mod tests {
             name: name.to_string(),
             field_type: field_type.to_string(),
             index,
+            ..ModelField::default()
         }
+    }
+
+    #[test]
+    fn test_not_null_fields() {
+        let not_null = |name: &str, field_type: &str, index: FieldIndex| ModelField {
+            not_null: true,
+            ..field(name, field_type, index)
+        };
+        assert_eq!(
+            not_null("email", "string", FieldIndex::Unique)
+                .argument()
+                .as_deref(),
+            Some("email:string!:uniq")
+        );
+        assert_eq!(
+            not_null("supplier", "references{polymorphic}", FieldIndex::Index)
+                .argument()
+                .as_deref(),
+            Some("supplier:references{polymorphic}!:index")
+        );
+        assert_eq!(
+            not_null("avatar", "attachment", FieldIndex::None)
+                .argument()
+                .as_deref(),
+            Some("avatar:attachment")
+        );
     }
 
     #[test]

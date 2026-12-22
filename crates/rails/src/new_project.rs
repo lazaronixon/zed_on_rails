@@ -7,17 +7,17 @@ use anyhow::{Result, bail};
 use fs::Fs;
 use gpui::{
     AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    PathPromptOptions, Render, ScrollHandle, Task, TaskExt as _, WeakEntity, Window,
+    PathPromptOptions, Render, Task, TaskExt as _, WeakEntity, Window,
 };
 use settings::{DefaultOpenBehavior, Settings as _};
-use ui::{Modal, ModalFooter, ModalHeader, Section, Switch, ToggleState, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, OpenMode, Workspace, WorkspaceSettings};
 
 use crate::{
     parse_extra_arguments, run_in_terminal,
-    settings_layout::{self, DropdownEntry},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
 };
 
 /// Names that `rails new` refuses to generate an application for.
@@ -344,7 +344,7 @@ pub(crate) struct NewProjectDialog {
     options: RailsNewOptions,
     error: Option<SharedString>,
     pending_validation: Option<Task<()>>,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
 }
 
 impl NewProjectDialog {
@@ -373,16 +373,22 @@ impl NewProjectDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let name_input =
-            cx.new(|cx| InputField::new(window, cx, "my_app").label("Application name"));
+        let name_input = cx.new(|cx| {
+            InputField::new(window, cx, "my_app")
+                .label("Application name")
+                .tab_index(0)
+        });
         let location_input = cx.new(|cx| {
-            let input = InputField::new(window, cx, "~/Projects").label("Location");
+            let input = InputField::new(window, cx, "~/Projects")
+                .label("Location")
+                .tab_index(0);
             input.set_text(&util::paths::home_dir().to_string_lossy(), window, cx);
             input
         });
         let extra_arguments_input = cx.new(|cx| {
             InputField::new(window, cx, "--template=https://example.com/template.rb")
                 .label("Additional arguments")
+                .tab_index(0)
         });
 
         Self {
@@ -395,7 +401,7 @@ impl NewProjectDialog {
             options: RailsNewOptions::default(),
             error: None,
             pending_validation: None,
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
         }
     }
 
@@ -557,20 +563,20 @@ impl NewProjectDialog {
         settings_layout::row(
             option.label(),
             None,
-            Switch::new(option.flag(), self.options.skipped.contains(&option).into()).on_click(
-                move |state, _, cx| {
+            Switch::new(option.flag(), self.options.skipped.contains(&option).into())
+                .tab_index(0isize)
+                .on_click(move |state, _, cx| {
                     let skipped = *state == ToggleState::Selected;
                     this.update(cx, |this, cx| {
                         this.options.set_skipped(option, skipped);
                         cx.notify();
                     })
                     .log_err();
-                },
-            ),
+                }),
         )
     }
 
-    fn render_project_section(&self, cx: &Context<Self>) -> Section {
+    fn render_project_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let destination_hint = match self.destination(cx) {
             Ok(destination) => format!(
                 "The project will be created in {}",
@@ -579,43 +585,51 @@ impl NewProjectDialog {
             Err(_) => "The project folder is named after the application.".to_string(),
         };
 
-        Section::new()
-            .child(settings_layout::section_header("Project", cx))
-            .child(self.name_input.clone())
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .items_end()
-                    .child(div().flex_1().child(self.location_input.clone()))
-                    .child(
-                        Button::new("browse-location", "Browse…")
-                            .style(ButtonStyle::Outlined)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.browse_location(window, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                Label::new(destination_hint)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
+        vec![
+            settings_layout::section_header("Project", cx).into_any_element(),
+            self.name_input.clone().into_any_element(),
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .items_end()
+                        .child(div().flex_1().child(self.location_input.clone()))
+                        .child(
+                            Button::new("browse-location", "Browse…")
+                                .style(ButtonStyle::Outlined)
+                                .tab_index(0isize)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_location(window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    Label::new(destination_hint)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+        ]
     }
 
-    fn render_stack_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Section {
+    fn render_stack_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let mut rows = vec![settings_layout::row(
             "API only",
             Some("A slimmed-down app for API backends, without views or assets.".into()),
-            Switch::new("api-only", self.options.api_only.into()).on_click(move |state, _, cx| {
-                let api_only = *state == ToggleState::Selected;
-                this.update(cx, |this, cx| {
-                    this.options.api_only = api_only;
-                    cx.notify();
-                })
-                .log_err();
-            }),
+            Switch::new("api-only", self.options.api_only.into())
+                .tab_index(0isize)
+                .on_click(move |state, _, cx| {
+                    let api_only = *state == ToggleState::Selected;
+                    this.update(cx, |this, cx| {
+                        this.options.api_only = api_only;
+                        cx.notify();
+                    })
+                    .log_err();
+                }),
         )];
         rows.push(self.render_choice_row(
             "Database",
@@ -649,29 +663,25 @@ impl NewProjectDialog {
                 cx,
             ));
         }
-        Section::new().child(settings_layout::group("Stack", rows, cx))
+        settings_layout::group("Stack", rows, cx)
     }
 
-    fn render_options_section(&self, cx: &Context<Self>) -> Section {
+    fn render_options_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let skip_rows = |options: [SkipOption; 8]| {
             options
                 .into_iter()
                 .map(|option| self.render_skip_option(option, cx))
                 .collect::<Vec<_>>()
         };
-        Section::new()
-            .child(settings_layout::group(
-                "Tooling",
-                skip_rows(SkipOption::TOOLING),
-                cx,
-            ))
-            .child(settings_layout::group(
-                "Frameworks",
-                skip_rows(SkipOption::FRAMEWORKS),
-                cx,
-            ))
-            .child(settings_layout::section_header("Advanced", cx))
-            .child(self.extra_arguments_input.clone())
+        let mut items = settings_layout::group("Tooling", skip_rows(SkipOption::TOOLING), cx);
+        items.extend(settings_layout::group(
+            "Frameworks",
+            skip_rows(SkipOption::FRAMEWORKS),
+            cx,
+        ));
+        items.push(settings_layout::section_header("Advanced", cx).into_any_element());
+        items.push(self.extra_arguments_input.clone().into_any_element());
+        items
     }
 
     /// The footer shows any error, so it stays in view wherever the dialog is scrolled.
@@ -758,25 +768,43 @@ impl Focusable for NewProjectDialog {
 
 impl Render for NewProjectDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut items = self.render_project_section(cx);
+        items.extend(self.render_stack_section(window, cx));
+        items.extend(self.render_options_section(cx));
+        let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsNewProjectDialog")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(40.))
             .max_h(rems(44.))
             .child(
-                Modal::new("rails-new-project", Some(self.scroll_handle.clone()))
+                Modal::new("rails-new-project", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
                             .headline("New Project")
                             .description("Creates a Rails application with rails new.")
                             .show_dismiss_button(true),
                     )
-                    .section(self.render_project_section(cx))
-                    .section(self.render_stack_section(window, cx))
-                    .section(self.render_options_section(cx))
+                    .children(items)
                     .footer(self.render_footer(cx)),
             )
     }

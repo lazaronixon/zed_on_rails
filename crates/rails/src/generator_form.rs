@@ -1,17 +1,17 @@
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
+    Window,
 };
 use std::rc::Rc;
 
-use ui::{Modal, ModalFooter, ModalHeader, Section, Switch, ToggleState, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
     run_rails_command,
-    settings_layout::{self, DropdownEntry},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
 };
 
 /// What `rails generate <generator> --help` says the generator takes.
@@ -281,7 +281,7 @@ enum OptionControl {
 pub(crate) struct GeneratorForm {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    content: ScrollingContent,
     generator: String,
     help: GeneratorHelp,
     argument_inputs: Vec<Entity<InputField>>,
@@ -311,7 +311,11 @@ impl GeneratorForm {
                 } else {
                     format!("Argument {} (optional)", position + 1)
                 };
-                cx.new(|cx| InputField::new(window, cx, &argument.name).label(label))
+                cx.new(|cx| {
+                    InputField::new(window, cx, &argument.name)
+                        .label(label)
+                        .tab_index(0)
+                })
             })
             .collect();
         let option_controls = help
@@ -325,14 +329,16 @@ impl GeneratorForm {
                     OptionControl::Choice(option.default.clone().unwrap_or_default())
                 } else {
                     let placeholder = option.default.clone().unwrap_or_default();
-                    OptionControl::Input(cx.new(|cx| InputField::new(window, cx, &placeholder)))
+                    OptionControl::Input(
+                        cx.new(|cx| InputField::new(window, cx, &placeholder).tab_index(0)),
+                    )
                 }
             })
             .collect();
         Self {
             workspace,
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            content: ScrollingContent::new(cx),
             generator,
             help,
             argument_inputs,
@@ -372,7 +378,7 @@ impl GeneratorForm {
         let positional = self.positional_values(cx);
         if let Some(error) = self.missing_field_error(cx) {
             self.error = Some(error);
-            self.scroll_handle.set_offset(Default::default());
+            self.content.scroll_handle().set_offset(Default::default());
             cx.notify();
             return;
         }
@@ -423,6 +429,7 @@ impl GeneratorForm {
                 let this = cx.weak_entity();
                 Switch::new(("generator-option", index), (*enabled).into())
                     .aria_label(label.clone())
+                    .tab_index(0isize)
                     .on_click(move |state, _, cx| {
                         let enabled = *state == ToggleState::Selected;
                         this.update(cx, |this, cx| {
@@ -494,24 +501,17 @@ impl Focusable for GeneratorForm {
 
 impl Render for GeneratorForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut modal = Modal::new("rails-generator-form", Some(self.scroll_handle.clone()))
-            .header(
-                ModalHeader::new()
-                    .headline(format!("Generate {}", self.generator))
-                    .show_dismiss_button(true),
-            );
-
-        if !self.argument_inputs.is_empty() || self.error.is_some() {
-            modal = modal.section(
-                Section::new().child(
-                    v_flex()
-                        .gap_2()
-                        .children(self.argument_inputs.iter().cloned())
-                        .when_some(self.error.clone(), |fields, error| {
-                            fields
-                                .child(Label::new(error).size(LabelSize::Small).color(Color::Error))
-                        }),
-                ),
+        let mut items: Vec<AnyElement> = self
+            .argument_inputs
+            .iter()
+            .map(|input| input.clone().into_any_element())
+            .collect();
+        if let Some(error) = self.error.clone() {
+            items.push(
+                Label::new(error)
+                    .size(LabelSize::Small)
+                    .color(Color::Error)
+                    .into_any_element(),
             );
         }
 
@@ -524,25 +524,45 @@ impl Render for GeneratorForm {
                 }
                 index += 1;
             }
-            let section =
-                Section::new().child(settings_layout::group(group.title.clone(), rows, cx));
-            modal = modal.section(section);
+            items.extend(settings_layout::group(group.title.clone(), rows, cx));
         }
+        let items = self.content.render(items, cx);
 
-        let generate_button = Button::new("generate", "Generate")
-            .on_click(cx.listener(|this, _, window, cx| this.run(window, cx)));
-        let footer = ModalFooter::new().end_slot(settings_layout::generator_footer_buttons(
-            self.generator.clone(),
-            self.workspace.clone(),
-            generate_button,
-            cx,
-        ));
+        let modal = Modal::new("rails-generator-form", Some(self.content.scroll_handle()))
+            .header(
+                ModalHeader::new()
+                    .headline(format!("Generate {}", self.generator))
+                    .show_dismiss_button(true),
+            )
+            .children(items);
+
+        let footer = ModalFooter::new().end_slot(
+            Button::new("generate", "Generate")
+                .style(ButtonStyle::Subtle)
+                .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+        );
 
         v_flex()
             .key_context("RailsGeneratorForm")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
             .elevation_3(cx)
             .w(rems(40.))
             .max_h(rems(44.))

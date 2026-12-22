@@ -306,17 +306,17 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         MenuItem::submenu(Menu::new("Setup").items([
                             MenuItem::action("Create", zed_actions::rails::DatabaseCreate),
                             MenuItem::action("Create All", zed_actions::rails::DatabaseCreateAll),
-                            MenuItem::action("Drop…", zed_actions::rails::DatabaseDrop),
-                            MenuItem::action("Drop All…", zed_actions::rails::DatabaseDropAll),
+                            MenuItem::action("Drop", zed_actions::rails::DatabaseDrop),
+                            MenuItem::action("Drop All", zed_actions::rails::DatabaseDropAll),
                             MenuItem::separator(),
                             MenuItem::action("Seed", zed_actions::rails::DatabaseSeed),
                             MenuItem::action(
-                                "Replant Seeds…",
+                                "Replant Seeds",
                                 zed_actions::rails::DatabaseSeedReplant,
                             ),
                             MenuItem::separator(),
-                            MenuItem::action("Setup…", zed_actions::rails::DatabaseSetup),
-                            MenuItem::action("Reset…", zed_actions::rails::DatabaseReset),
+                            MenuItem::action("Setup", zed_actions::rails::DatabaseSetup),
+                            MenuItem::action("Reset", zed_actions::rails::DatabaseReset),
                         ])),
                         MenuItem::submenu(Menu::new("Migrations").items([
                             MenuItem::action("Migrate", zed_actions::rails::DatabaseMigrate),
@@ -326,6 +326,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                                 zed_actions::rails::DatabaseMigrateDown,
                             ),
                             MenuItem::separator(),
+                            MenuItem::action("Rollback", zed_actions::rails::DatabaseRollback),
                             MenuItem::action(
                                 "Rollback…",
                                 zed_actions::rails::DatabaseRollbackSteps,
@@ -342,12 +343,12 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         ])),
                         MenuItem::submenu(Menu::new("Schema").items([
                             MenuItem::action("Dump", zed_actions::rails::DatabaseSchemaDump),
-                            MenuItem::action("Load…", zed_actions::rails::DatabaseSchemaLoad),
+                            MenuItem::action("Load", zed_actions::rails::DatabaseSchemaLoad),
                         ])),
                         MenuItem::submenu(Menu::new("Other").items([
                             MenuItem::action("Version", zed_actions::rails::DatabaseVersion),
                             MenuItem::action(
-                                "Load Fixtures…",
+                                "Load Fixtures",
                                 zed_actions::rails::DatabaseFixturesLoad,
                             ),
                             MenuItem::action(
@@ -382,16 +383,16 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     ])),
                 ])),
                 MenuItem::submenu(Menu::new("Bundler").items([
-                    MenuItem::action("Install", zed_actions::rails::BundleInstall),
+                    MenuItem::action("Install", zed_actions::bundle::Install),
                     MenuItem::separator(),
-                    MenuItem::action("Add…", zed_actions::rails::BundleAdd),
-                    MenuItem::action("Remove…", zed_actions::rails::BundleRemove),
+                    MenuItem::action("Add…", zed_actions::bundle::Add),
+                    MenuItem::action("Remove…", zed_actions::bundle::Remove),
                     MenuItem::separator(),
-                    MenuItem::action("Outdated", zed_actions::rails::BundleOutdated),
-                    MenuItem::action("Update…", zed_actions::rails::BundleUpdateGems),
-                    MenuItem::action("Update All…", zed_actions::rails::BundleUpdate),
+                    MenuItem::action("Outdated", zed_actions::bundle::Outdated),
+                    MenuItem::action("Update…", zed_actions::bundle::UpdateGems),
+                    MenuItem::action("Update All", zed_actions::bundle::Update),
                     MenuItem::separator(),
-                    MenuItem::action("Open…", zed_actions::rails::BundleOpen),
+                    MenuItem::action("Open…", zed_actions::bundle::Open),
                 ])),
                 MenuItem::separator(),
                 MenuItem::action(
