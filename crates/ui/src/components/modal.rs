@@ -1,4 +1,4 @@
-use crate::prelude::*;
+use crate::{WithScrollbar, prelude::*};
 
 use gpui::{prelude::FluentBuilder, *};
 use smallvec::SmallVec;
@@ -57,7 +57,7 @@ impl ParentElement for Modal {
 }
 
 impl RenderOnce for Modal {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         v_flex()
             .id(self.id.clone())
             .size_full()
@@ -75,6 +75,7 @@ impl RenderOnce for Modal {
                         |this, container_scroll_handle| {
                             this.overflow_y_scroll()
                                 .track_scroll(&container_scroll_handle)
+                                .vertical_scrollbar_for(&container_scroll_handle, window, cx)
                         },
                     )
                     .children(self.children),
