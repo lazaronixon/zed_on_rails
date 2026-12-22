@@ -522,6 +522,60 @@ pub mod bundle {
     );
 }
 
+pub mod kamal {
+    use gpui::actions;
+
+    actions!(
+        kamal,
+        [
+            /// Installs Docker on the servers, boots the accessories and deploys with `kamal setup`, once confirmed.
+            Setup,
+            /// Builds the app image and deploys it to the servers with `kamal deploy`.
+            Deploy,
+            /// Deploys without bootstrapping the servers, starting the proxy or pruning, with `kamal redeploy`.
+            Redeploy,
+            /// Opens a Rails console in the app container on the servers.
+            Console,
+            /// Opens a database console in the app container on the servers.
+            DatabaseConsole,
+            /// Opens a shell in the app container on the servers.
+            Shell,
+            /// Follows the app's logs on the servers with `kamal app logs -f`.
+            Logs,
+            /// Shows details about every container with `kamal details`.
+            Details,
+            /// Shows the app containers on the servers with `kamal app containers`.
+            Containers,
+            /// Shows the app version running on the servers with `kamal app version`.
+            Version,
+            /// Shows the deploy audit log from the servers with `kamal audit`.
+            Audit,
+            /// Reports whether the deploy lock is held with `kamal lock status`.
+            LockStatus,
+            /// Shows the combined configuration, secrets included, with `kamal config`, once confirmed.
+            Config,
+            /// Boots the app on the servers, or reboots it, with `kamal app boot`.
+            AppBoot,
+            /// Starts the existing app container on the servers with `kamal app start`.
+            AppStart,
+            /// Stops the app container on the servers with `kamal app stop`, once confirmed.
+            AppStop,
+            /// Puts the app in maintenance mode with `kamal app maintenance`, once confirmed.
+            Maintenance,
+            /// Takes the app out of maintenance mode with `kamal app live`.
+            Live,
+            /// Releases the deploy lock with `kamal lock release`, once confirmed.
+            LockRelease,
+            /// Removes unused images and stopped containers, except the last few, with `kamal prune all`.
+            Prune,
+            /// Logs in to the image registry locally and on the servers with `kamal registry login`.
+            RegistryLogin,
+            /// Removes the proxy, app, accessories and registry session from the servers with `kamal remove`, once confirmed.
+            Remove,
+        ]
+    );
+}
+
 pub mod toast {
     use gpui::actions;
 

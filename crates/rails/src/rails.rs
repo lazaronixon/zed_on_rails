@@ -49,6 +49,7 @@ pub use routes_dialog::RoutesOptions;
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+        register_kamal_actions(workspace);
         workspace
             .register_action(
                 |workspace, _: &zed_actions::rails::NewProject, window, cx| {
@@ -528,6 +529,152 @@ fn run_rails_command(
     cx: &mut Context<Workspace>,
 ) {
     run_project_command(workspace, "bin/rails", "rails", arguments, window, cx);
+}
+
+fn register_kamal_actions(workspace: &mut Workspace) {
+    fn run(
+        arguments: &'static [&'static str],
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            run_kamal_command(workspace, arguments, window, cx);
+        }
+    }
+
+    fn run_after_confirmation(
+        arguments: &'static [&'static str],
+        message: &'static str,
+        detail: &'static str,
+        confirm_label: &'static str,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |_, window, cx| {
+            after_confirmation(
+                message,
+                detail,
+                confirm_label,
+                window,
+                cx,
+                |workspace, window, cx| run_kamal_command(workspace, arguments, window, cx),
+            );
+        }
+    }
+
+    macro_rules! register {
+        ($action:ident, $handler:expr) => {{
+            let handler = $handler;
+            workspace.register_action(
+                move |workspace, _: &zed_actions::kamal::$action, window, cx| {
+                    handler(workspace, window, cx)
+                },
+            );
+        }};
+    }
+
+    register!(
+        Setup,
+        run_after_confirmation(
+            &["setup"],
+            "Set up the servers?",
+            "kamal setup installs Docker on the servers, boots the accessories and deploys the app.",
+            "Set Up",
+        )
+    );
+    register!(Deploy, run(&["deploy"]));
+    register!(Redeploy, run(&["redeploy"]));
+    register!(
+        Console,
+        run(&[
+            "app",
+            "exec",
+            "--interactive",
+            "--reuse",
+            "bin/rails console"
+        ])
+    );
+    register!(
+        DatabaseConsole,
+        run(&[
+            "app",
+            "exec",
+            "--interactive",
+            "--reuse",
+            "bin/rails dbconsole --include-password",
+        ])
+    );
+    register!(
+        Shell,
+        run(&["app", "exec", "--interactive", "--reuse", "bash"])
+    );
+    register!(Logs, run(&["app", "logs", "-f"]));
+    register!(Details, run(&["details"]));
+    register!(Containers, run(&["app", "containers"]));
+    register!(Version, run(&["app", "version"]));
+    register!(Audit, run(&["audit"]));
+    register!(LockStatus, run(&["lock", "status"]));
+    register!(
+        Config,
+        run_after_confirmation(
+            &["config"],
+            "Show the configuration?",
+            "kamal config prints the combined configuration, secrets included, in the terminal.",
+            "Show",
+        )
+    );
+    register!(AppBoot, run(&["app", "boot"]));
+    register!(AppStart, run(&["app", "start"]));
+    register!(
+        AppStop,
+        run_after_confirmation(
+            &["app", "stop"],
+            "Stop the app?",
+            "kamal app stop stops the app container on the servers, so the app stops serving requests.",
+            "Stop",
+        )
+    );
+    register!(
+        Maintenance,
+        run_after_confirmation(
+            &["app", "maintenance"],
+            "Put the app in maintenance mode?",
+            "kamal app maintenance shows a maintenance page instead of the app until Live Mode is run.",
+            "Maintenance Mode",
+        )
+    );
+    register!(Live, run(&["app", "live"]));
+    register!(
+        LockRelease,
+        run_after_confirmation(
+            &["lock", "release"],
+            "Release the deploy lock?",
+            "Release it only when no deploy is running; another deploy could start while one is in progress.",
+            "Release",
+        )
+    );
+    register!(Prune, run(&["prune", "all"]));
+    register!(RegistryLogin, run(&["registry", "login"]));
+    register!(
+        Remove,
+        run_after_confirmation(
+            &["remove"],
+            "Remove the app from the servers?",
+            "kamal remove removes the proxy, app, accessories and their data from the servers.",
+            "Remove",
+        )
+    );
+}
+
+/// Runs a `kamal` command, such as `deploy`, with the Rails project's
+/// `bin/kamal` in a new terminal tab.
+fn run_kamal_command(
+    workspace: &mut Workspace,
+    arguments: &[&str],
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let arguments = arguments
+        .iter()
+        .map(|argument| argument.to_string())
+        .collect();
+    run_project_command(workspace, "bin/kamal", "kamal", arguments, window, cx);
 }
 
 /// Runs a `bundle` command, such as `install`, in the Rails project's
