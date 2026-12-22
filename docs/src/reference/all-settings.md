@@ -5489,7 +5489,7 @@ List of `integer` column numbers
 
 - Description: The number of spaces to use for each tab character.
 - Setting: `tab_size`
-- Default: `4`
+- Default: `2`
 
 **Options**
 
