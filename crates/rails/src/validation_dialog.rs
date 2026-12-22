@@ -47,6 +47,11 @@ impl ValidationKind {
         Self::CustomMethod,
     ];
 
+    /// Uniqueness and associated records are checked through Active Record.
+    fn is_active_model(self) -> bool {
+        !matches!(self, Self::Uniqueness | Self::Associated)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Presence => "Presence",
@@ -505,6 +510,8 @@ pub(crate) struct ValidationDialog {
     editor: WeakEntity<Editor>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
+    /// Leaves out the validations that need Active Record.
+    active_model: bool,
     kind: ValidationKind,
     attributes_input: Entity<InputField>,
     scope_input: Entity<InputField>,
@@ -535,8 +542,28 @@ pub(crate) struct ValidationDialog {
 }
 
 impl ValidationDialog {
-    /// Opens the dialog for the active editor, or reports that there is none.
+    /// Opens the dialog for an Active Record validation in the active editor,
+    /// or reports that there is none.
     pub(crate) fn toggle(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        Self::open(false, workspace, window, cx);
+    }
+
+    /// Opens the dialog for an Active Model validation in the active editor,
+    /// or reports that there is none.
+    pub(crate) fn toggle_active_model(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        Self::open(true, workspace, window, cx);
+    }
+
+    fn open(
+        active_model: bool,
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -546,10 +573,17 @@ impl ValidationDialog {
             return;
         };
         let editor = editor.downgrade();
-        workspace.toggle_modal(window, cx, |window, cx| Self::new(editor, window, cx));
+        workspace.toggle_modal(window, cx, |window, cx| {
+            Self::new(editor, active_model, window, cx)
+        });
     }
 
-    fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        editor: WeakEntity<Editor>,
+        active_model: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let defaults = ValidationOptions::default();
         let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
@@ -579,6 +613,7 @@ impl ValidationDialog {
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
+            active_model,
             kind: defaults.kind,
             attributes_input,
             scope_input,
@@ -674,6 +709,7 @@ impl ValidationDialog {
     ) -> Vec<AnyElement> {
         let kind_entries = ValidationKind::ALL
             .into_iter()
+            .filter(|kind| !self.active_model || kind.is_active_model())
             .map(|kind| {
                 let this = cx.weak_entity();
                 DropdownEntry {
@@ -709,9 +745,11 @@ impl ValidationDialog {
             ));
             rows.push(settings_layout::row(
                 "Attribute",
-                Some(
-                    "The attribute the error is added to. Leave empty for the whole record.".into(),
-                ),
+                Some(if self.active_model {
+                    "The attribute the error is added to. Leave empty for the whole object.".into()
+                } else {
+                    "The attribute the error is added to. Leave empty for the whole record.".into()
+                }),
                 settings_layout::text_input(&self.attributes_input),
             ));
         } else {
@@ -998,7 +1036,11 @@ impl Render for ValidationDialog {
                     .header(
                         ModalHeader::new()
                             .headline("Insert Validation")
-                            .description("Adds an Active Record validation at the cursor.")
+                            .description(if self.active_model {
+                                "Adds an Active Model validation at the cursor."
+                            } else {
+                                "Adds an Active Record validation at the cursor."
+                            })
                             .show_dismiss_button(true),
                     )
                     .children(items)

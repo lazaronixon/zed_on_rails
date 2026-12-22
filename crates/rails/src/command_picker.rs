@@ -19,14 +19,18 @@ use workspace::{ModalView, Workspace};
 use crate::{
     Database,
     association_dialog::AssociationDialog,
+    attribute_dialog::AttributeDialog,
     callback_dialog::CallbackDialog,
     controller_generator_dialog::ControllerGeneratorDialog,
     enum_dialog::EnumDialog,
     generator_form::{GeneratorForm, parse_generator_help},
     migration_generator_dialog::MigrationGeneratorDialog,
+    model_callbacks_dialog::ModelCallbacksDialog,
     model_generator_dialog::{ModelGenerator, ModelGeneratorDialog},
     run_bundle_command, run_rails_command,
     scope_dialog::ScopeDialog,
+    secure_password_dialog::SecurePasswordDialog,
+    secure_token_dialog::SecureTokenDialog,
     validation_dialog::ValidationDialog,
     with_rails_project_root,
 };
@@ -134,6 +138,31 @@ pub(crate) fn toggle_insert_code_picker(
             label: "Active Record Enum".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(EnumDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Secure Token".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(SecureTokenDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Model Attributes".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(AttributeDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Model Callbacks".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(ModelCallbacksDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Model Validations".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(ValidationDialog::toggle_active_model),
+        },
+        CommandChoice {
+            label: "Active Model Secure Password".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(SecurePasswordDialog::toggle),
         },
     ];
     toggle_command_picker(workspace, "Insert Code…", choices, window, cx);
