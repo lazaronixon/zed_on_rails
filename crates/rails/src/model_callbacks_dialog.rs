@@ -70,7 +70,7 @@ impl ModelCallbacksOptions {
         match kinds.as_slice() {
             [] => return Err("Turn on before, around or after."),
             [kind] => code.push_str(&format!(", only: {kind}")),
-            [_, _] => code.push_str(&format!(", only: [{}]", kinds.join(", "))),
+            [_, _] => code.push_str(&format!(", only: [ {} ]", kinds.join(", "))),
             _ => {}
         }
         Ok(code)
@@ -291,7 +291,7 @@ mod tests {
                 ..callbacks("create")
             }
             .code(),
-            Ok("define_model_callbacks :create, only: [:before, :after]".to_string())
+            Ok("define_model_callbacks :create, only: [ :before, :after ]".to_string())
         );
     }
 

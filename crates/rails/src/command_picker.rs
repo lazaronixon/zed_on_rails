@@ -19,18 +19,29 @@ use workspace::{ModalView, Workspace};
 use crate::{
     Database,
     association_dialog::AssociationDialog,
+    attachment_dialog::AttachmentDialog,
     attribute_dialog::AttributeDialog,
+    broadcast_dialog::BroadcastDialog,
     callback_dialog::CallbackDialog,
+    composed_of_dialog::ComposedOfDialog,
     controller_generator_dialog::ControllerGeneratorDialog,
+    delegated_type_dialog::DelegatedTypeDialog,
+    encryption_dialog::EncryptionDialog,
     enum_dialog::EnumDialog,
     generator_form::{GeneratorForm, parse_generator_help},
     migration_generator_dialog::MigrationGeneratorDialog,
     model_callbacks_dialog::ModelCallbacksDialog,
     model_generator_dialog::{ModelGenerator, ModelGeneratorDialog},
+    nested_attributes_dialog::NestedAttributesDialog,
+    normalization_dialog::NormalizationDialog,
+    rich_text_dialog::RichTextDialog,
     run_bundle_command, run_rails_command,
     scope_dialog::ScopeDialog,
     secure_password_dialog::SecurePasswordDialog,
     secure_token_dialog::SecureTokenDialog,
+    serialize_dialog::SerializeDialog,
+    store_dialog::StoreDialog,
+    token_for_dialog::TokenForDialog,
     validation_dialog::ValidationDialog,
     with_rails_project_root,
 };
@@ -130,11 +141,6 @@ pub(crate) fn toggle_insert_code_picker(
             run: ChoiceRun::OpenDialog(ScopeDialog::toggle),
         },
         CommandChoice {
-            label: "Active Record Default Scope".to_string(),
-            detail: String::new(),
-            run: ChoiceRun::OpenDialog(ScopeDialog::toggle_default),
-        },
-        CommandChoice {
             label: "Active Record Enum".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(EnumDialog::toggle),
@@ -143,6 +149,41 @@ pub(crate) fn toggle_insert_code_picker(
             label: "Active Record Secure Token".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(SecureTokenDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Encryption".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(EncryptionDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Nested Attributes".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(NestedAttributesDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Token For".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(TokenForDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Serialize".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(SerializeDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Store".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(StoreDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Delegated Type".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(DelegatedTypeDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Record Composed Of".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(ComposedOfDialog::toggle),
         },
         CommandChoice {
             label: "Active Model Attributes".to_string(),
@@ -163,6 +204,26 @@ pub(crate) fn toggle_insert_code_picker(
             label: "Active Model Secure Password".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(SecurePasswordDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Model Normalization".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(NormalizationDialog::toggle),
+        },
+        CommandChoice {
+            label: "Active Storage Attachment".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(AttachmentDialog::toggle),
+        },
+        CommandChoice {
+            label: "Action Text Rich Text".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(RichTextDialog::toggle),
+        },
+        CommandChoice {
+            label: "Turbo Broadcast".to_string(),
+            detail: String::new(),
+            run: ChoiceRun::OpenDialog(BroadcastDialog::toggle),
         },
     ];
     toggle_command_picker(workspace, "Insert Code…", choices, window, cx);

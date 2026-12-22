@@ -204,7 +204,7 @@ impl CallbackOptions {
         match run_on.as_slice() {
             [] => {}
             [single] => declaration.push_str(&format!(", on: {single}")),
-            several => declaration.push_str(&format!(", on: [{}]", several.join(", "))),
+            several => declaration.push_str(&format!(", on: [ {} ]", several.join(", "))),
         }
         for option in condition_option("if", &self.if_condition)
             .into_iter()
@@ -514,7 +514,7 @@ mod tests {
                 ..callback(CallbackEvent::AfterCommit, "reindex")
             }
             .code(),
-            Ok("after_commit :reindex, on: [:create, :update], prepend: true".to_string())
+            Ok("after_commit :reindex, on: [ :create, :update ], prepend: true".to_string())
         );
     }
 

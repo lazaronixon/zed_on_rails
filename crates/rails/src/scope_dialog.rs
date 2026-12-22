@@ -3,7 +3,7 @@ use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
     Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
@@ -79,26 +79,8 @@ pub(crate) struct ScopeDialog {
 }
 
 impl ScopeDialog {
-    /// Opens the dialog for a `scope` in the active editor, or reports that there is none.
+    /// Opens the dialog for the active editor, or reports that there is none.
     pub(crate) fn toggle(
-        workspace: &mut Workspace,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) {
-        Self::open(false, workspace, window, cx);
-    }
-
-    /// Opens the dialog for a `default_scope` in the active editor, or reports that there is none.
-    pub(crate) fn toggle_default(
-        workspace: &mut Workspace,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) {
-        Self::open(true, workspace, window, cx);
-    }
-
-    fn open(
-        default: bool,
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
@@ -108,33 +90,41 @@ impl ScopeDialog {
             return;
         };
         let editor = editor.downgrade();
-        workspace.toggle_modal(window, cx, |window, cx| {
-            Self::new(editor, default, window, cx)
-        });
+        workspace.toggle_modal(window, cx, |window, cx| Self::new(editor, window, cx));
     }
 
-    fn new(
-        editor: WeakEntity<Editor>,
-        default: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let body_placeholder = if default {
-            "where removed_at: nil"
-        } else {
-            "where published: true, published_at: time.."
-        };
+    fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
             name_input: cx.new(|cx| InputField::new(window, cx, "published_since").tab_index(0)),
             arguments_input: cx.new(|cx| InputField::new(window, cx, "time").tab_index(0)),
-            body_input: cx.new(|cx| InputField::new(window, cx, body_placeholder).tab_index(0)),
-            default,
+            body_input: cx
+                .new(|cx| InputField::new(window, cx, Self::body_placeholder(false)).tab_index(0)),
+            default: false,
             all_queries: false,
             error: None,
         }
+    }
+
+    fn body_placeholder(default: bool) -> &'static str {
+        if default {
+            "where removed_at: nil"
+        } else {
+            "where published: true, published_at: time.."
+        }
+    }
+
+    fn set_default(&mut self, default: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.default = default;
+        self.body_input.update(cx, |input, cx| {
+            input
+                .editor()
+                .set_placeholder_text(Self::body_placeholder(default), window, cx)
+        });
+        self.error = None;
+        cx.notify();
     }
 
     fn options(&self, cx: &App) -> ScopeOptions {
@@ -174,43 +164,48 @@ impl ScopeDialog {
     }
 
     fn render_scope_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = vec![settings_layout::row(
+            "Default scope",
+            Some("Apply the query to every query on the model, with default_scope.".into()),
+            Switch::new("default-scope", self.default.into())
+                .tab_index(0isize)
+                .on_click(cx.listener(|this, state: &ToggleState, window, cx| {
+                    this.set_default(*state == ToggleState::Selected, window, cx)
+                })),
+        )];
         if self.default {
-            let rows = vec![
-                settings_layout::row(
-                    "Query",
-                    Some("Applied to every query on the model.".into()),
-                    settings_layout::text_input(&self.body_input),
+            rows.push(settings_layout::row(
+                "Query",
+                Some("Applied to every query on the model.".into()),
+                settings_layout::text_input(&self.body_input),
+            ));
+            rows.push(settings_layout::row(
+                "All queries",
+                Some("Also apply it when a record is updated or deleted.".into()),
+                settings_layout::switch(
+                    "all-queries",
+                    self.all_queries,
+                    cx.weak_entity(),
+                    |this, value| this.all_queries = value,
                 ),
-                settings_layout::row(
-                    "All queries",
-                    Some("Also apply it when a record is updated or deleted.".into()),
-                    settings_layout::switch(
-                        "all-queries",
-                        self.all_queries,
-                        cx.weak_entity(),
-                        |this, value| this.all_queries = value,
-                    ),
-                ),
-            ];
-            return settings_layout::group("Default Scope", rows, cx);
-        }
-        let rows = vec![
-            settings_layout::row(
+            ));
+        } else {
+            rows.push(settings_layout::row(
                 "Name",
                 Some("Called on the model, as in Post.published_since.".into()),
                 settings_layout::text_input(&self.name_input),
-            ),
-            settings_layout::row(
+            ));
+            rows.push(settings_layout::row(
                 "Arguments",
                 Some("Optional parameters, separated by commas.".into()),
                 settings_layout::text_input(&self.arguments_input),
-            ),
-            settings_layout::row(
+            ));
+            rows.push(settings_layout::row(
                 "Query",
                 Some("The Active Record query the scope returns.".into()),
                 settings_layout::text_input(&self.body_input),
-            ),
-        ];
+            ));
+        }
         settings_layout::group("Scope", rows, cx)
     }
 }

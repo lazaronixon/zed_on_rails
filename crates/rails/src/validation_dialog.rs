@@ -372,7 +372,7 @@ impl ValidationOptions {
                 match scope.as_slice() {
                     [] => {}
                     [single] => settings.push(format!("scope: :{single}")),
-                    several => settings.push(format!("scope: [{}]", symbols(several))),
+                    several => settings.push(format!("scope: [ {} ]", symbols(several))),
                 }
                 let conditions = self.conditions.trim();
                 if !conditions.is_empty() {
@@ -1114,7 +1114,7 @@ mod tests {
         assert_eq!(
             options.code(),
             Ok(
-                "validates :email, uniqueness: { scope: [:account_id, :deleted_at], \
+                "validates :email, uniqueness: { scope: [ :account_id, :deleted_at ], \
                  conditions: -> { where(active: true) }, case_sensitive: false, \
                  message: \"is \\\"taken\\\"\" }"
                     .to_string()

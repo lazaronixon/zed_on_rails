@@ -84,7 +84,7 @@ fn is_plain_identifier(text: &str) -> bool {
 }
 
 /// `true` for the attribute name, or the custom name as a symbol.
-fn affix(name: &str) -> Result<String, &'static str> {
+pub(crate) fn affix(name: &str) -> Result<String, &'static str> {
     let name = name.trim().trim_start_matches(':');
     if name.is_empty() {
         Ok("true".to_string())

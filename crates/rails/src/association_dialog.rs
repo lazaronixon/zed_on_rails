@@ -301,7 +301,7 @@ impl AssociationOptions {
                 [] => None,
                 [single] => Some(symbol_or_string(single)),
                 several => Some(format!(
-                    "[{}]",
+                    "[ {} ]",
                     several
                         .iter()
                         .map(|name| symbol_or_string(name))
@@ -424,7 +424,7 @@ impl AssociationOptions {
             match modules.as_slice() {
                 [] => {}
                 [single] => option("extend", single.to_string()),
-                several => option("extend", format!("[{}]", several.join(", "))),
+                several => option("extend", format!("[ {} ]", several.join(", "))),
             }
             for (key, value) in [
                 ("before_add", &self.before_add),
@@ -1173,10 +1173,10 @@ mod tests {
             options.code(),
             Ok(
                 "has_many :comments, -> { order(created_at: :desc) }, as: :commentable, \
-                 foreign_key: [:tenant_id, :post_id], dependent: :destroy_async, \
+                 foreign_key: [ :tenant_id, :post_id ], dependent: :destroy_async, \
                  ensuring_owner_was: :deletable?, validate: false, strict_loading: true, \
-                 index_errors: true, extend: [FindRecent, Pagination], \
-                 before_add: :check_limit, after_remove: [:log_removed, :notify]"
+                 index_errors: true, extend: [ FindRecent, Pagination ], \
+                 before_add: :check_limit, after_remove: [ :log_removed, :notify ]"
                     .to_string()
             )
         );
