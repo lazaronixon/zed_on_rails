@@ -156,7 +156,7 @@ pub(crate) fn group(
 
 /// A text input at the width the dialogs' rows give their controls.
 pub(crate) fn text_input(input: &Entity<InputField>) -> impl IntoElement {
-    div().w(rems(14.)).child(input.clone())
+    div().w(rems(20.)).child(input.clone())
 }
 
 /// A switch that stores its new value in `this` with `set`.

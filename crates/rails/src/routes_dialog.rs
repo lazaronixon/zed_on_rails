@@ -93,7 +93,7 @@ impl RoutesDialog {
 
     fn render_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let this = cx.weak_entity();
-        let input = |input: &Entity<InputField>| div().w(rems(14.)).child(input.clone());
+        let input = |input: &Entity<InputField>| div().w(rems(20.)).child(input.clone());
         let rows = vec![
             settings_layout::row(
                 "Controller",

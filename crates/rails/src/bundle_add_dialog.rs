@@ -271,7 +271,7 @@ impl BundleAddDialog {
 }
 
 fn input(input: &Entity<InputField>) -> impl IntoElement {
-    div().w(rems(14.)).child(input.clone())
+    div().w(rems(20.)).child(input.clone())
 }
 
 impl EventEmitter<DismissEvent> for BundleAddDialog {}

@@ -440,7 +440,7 @@ impl GeneratorForm {
                     .into_any_element()
             }
             OptionControl::Input(input) => div()
-                .w(rems(14.))
+                .w(rems(20.))
                 .flex_none()
                 .child(input.clone())
                 .into_any_element(),
