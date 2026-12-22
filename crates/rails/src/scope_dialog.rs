@@ -120,9 +120,9 @@ impl ScopeDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let body_placeholder = if default {
-            "where(removed_at: nil)"
+            "where removed_at: nil"
         } else {
-            "where(published: true, published_at: time..)"
+            "where published: true, published_at: time.."
         };
         Self {
             editor,

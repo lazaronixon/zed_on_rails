@@ -590,7 +590,7 @@ impl ValidationDialog {
         };
         let attributes_input = input("email", window, cx);
         let scope_input = input("account_id", window, cx);
-        let conditions_input = input("where(active: true)", window, cx);
+        let conditions_input = input("where active: true", window, cx);
         let minimum_input = input("2", window, cx);
         let maximum_input = input("255", window, cx);
         let exact_length_input = input("6", window, cx);

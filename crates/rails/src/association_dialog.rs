@@ -508,7 +508,7 @@ impl AssociationDialog {
             content: ScrollingContent::new(cx),
             kind: defaults.kind,
             name_input: input(defaults.kind.name_placeholder(), window, cx),
-            scope_input: input("order(created_at: :desc)", window, cx),
+            scope_input: input("order created_at: :desc", window, cx),
             class_name_input: input("User", window, cx),
             foreign_key_input: input("author_id", window, cx),
             foreign_type_input: input("imageable_type", window, cx),
