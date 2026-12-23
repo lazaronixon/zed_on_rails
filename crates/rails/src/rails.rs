@@ -8,9 +8,11 @@ mod command_picker;
 mod composed_of_dialog;
 mod controller_generator_dialog;
 mod delegated_type_dialog;
+mod destroy_dialog;
 mod encryption_dialog;
 mod enum_dialog;
 mod generator_form;
+mod kamal;
 mod migration_generator_dialog;
 mod model_callbacks_dialog;
 mod model_generator_dialog;
@@ -41,6 +43,7 @@ use workspace::{ModalView, Workspace};
 
 use bundle_add_dialog::BundleAddDialog;
 pub use bundle_add_dialog::{BundleAddOptions, GemGroup};
+use command_picker::{AccessoryCommand, KamalInput};
 pub use command_picker::{Migration, MigrationDirection, parse_migration_file_name};
 pub use new_project::{CssFramework, Database, JavaScriptBundler, RailsNewOptions, SkipOption};
 use routes_dialog::RoutesDialog;
@@ -49,6 +52,8 @@ pub use routes_dialog::RoutesOptions;
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+        register_more_rails_actions(workspace);
+        register_bundle_actions(workspace);
         register_kamal_actions(workspace);
         workspace
             .register_action(
@@ -68,11 +73,17 @@ pub fn init(cx: &mut App) {
             // Each console opens in a new tab, so running one again doesn't
             // end a session that is still in use.
             .register_action(|workspace, _: &zed_actions::rails::Console, window, cx| {
-                run_interactive_command(workspace, "console", true, window, cx);
+                run_interactive_command(workspace, vec!["console".to_string()], true, window, cx);
             })
             .register_action(
                 |workspace, _: &zed_actions::rails::DatabaseConsole, window, cx| {
-                    run_interactive_command(workspace, "dbconsole", true, window, cx);
+                    run_interactive_command(
+                        workspace,
+                        vec!["dbconsole".to_string()],
+                        true,
+                        window,
+                        cx,
+                    );
                 },
             )
             .register_action(|workspace, _: &zed_actions::rails::RunCode, window, cx| {
@@ -206,7 +217,13 @@ pub fn init(cx: &mut App) {
             })
             .register_action(
                 |workspace, _: &zed_actions::rails::CredentialsEdit, window, cx| {
-                    run_interactive_command(workspace, "credentials:edit", true, window, cx);
+                    run_interactive_command(
+                        workspace,
+                        vec!["credentials:edit".to_string()],
+                        true,
+                        window,
+                        cx,
+                    );
                 },
             )
             .register_action(
@@ -227,24 +244,6 @@ pub fn init(cx: &mut App) {
                         "This runs `rails db:drop`, which deletes the development and test \
                          databases and all of their data.",
                         "Drop Database",
-                        window,
-                        cx,
-                    );
-                },
-            )
-            .register_action(
-                |workspace, _: &zed_actions::rails::DatabaseCreateAll, window, cx| {
-                    run_rails_command(workspace, vec!["db:create:all".to_string()], window, cx);
-                },
-            )
-            .register_action(
-                |_workspace, _: &zed_actions::rails::DatabaseDropAll, window, cx| {
-                    run_rails_command_after_confirmation(
-                        vec!["db:drop:all".to_string()],
-                        "Drop all databases?",
-                        "This runs `rails db:drop:all`, which deletes every local database \
-                         in config/database.yml and all of their data.",
-                        "Drop All Databases",
                         window,
                         cx,
                     );
@@ -427,14 +426,14 @@ fn toggle_dialog<V: ModalView>(
 /// running this again restarts the server rather than starting a second one
 /// that would fail on the port the first one holds.
 fn start_server(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    run_interactive_command(workspace, "server", false, window, cx);
+    run_interactive_command(workspace, vec!["server".to_string()], false, window, cx);
 }
 
 /// Runs a `bin/rails` command the user works in until they quit it, such as
 /// the server or a console, in a terminal tab.
-fn run_interactive_command(
+pub(crate) fn run_interactive_command(
     workspace: &mut Workspace,
-    subcommand: &'static str,
+    arguments: Vec<String>,
     use_new_terminal: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -444,7 +443,7 @@ fn run_interactive_command(
         window,
         cx,
         move |workspace, project_root, window, cx| {
-            let arguments = [subcommand.to_string()];
+            let subcommand = arguments.join(" ");
             let command = match spawn_command(
                 workspace,
                 "bin/rails",
@@ -531,12 +530,338 @@ fn run_rails_command(
     run_project_command(workspace, "bin/rails", "rails", arguments, window, cx);
 }
 
-fn register_kamal_actions(workspace: &mut Workspace) {
+fn register_more_rails_actions(workspace: &mut Workspace) {
     fn run(
         arguments: &'static [&'static str],
     ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
         move |workspace, window, cx| {
-            run_kamal_command(workspace, arguments, window, cx);
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect();
+            run_rails_command(workspace, arguments, window, cx);
+        }
+    }
+
+    macro_rules! register {
+        ($action:ident, $handler:expr) => {{
+            let handler = $handler;
+            workspace.register_action(
+                move |workspace, _: &zed_actions::rails::$action, window, cx| {
+                    handler(workspace, window, cx)
+                },
+            );
+        }};
+    }
+
+    register!(Destroy, command_picker::toggle_destroy_picker);
+    register!(TestAll, run(&["test:all"]));
+    register!(TestSystem, run(&["test:system"]));
+    register!(TestDatabase, run(&["test:db"]));
+    register!(TestFolder, command_picker::toggle_test_folder_picker);
+    register!(DatabasePrepare, run(&["db:prepare"]));
+    register!(
+        DatabaseMigrateReset,
+        |_: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            run_rails_command_after_confirmation(
+                vec!["db:migrate:reset".to_string()],
+                "Reset the database from its migrations?",
+                "This runs `rails db:migrate:reset`, which drops the database, deletes all of its \
+                 data, and recreates it by running every migration.",
+                "Reset Database",
+                window,
+                cx,
+            )
+        }
+    );
+    register!(DatabaseSchemaCacheDump, run(&["db:schema:cache:dump"]));
+    register!(DatabaseSchemaCacheClear, run(&["db:schema:cache:clear"]));
+    register!(DatabaseEnvironmentSet, run(&["db:environment:set"]));
+    register!(
+        CredentialsFetch,
+        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            command_picker::toggle_rails_input_picker(
+                workspace,
+                command_picker::RailsInput::CredentialsFetch(None),
+                window,
+                cx,
+            )
+        }
+    );
+    register!(
+        CredentialsDiffEnroll,
+        run(&["credentials:diff", "--enroll"])
+    );
+    register!(
+        CredentialsDiffDisenroll,
+        run(&["credentials:diff", "--disenroll"])
+    );
+    register!(
+        EncryptedEdit,
+        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            command_picker::toggle_encrypted_file_picker(workspace, true, window, cx)
+        }
+    );
+    register!(
+        EncryptedShow,
+        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            command_picker::toggle_encrypted_file_picker(workspace, false, window, cx)
+        }
+    );
+    register!(LogClear, run(&["log:clear"]));
+    register!(Restart, run(&["restart"]));
+    register!(Version, run(&["version"]));
+    register!(ZeitwerkCheck, run(&["zeitwerk:check"]));
+    register!(TimeZones, run(&["time:zones"]));
+    register!(DevCache, run(&["dev:cache"]));
+    register!(InstallActionText, run(&["action_text:install"]));
+    register!(InstallActiveStorage, run(&["active_storage:install"]));
+    register!(InstallActionMailbox, run(&["action_mailbox:install"]));
+    register!(InstallSolidQueue, run(&["solid_queue:install"]));
+    register!(InstallSolidCache, run(&["solid_cache:install"]));
+    register!(InstallSolidCable, run(&["solid_cable:install"]));
+    register!(InstallTurbo, run(&["turbo:install"]));
+    register!(InstallStimulus, run(&["stimulus:install"]));
+    register!(InstallImportmap, run(&["importmap:install"]));
+    register!(InstallDevcontainer, run(&["devcontainer"]));
+
+    fn interactive(
+        arguments: &'static [&'static str],
+        new_terminal: bool,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect();
+            run_interactive_command(workspace, arguments, new_terminal, window, cx);
+        }
+    }
+
+    fn pick_environment(
+        command: command_picker::EnvironmentCommand,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            command_picker::toggle_environment_picker(workspace, command, window, cx);
+        }
+    }
+
+    fn type_input(
+        input: command_picker::RailsInput,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            command_picker::toggle_rails_input_picker(workspace, input.clone(), window, cx);
+        }
+    }
+
+    use command_picker::{EnvironmentCommand, RailsInput};
+    // Each console opens in a new tab, so a session in use keeps going.
+    register!(ConsoleSandbox, interactive(&["console", "--sandbox"], true));
+    register!(
+        ConsoleEnvironment,
+        pick_environment(EnvironmentCommand::Console)
+    );
+    register!(
+        ServerEnvironment,
+        pick_environment(EnvironmentCommand::Server)
+    );
+    register!(ServerPort, type_input(RailsInput::ServerPort));
+    register!(
+        CredentialsEditEnvironment,
+        pick_environment(EnvironmentCommand::CredentialsEdit)
+    );
+    register!(
+        CredentialsShowEnvironment,
+        pick_environment(EnvironmentCommand::CredentialsShow)
+    );
+    register!(
+        CredentialsFetchEnvironment,
+        pick_environment(EnvironmentCommand::CredentialsFetch)
+    );
+    register!(
+        DatabaseTasks,
+        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            command_picker::toggle_database_tasks_picker(workspace, None, window, cx)
+        }
+    );
+    register!(
+        DatabaseTasksEnvironment,
+        pick_environment(EnvironmentCommand::DatabaseTasks)
+    );
+    register!(
+        DatabaseConsoleEnvironment,
+        pick_environment(EnvironmentCommand::DatabaseConsole)
+    );
+    register!(
+        RunCodeEnvironment,
+        pick_environment(EnvironmentCommand::Runner)
+    );
+    register!(TestFailFast, run(&["test", "--fail-fast"]));
+    register!(TestVerbose, run(&["test", "--verbose"]));
+    register!(TestName, type_input(RailsInput::TestName));
+    register!(TestSeed, type_input(RailsInput::TestSeed));
+    register!(TestOptions, type_input(RailsInput::TestOptions));
+    register!(RoutesUnused, run(&["routes", "--unused"]));
+    register!(RoutesExpanded, run(&["routes", "--expanded"]));
+    register!(ServerBinding, type_input(RailsInput::ServerBinding));
+    register!(AssetsCleanKeep, type_input(RailsInput::AssetsCleanKeep));
+    register!(LogClearSelected, command_picker::toggle_log_file_picker);
+    register!(TimeZonesFilter, type_input(RailsInput::TimeZones));
+    register!(InstallTurboImportmap, run(&["turbo:install:importmap"]));
+    register!(InstallTurboBun, run(&["turbo:install:bun"]));
+    register!(InstallTurboNode, run(&["turbo:install:node"]));
+    register!(
+        InstallStimulusImportmap,
+        run(&["stimulus:install:importmap"])
+    );
+    register!(InstallStimulusBun, run(&["stimulus:install:bun"]));
+    register!(InstallStimulusNode, run(&["stimulus:install:node"]));
+    register!(
+        InstallActionTextMigrations,
+        run(&["action_text:install:migrations"])
+    );
+    register!(
+        InstallActionMailboxMigrations,
+        run(&["action_mailbox:install:migrations"])
+    );
+    // `app:update` asks before overwriting each changed file, so it needs a
+    // terminal the user can answer in.
+    register!(AppUpdate, interactive(&["app:update"], true));
+    register!(AppTemplate, type_input(RailsInput::AppTemplate));
+    register!(PluginNew, type_input(RailsInput::PluginNew));
+    register!(SolidQueueStart, interactive(&["solid_queue:start"], true));
+    register!(SolidQueueCheck, run(&["solid_queue:check"]));
+    register!(SolidQueueUpdate, run(&["solid_queue:update"]));
+    register!(StimulusManifestDisplay, run(&["stimulus:manifest:display"]));
+    register!(StimulusManifestUpdate, run(&["stimulus:manifest:update"]));
+    register!(YarnInstall, run(&["yarn:install"]));
+    register!(
+        CacheDigestsDependencies,
+        type_input(RailsInput::CacheDigests { nested: false })
+    );
+    register!(
+        CacheDigestsNestedDependencies,
+        type_input(RailsInput::CacheDigests { nested: true })
+    );
+}
+
+fn register_bundle_actions(workspace: &mut Workspace) {
+    fn run(
+        arguments: &'static [&'static str],
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect();
+            run_bundle_command(workspace, arguments, window, cx);
+        }
+    }
+
+    fn run_after_confirmation(
+        arguments: &'static [&'static str],
+        message: &'static str,
+        detail: &'static str,
+        label: &'static str,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |_, window, cx| {
+            after_confirmation(
+                message,
+                detail,
+                label,
+                window,
+                cx,
+                move |workspace, window, cx| {
+                    let arguments = arguments
+                        .iter()
+                        .map(|argument| argument.to_string())
+                        .collect();
+                    run_bundle_command(workspace, arguments, window, cx)
+                },
+            );
+        }
+    }
+
+    fn type_input(
+        input: command_picker::BundleInput,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            command_picker::toggle_bundle_input_picker(workspace, input, window, cx);
+        }
+    }
+
+    macro_rules! register {
+        ($action:ident, $handler:expr) => {{
+            let handler = $handler;
+            workspace.register_action(
+                move |workspace, _: &zed_actions::bundle::$action, window, cx| {
+                    handler(workspace, window, cx)
+                },
+            );
+        }};
+    }
+
+    use command_picker::BundleInput;
+    register!(Check, run(&["check"]));
+    register!(List, run(&["list"]));
+    register!(Info, command_picker::toggle_bundle_info_picker);
+    register!(Show, command_picker::toggle_bundle_show_picker);
+    register!(Licenses, run(&["licenses"]));
+    register!(Fund, run(&["fund"]));
+    register!(Platform, run(&["platform"]));
+    register!(Exec, type_input(BundleInput::Exec));
+    register!(Binstubs, command_picker::toggle_bundle_binstubs_picker);
+    register!(Cache, run(&["cache"]));
+    register!(Lock, run(&["lock"]));
+    register!(LockAddPlatform, type_input(BundleInput::LockAddPlatform));
+    register!(
+        LockRemovePlatform,
+        type_input(BundleInput::LockRemovePlatform)
+    );
+    register!(ConfigList, run(&["config", "list"]));
+    register!(ConfigSet, type_input(BundleInput::ConfigSet));
+    register!(ConfigUnset, type_input(BundleInput::ConfigUnset));
+    register!(
+        Clean,
+        run_after_confirmation(
+            &["clean"],
+            "Remove unused gems?",
+            "bundle clean deletes every installed gem the bundle doesn't use. It only works \
+             when the gems are installed to a project path.",
+            "Clean",
+        )
+    );
+    register!(Doctor, run(&["doctor"]));
+    register!(Env, run(&["env"]));
+    register!(Issue, run(&["issue"]));
+    register!(PluginList, run(&["plugin", "list"]));
+    register!(PluginInstall, type_input(BundleInput::PluginInstall));
+    register!(PluginUninstall, type_input(BundleInput::PluginUninstall));
+    register!(Version, run(&["version"]));
+    register!(Help, command_picker::toggle_bundle_help_picker);
+}
+
+fn register_kamal_actions(workspace: &mut Workspace) {
+    fn owned(arguments: &[&str]) -> Vec<String> {
+        arguments
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect()
+    }
+
+    fn run(
+        arguments: &'static [&'static str],
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            run_kamal_command(workspace, owned(arguments), window, cx);
+        }
+    }
+
+    fn pick_accessory(
+        command: AccessoryCommand,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            command_picker::toggle_kamal_accessory_picker(workspace, command, window, cx);
         }
     }
 
@@ -553,7 +878,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
                 confirm_label,
                 window,
                 cx,
-                |workspace, window, cx| run_kamal_command(workspace, arguments, window, cx),
+                |workspace, window, cx| run_kamal_command(workspace, owned(arguments), window, cx),
             );
         }
     }
@@ -660,21 +985,159 @@ fn register_kamal_actions(workspace: &mut Workspace) {
             "Remove",
         )
     );
+    register!(
+        Rollback,
+        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            command_picker::toggle_kamal_rollback_picker(workspace, window, cx)
+        }
+    );
+    register!(AccessoryBoot, pick_accessory(AccessoryCommand::Boot));
+    register!(AccessoryReboot, pick_accessory(AccessoryCommand::Reboot));
+    register!(AccessoryRestart, pick_accessory(AccessoryCommand::Restart));
+    register!(AccessoryStart, pick_accessory(AccessoryCommand::Start));
+    register!(AccessoryStop, pick_accessory(AccessoryCommand::Stop));
+    register!(AccessoryDetails, pick_accessory(AccessoryCommand::Details));
+    register!(AccessoryLogs, pick_accessory(AccessoryCommand::Logs));
+    register!(AccessoryRemove, pick_accessory(AccessoryCommand::Remove));
+    register!(AccessoryExec, pick_accessory(AccessoryCommand::Exec));
+    register!(Exec, |workspace: &mut Workspace,
+                     window: &mut Window,
+                     cx: &mut Context<Workspace>| {
+        command_picker::toggle_kamal_exec_picker(workspace, None, window, cx)
+    });
+    register!(Target, |workspace: &mut Workspace,
+                       window: &mut Window,
+                       cx: &mut Context<Workspace>| {
+        kamal::KamalTargetDialog::toggle(workspace, window, cx)
+    });
+    fn type_input(
+        input: KamalInput,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            command_picker::toggle_kamal_input_picker(workspace, input, window, cx);
+        }
+    }
+
+    register!(Init, run(&["init"]));
+    register!(ServerBootstrap, run(&["server", "bootstrap"]));
+    register!(ServerExec, type_input(KamalInput::ServerExec));
+    register!(AppImages, run(&["app", "images"]));
+    register!(AppStaleContainers, run(&["app", "stale_containers"]));
+    register!(
+        AppStopStaleContainers,
+        run_after_confirmation(
+            &["app", "stale_containers", "--stop"],
+            "Stop the stale containers?",
+            "kamal app stale_containers --stop stops app containers left running beside the current one.",
+            "Stop",
+        )
+    );
+    register!(
+        AppRemove,
+        run_after_confirmation(
+            &["app", "remove"],
+            "Remove the app from the servers?",
+            "kamal app remove removes the app's containers and images from the servers; the accessories and proxy stay.",
+            "Remove",
+        )
+    );
+    register!(PruneImages, run(&["prune", "images"]));
+    register!(PruneContainers, run(&["prune", "containers"]));
+    register!(LockAcquire, type_input(KamalInput::LockMessage));
+    register!(RegistryLogout, run(&["registry", "logout"]));
+    register!(RegistrySetup, run(&["registry", "setup"]));
+    register!(
+        RegistryRemove,
+        run_after_confirmation(
+            &["registry", "remove"],
+            "Remove the registry?",
+            "kamal registry remove removes a local registry, or logs out of a remote one, locally and on the servers.",
+            "Remove",
+        )
+    );
+    register!(SecretsFetch, type_input(KamalInput::SecretsFetch));
+    register!(SecretsExtract, type_input(KamalInput::SecretsExtract));
+    register!(
+        SecretsPrint,
+        run_after_confirmation(
+            &["secrets", "print"],
+            "Print the secrets?",
+            "kamal secrets print shows every secret's value in the terminal.",
+            "Print",
+        )
+    );
+    register!(Docs, |workspace: &mut Workspace,
+                     window: &mut Window,
+                     cx: &mut Context<Workspace>| {
+        command_picker::toggle_kamal_docs_picker(workspace, window, cx)
+    });
+    register!(KamalVersion, run(&["version"]));
+    register!(BuildPush, run(&["build", "push"]));
+    register!(BuildPull, run(&["build", "pull"]));
+    register!(BuildDeliver, run(&["build", "deliver"]));
+    register!(BuildDev, run(&["build", "dev"]));
+    register!(BuildDetails, run(&["build", "details"]));
+    register!(BuildCreate, run(&["build", "create"]));
+    register!(
+        BuildRemove,
+        run_after_confirmation(
+            &["build", "remove"],
+            "Remove the build setup?",
+            "kamal build remove removes the Docker builder Kamal created; the next build creates it again.",
+            "Remove",
+        )
+    );
+    register!(ProxyBoot, run(&["proxy", "boot"]));
+    register!(ProxyReboot, run(&["proxy", "reboot"]));
+    register!(ProxyRestart, run(&["proxy", "restart"]));
+    register!(ProxyStart, run(&["proxy", "start"]));
+    register!(
+        ProxyStop,
+        run_after_confirmation(
+            &["proxy", "stop"],
+            "Stop the proxy?",
+            "kamal proxy stop stops kamal-proxy on the servers, so the app stops receiving requests.",
+            "Stop",
+        )
+    );
+    register!(ProxyDetails, run(&["proxy", "details"]));
+    register!(ProxyLogs, run(&["proxy", "logs", "-f"]));
+    register!(
+        ProxyRemove,
+        run_after_confirmation(
+            &["proxy", "remove"],
+            "Remove the proxy?",
+            "kamal proxy remove removes the kamal-proxy container and image from the servers, so the app stops receiving requests.",
+            "Remove",
+        )
+    );
 }
 
 /// Runs a `kamal` command, such as `deploy`, with the Rails project's
-/// `bin/kamal` in a new terminal tab.
+/// `bin/kamal` in a new terminal tab, on the project's chosen Kamal target.
 fn run_kamal_command(
     workspace: &mut Workspace,
-    arguments: &[&str],
+    mut arguments: Vec<String>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let arguments = arguments
-        .iter()
-        .map(|argument| argument.to_string())
-        .collect();
-    run_project_command(workspace, "bin/kamal", "kamal", arguments, window, cx);
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            arguments.extend(kamal::kamal_target(&project_root, cx).arguments());
+            spawn_project_command(
+                workspace,
+                "bin/kamal",
+                "kamal",
+                arguments,
+                project_root,
+                window,
+                cx,
+            );
+        },
+    );
 }
 
 /// Runs a `bundle` command, such as `install`, in the Rails project's
@@ -703,35 +1166,55 @@ fn run_project_command(
         window,
         cx,
         move |workspace, project_root, window, cx| {
-            let label = command_preview(display_name, &arguments);
-            let command = match spawn_command(
+            spawn_project_command(
                 workspace,
                 program,
-                &arguments,
+                display_name,
+                arguments,
                 project_root,
-                label.clone(),
-                true,
                 window,
                 cx,
-            ) {
-                Ok(command) => command,
-                Err(error) => {
-                    workspace.show_error(format!("{error:#}"), cx);
-                    return;
-                }
-            };
-            cx.spawn(async move |workspace, cx| {
-                if let Err(error) = command_outcome(&label, command.await) {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.show_error(format!("{error:#}"), cx)
-                        })
-                        .log_err();
-                }
-            })
-            .detach();
+            );
         },
     );
+}
+
+fn spawn_project_command(
+    workspace: &mut Workspace,
+    program: &'static str,
+    display_name: &'static str,
+    arguments: Vec<String>,
+    project_root: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let label = command_preview(display_name, &arguments);
+    let command = match spawn_command(
+        workspace,
+        program,
+        &arguments,
+        project_root,
+        label.clone(),
+        true,
+        window,
+        cx,
+    ) {
+        Ok(command) => command,
+        Err(error) => {
+            workspace.show_error(format!("{error:#}"), cx);
+            return;
+        }
+    };
+    cx.spawn(async move |workspace, cx| {
+        if let Err(error) = command_outcome(&label, command.await) {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_error(format!("{error:#}"), cx)
+                })
+                .log_err();
+        }
+    })
+    .detach();
 }
 
 /// Runs `then` with the first visible worktree that is a Rails app (has a

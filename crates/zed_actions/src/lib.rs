@@ -459,10 +459,6 @@ pub mod rails {
             DatabaseSeed,
             /// Runs `rails db:setup` in the current Rails project, after asking for confirmation.
             DatabaseSetup,
-            /// Runs `rails db:create:all` in the current Rails project.
-            DatabaseCreateAll,
-            /// Runs `rails db:drop:all` in the current Rails project, after asking for confirmation.
-            DatabaseDropAll,
             /// Runs `rails db:seed:replant` in the current Rails project, after asking for confirmation.
             DatabaseSeedReplant,
             /// Runs `rails db:reset` in the current Rails project, after asking for confirmation.
@@ -493,7 +489,151 @@ pub mod rails {
             /// Picks a database adapter and runs `rails db:system:change` in the current Rails project.
             DatabaseSystemChange,
             /// Runs `rails db:encryption:init` in the current Rails project.
-            DatabaseEncryptionInit
+            DatabaseEncryptionInit,
+            /// Picks a generator and opens a dialog that removes the code it made, with `rails destroy`.
+            Destroy,
+            /// Runs every test, system tests included, with `rails test:all`.
+            TestAll,
+            /// Runs the system tests with `rails test:system`.
+            TestSystem,
+            /// Resets the test database and runs the tests with `rails test:db`.
+            TestDatabase,
+            /// Picks a test folder, such as models, and runs its tests.
+            TestFolder,
+            /// Creates the database if it is missing, or migrates it, with `rails db:prepare`.
+            DatabasePrepare,
+            /// Drops the database and recreates it from the migrations with `rails db:migrate:reset`, once confirmed.
+            DatabaseMigrateReset,
+            /// Writes db/schema_cache.yml with `rails db:schema:cache:dump`.
+            DatabaseSchemaCacheDump,
+            /// Deletes db/schema_cache.yml with `rails db:schema:cache:clear`.
+            DatabaseSchemaCacheClear,
+            /// Records the current environment in the database with `rails db:environment:set`.
+            DatabaseEnvironmentSet,
+            /// Takes a key path and prints its value from the credentials with `rails credentials:fetch`.
+            CredentialsFetch,
+            /// Shows decrypted credentials in `git diff` with `rails credentials:diff --enroll`.
+            CredentialsDiffEnroll,
+            /// Stops showing decrypted credentials in `git diff` with `rails credentials:diff --disenroll`.
+            CredentialsDiffDisenroll,
+            /// Picks an encrypted file and edits it with `rails encrypted:edit`.
+            EncryptedEdit,
+            /// Picks an encrypted file and prints it with `rails encrypted:show`.
+            EncryptedShow,
+            /// Empties the log files with `rails log:clear`.
+            LogClear,
+            /// Restarts the running server by touching tmp/restart.txt with `rails restart`.
+            Restart,
+            /// Shows the Rails version with `rails version`.
+            Version,
+            /// Checks that the app's files load the way Zeitwerk expects with `rails zeitwerk:check`.
+            ZeitwerkCheck,
+            /// Lists the time zones Rails knows with `rails time:zones`.
+            TimeZones,
+            /// Turns caching in development on or off with `rails dev:cache`.
+            DevCache,
+            /// Installs Action Text with `rails action_text:install`.
+            InstallActionText,
+            /// Installs Active Storage with `rails active_storage:install`.
+            InstallActiveStorage,
+            /// Installs Action Mailbox with `rails action_mailbox:install`.
+            InstallActionMailbox,
+            /// Installs Solid Queue with `rails solid_queue:install`.
+            InstallSolidQueue,
+            /// Installs Solid Cache with `rails solid_cache:install`.
+            InstallSolidCache,
+            /// Installs Solid Cable with `rails solid_cable:install`.
+            InstallSolidCable,
+            /// Installs Turbo with `rails turbo:install`.
+            InstallTurbo,
+            /// Installs Stimulus with `rails stimulus:install`.
+            InstallStimulus,
+            /// Installs Importmap with `rails importmap:install`.
+            InstallImportmap,
+            /// Generates a Dev Container setup with `rails devcontainer`.
+            InstallDevcontainer,
+            /// Opens a console that rolls back its database changes on exit, with `rails console --sandbox`.
+            ConsoleSandbox,
+            /// Picks an environment and opens a console in it.
+            ConsoleEnvironment,
+            /// Picks an environment and starts the server in it.
+            ServerEnvironment,
+            /// Takes a port and starts the server on it.
+            ServerPort,
+            /// Picks an environment and edits its credentials.
+            CredentialsEditEnvironment,
+            /// Picks an environment and prints its credentials.
+            CredentialsShowEnvironment,
+            /// Picks an environment, takes a key path and prints its value from that environment's credentials.
+            CredentialsFetchEnvironment,
+            /// Lists the database tasks, including those for each database of a multi-database app, and runs the picked one.
+            DatabaseTasks,
+            /// Picks a log file and empties it with `rails log:clear`.
+            LogClearSelected,
+            /// Takes a country code or UTC offset and lists its time zones.
+            TimeZonesFilter,
+            /// Installs Turbo for an app that uses Importmap.
+            InstallTurboImportmap,
+            /// Installs Turbo for an app that bundles JavaScript with Bun.
+            InstallTurboBun,
+            /// Installs Turbo for an app that bundles JavaScript with Node.
+            InstallTurboNode,
+            /// Installs Stimulus for an app that uses Importmap.
+            InstallStimulusImportmap,
+            /// Installs Stimulus for an app that bundles JavaScript with Bun.
+            InstallStimulusBun,
+            /// Installs Stimulus for an app that bundles JavaScript with Node.
+            InstallStimulusNode,
+            /// Copies Action Text's new migrations into the app.
+            InstallActionTextMigrations,
+            /// Copies Action Mailbox's new migrations into the app.
+            InstallActionMailboxMigrations,
+            /// Updates the app's configuration files after a Rails upgrade with `rails app:update`.
+            AppUpdate,
+            /// Takes a template's path or URL and applies it with `rails app:template`.
+            AppTemplate,
+            /// Takes a path and creates a plugin there with `rails plugin new`.
+            PluginNew,
+            /// Starts Solid Queue's supervisor with `rails solid_queue:start`.
+            SolidQueueStart,
+            /// Checks the Solid Queue configuration with `rails solid_queue:check`.
+            SolidQueueCheck,
+            /// Copies Solid Queue's new migrations into the app with `rails solid_queue:update`.
+            SolidQueueUpdate,
+            /// Shows the Stimulus manifest with `rails stimulus:manifest:display`.
+            StimulusManifestDisplay,
+            /// Rewrites the Stimulus manifest with `rails stimulus:manifest:update`.
+            StimulusManifestUpdate,
+            /// Installs the JavaScript dependencies with `rails yarn:install`.
+            YarnInstall,
+            /// Takes a template and lists the templates it renders directly.
+            CacheDigestsDependencies,
+            /// Takes a template and lists every template it renders, nested ones included.
+            CacheDigestsNestedDependencies,
+            /// Picks an environment and a database task, and runs the task with that RAILS_ENV.
+            DatabaseTasksEnvironment,
+            /// Picks an environment and opens a database console for it.
+            DatabaseConsoleEnvironment,
+            /// Picks an environment, takes Ruby code and runs it there with `rails runner`.
+            RunCodeEnvironment,
+            /// Runs the tests and stops at the first failure.
+            TestFailFast,
+            /// Runs the tests, printing each test's name and time.
+            TestVerbose,
+            /// Takes a test's name or a /pattern/ and runs the tests that match.
+            TestName,
+            /// Takes a seed and runs the tests in that run's order.
+            TestSeed,
+            /// Takes paths and options and runs `rails test` with them.
+            TestOptions,
+            /// Lists the routes that point to no controller action.
+            RoutesUnused,
+            /// Lists the routes with each part explained.
+            RoutesExpanded,
+            /// Takes an address and starts the server listening on it.
+            ServerBinding,
+            /// Takes how many old versions of each asset to keep and removes the rest.
+            AssetsCleanKeep
         ]
     );
 }
@@ -518,6 +658,56 @@ pub mod bundle {
             Open,
             /// Lists the gems that have newer versions with `bundle outdated`.
             Outdated,
+            /// Checks that every gem the Gemfile needs is installed, with `bundle check`.
+            Check,
+            /// Lists the gems in the bundle with `bundle list`.
+            List,
+            /// Picks a gem and prints its version, summary and links with `bundle info`.
+            Info,
+            /// Picks a gem and prints where it is installed with `bundle show`.
+            Show,
+            /// Prints each gem's license with `bundle licenses`.
+            Licenses,
+            /// Lists the gems that ask for funding with `bundle fund`.
+            Fund,
+            /// Shows the platforms the bundle supports with `bundle platform`.
+            Platform,
+            /// Takes a command and runs it with the bundle's gems, with `bundle exec`.
+            Exec,
+            /// Picks gems and writes binstubs for their executables with `bundle binstubs`.
+            Binstubs,
+            /// Copies the bundle's .gem files to vendor/cache with `bundle cache`.
+            Cache,
+            /// Writes Gemfile.lock without installing anything, with `bundle lock`.
+            Lock,
+            /// Takes a platform and adds it to Gemfile.lock with `bundle lock --add-platform`.
+            LockAddPlatform,
+            /// Takes a platform and removes it from Gemfile.lock with `bundle lock --remove-platform`.
+            LockRemovePlatform,
+            /// Lists Bundler's settings and where each is set, with `bundle config list`.
+            ConfigList,
+            /// Takes a setting and a value and sets it for this project with `bundle config set --local`.
+            ConfigSet,
+            /// Takes a setting and removes it from this project with `bundle config unset --local`.
+            ConfigUnset,
+            /// Removes gems the bundle no longer uses with `bundle clean`, once confirmed.
+            Clean,
+            /// Looks for common problems with the bundle with `bundle doctor`.
+            Doctor,
+            /// Prints the environment Bundler runs in with `bundle env`.
+            Env,
+            /// Prints what to include when reporting a Bundler bug, with `bundle issue`.
+            Issue,
+            /// Lists the installed Bundler plugins with `bundle plugin list`.
+            PluginList,
+            /// Takes a plugin and installs it with `bundle plugin install`.
+            PluginInstall,
+            /// Takes a plugin and uninstalls it with `bundle plugin uninstall`.
+            PluginUninstall,
+            /// Shows Bundler's version with `bundle version`.
+            Version,
+            /// Picks a Bundler command and opens its manual.
+            Help,
         ]
     );
 }
@@ -572,6 +762,96 @@ pub mod kamal {
             RegistryLogin,
             /// Removes the proxy, app, accessories and registry session from the servers with `kamal remove`, once confirmed.
             Remove,
+            /// Picks a recent commit, or takes a typed version, and rolls the app back to it with `kamal rollback`.
+            Rollback,
+            /// Picks an accessory and boots it with `kamal accessory boot`.
+            AccessoryBoot,
+            /// Picks an accessory and reboots it with `kamal accessory reboot`.
+            AccessoryReboot,
+            /// Picks an accessory and restarts its container with `kamal accessory restart`.
+            AccessoryRestart,
+            /// Picks an accessory and starts its container with `kamal accessory start`.
+            AccessoryStart,
+            /// Picks an accessory and stops its container with `kamal accessory stop`.
+            AccessoryStop,
+            /// Picks an accessory and shows its details with `kamal accessory details`.
+            AccessoryDetails,
+            /// Picks an accessory and follows its logs with `kamal accessory logs -f`.
+            AccessoryLogs,
+            /// Picks an accessory and removes its container, image and data with `kamal accessory remove`.
+            AccessoryRemove,
+            /// Boots kamal-proxy on the servers with `kamal proxy boot`.
+            ProxyBoot,
+            /// Reboots kamal-proxy on the servers with `kamal proxy reboot`.
+            ProxyReboot,
+            /// Restarts the kamal-proxy container with `kamal proxy restart`.
+            ProxyRestart,
+            /// Starts the kamal-proxy container with `kamal proxy start`.
+            ProxyStart,
+            /// Stops kamal-proxy on the servers with `kamal proxy stop`, once confirmed.
+            ProxyStop,
+            /// Shows details about the kamal-proxy container with `kamal proxy details`.
+            ProxyDetails,
+            /// Follows kamal-proxy's logs with `kamal proxy logs -f`.
+            ProxyLogs,
+            /// Removes the kamal-proxy container and image with `kamal proxy remove`, once confirmed.
+            ProxyRemove,
+            /// Takes a command and runs it in the app container on the primary host with `kamal app exec`.
+            Exec,
+            /// Picks an accessory, takes a command and runs it in the accessory's container with `kamal accessory exec`.
+            AccessoryExec,
+            /// Opens a dialog that sets the destination, hosts and roles the Kamal commands run on.
+            Target,
+            /// Builds the app image and pushes it to the registry with `kamal build push`.
+            BuildPush,
+            /// Pulls the app image from the registry onto the servers with `kamal build pull`.
+            BuildPull,
+            /// Builds and pushes the app image, then pulls it onto the servers, with `kamal build deliver`.
+            BuildDeliver,
+            /// Builds the working directory into a local image tagged as dirty with `kamal build dev`.
+            BuildDev,
+            /// Shows the build setup with `kamal build details`.
+            BuildDetails,
+            /// Creates the build setup with `kamal build create`.
+            BuildCreate,
+            /// Removes the build setup with `kamal build remove`, once confirmed.
+            BuildRemove,
+            /// Creates config/deploy.yml and .kamal/secrets stubs with `kamal init`.
+            Init,
+            /// Installs Docker on the servers with `kamal server bootstrap`.
+            ServerBootstrap,
+            /// Takes a command and runs it on the servers themselves with `kamal server exec`.
+            ServerExec,
+            /// Shows the app images on the servers with `kamal app images`.
+            AppImages,
+            /// Shows the app's stale containers with `kamal app stale_containers`.
+            AppStaleContainers,
+            /// Stops the app's stale containers with `kamal app stale_containers --stop`, once confirmed.
+            AppStopStaleContainers,
+            /// Removes the app containers and images from the servers with `kamal app remove`, once confirmed.
+            AppRemove,
+            /// Removes unused images with `kamal prune images`.
+            PruneImages,
+            /// Removes stopped containers, except the last few, with `kamal prune containers`.
+            PruneContainers,
+            /// Takes a message and holds the deploy lock with `kamal lock acquire`.
+            LockAcquire,
+            /// Logs out of the image registry locally and on the servers with `kamal registry logout`.
+            RegistryLogout,
+            /// Sets up the local registry, or logs in to the remote one, with `kamal registry setup`.
+            RegistrySetup,
+            /// Removes the local registry, or logs out of the remote one, with `kamal registry remove`, once confirmed.
+            RegistryRemove,
+            /// Takes an adapter, its options and secret names and fetches them with `kamal secrets fetch`.
+            SecretsFetch,
+            /// Takes a secret's name and fetched JSON and extracts it with `kamal secrets extract`.
+            SecretsExtract,
+            /// Prints the app's secrets with `kamal secrets print`, once confirmed.
+            SecretsPrint,
+            /// Picks a section of the configuration reference and prints it with `kamal docs`.
+            Docs,
+            /// Shows the installed Kamal version with `kamal version`.
+            KamalVersion,
         ]
     );
 }
