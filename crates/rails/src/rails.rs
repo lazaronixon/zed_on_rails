@@ -1361,17 +1361,77 @@ fn run_kamal_command(
         cx,
         move |workspace, project_root, window, cx| {
             arguments.extend(kamal::kamal_target(&project_root, cx).arguments());
-            spawn_project_command(
-                workspace,
-                "bin/kamal",
-                "kamal",
-                arguments,
-                project_root,
-                window,
-                cx,
-            );
+            if runs_until_stopped(&arguments) {
+                spawn_until_stopped(
+                    workspace,
+                    "bin/kamal",
+                    "kamal",
+                    arguments,
+                    project_root,
+                    window,
+                    cx,
+                );
+            } else {
+                spawn_project_command(
+                    workspace,
+                    "bin/kamal",
+                    "kamal",
+                    arguments,
+                    project_root,
+                    window,
+                    cx,
+                );
+            }
         },
     );
+}
+
+/// Whether a `kamal` command keeps going until it is stopped: following logs,
+/// or a console or shell on the servers.
+fn runs_until_stopped(arguments: &[String]) -> bool {
+    arguments.iter().any(|argument| {
+        matches!(
+            argument.as_str(),
+            "-f" | "--follow" | "-i" | "--interactive"
+        )
+    })
+}
+
+/// Spawns a command that runs until the user stops it, so the exit status of
+/// Ctrl-C or a closed session isn't reported as a failure; only a command that
+/// can't start is.
+fn spawn_until_stopped(
+    workspace: &mut Workspace,
+    program: &'static str,
+    display_name: &'static str,
+    arguments: Vec<String>,
+    project_root: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let label = command_preview(display_name, &arguments);
+    let command = match spawn_command(
+        workspace,
+        program,
+        &arguments,
+        project_root,
+        label.clone(),
+        true,
+        window,
+        cx,
+    ) {
+        Ok(command) => command,
+        Err(error) => {
+            workspace.show_error(format!("{error:#}"), cx);
+            return;
+        }
+    };
+    cx.spawn(async move |_, _| {
+        if let Some(Err(error)) = command.await {
+            log::error!("Failed to run `{label}`: {error:#}");
+        }
+    })
+    .detach();
 }
 
 /// Runs a `bundle` command, such as `install`, in the Rails project's
@@ -1570,6 +1630,7 @@ fn spawn_command(
 ) -> Result<Task<Option<Result<ExitStatus>>>> {
     let quoted_arguments = quote_arguments(arguments)?;
     let command_label = command_preview(program, arguments);
+    let terminal_key = terminal_key(program, arguments, &command_label);
     let cwd = Some(cwd);
     let shell = workspace
         .project()
@@ -1578,8 +1639,8 @@ fn spawn_command(
         .shell
         .clone();
     let spawn_in_terminal = SpawnInTerminal {
-        id: TaskId(format!("rails: {command_label}")),
-        full_label: command_label.clone(),
+        id: TaskId(format!("rails: {terminal_key}")),
+        full_label: terminal_key,
         label,
         command: Some(program.to_string()),
         args: quoted_arguments,
@@ -1600,6 +1661,22 @@ fn spawn_command(
     Ok(workspace.spawn_in_terminal(spawn_in_terminal, window, cx))
 }
 
+/// What the terminal panel matches to reuse a command's tab: the command
+/// line, except that every `bin/rails server` shares one, whatever its
+/// options, so starting the server again replaces the running one instead of
+/// failing on the port it holds.
+fn terminal_key(program: &str, arguments: &[String], command_label: &str) -> String {
+    if program == "bin/rails"
+        && arguments
+            .first()
+            .is_some_and(|argument| argument == "server")
+    {
+        "bin/rails server".to_string()
+    } else {
+        command_label.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1614,6 +1691,40 @@ mod tests {
                 MenuItem::SystemMenu(_) => "system".to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn test_long_running_commands() {
+        let arguments = |list: &[&str]| {
+            list.iter()
+                .map(|argument| argument.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(runs_until_stopped(&arguments(&["app", "logs", "-f"])));
+        assert!(runs_until_stopped(&arguments(&[
+            "app",
+            "exec",
+            "--interactive",
+            "--reuse",
+            "bash"
+        ])));
+        assert!(!runs_until_stopped(&arguments(&[
+            "app",
+            "logs",
+            "--lines=100"
+        ])));
+        assert_eq!(
+            terminal_key(
+                "bin/rails",
+                &arguments(&["server", "--port=3001"]),
+                "bin/rails server --port=3001"
+            ),
+            "bin/rails server"
+        );
+        assert_eq!(
+            terminal_key("bin/rails", &arguments(&["test"]), "bin/rails test"),
+            "bin/rails test"
+        );
     }
 
     #[test]

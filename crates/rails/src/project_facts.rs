@@ -468,8 +468,15 @@ async fn files(fs: &Arc<dyn Fs>, directory: &Path) -> Vec<(PathBuf, String)> {
             let Some(entry) = entry.log_err() else {
                 continue;
             };
-            if fs.is_dir(&entry).await {
-                pending.push(entry);
+            // A symlinked folder can point back up the tree, which would make
+            // the walk endless, so only real folders are entered.
+            let Some(metadata) = fs.metadata(&entry).await.log_err().flatten() else {
+                continue;
+            };
+            if metadata.is_dir {
+                if !metadata.is_symlink {
+                    pending.push(entry);
+                }
             } else if let Ok(relative) = entry.strip_prefix(directory) {
                 let relative = relative.to_string_lossy().replace('\\', "/");
                 found.push((entry.clone(), relative));

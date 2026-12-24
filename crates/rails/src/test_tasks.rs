@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use fs::Fs;
@@ -31,13 +33,14 @@ pub(crate) fn init(cx: &mut App) {
         if !project.is_local() {
             return;
         }
-        update_test_tasks(project, cx);
-        cx.subscribe_self(|project, event, cx| {
+        let latest_update = Rc::new(Cell::new(0));
+        update_test_tasks(project, &latest_update, cx);
+        cx.subscribe_self(move |project, event, cx| {
             if matches!(
                 event,
                 project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_)
             ) {
-                update_test_tasks(project, cx);
+                update_test_tasks(project, &latest_update, cx);
             }
         })
         .detach();
@@ -45,22 +48,35 @@ pub(crate) fn init(cx: &mut App) {
     .detach();
 }
 
-fn update_test_tasks(project: &Project, cx: &mut Context<Project>) {
+/// Registers the test task while any folder of the project is a Rails app.
+/// Folders added or removed in quick succession each start an update, and
+/// only the latest one applies, whichever finishes last.
+fn update_test_tasks(
+    project: &Project,
+    latest_update: &Rc<Cell<usize>>,
+    cx: &mut Context<Project>,
+) {
     let roots: Vec<PathBuf> = project
         .visible_worktrees(cx)
         .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
         .collect();
     let fs = project.fs().clone();
+    let update = latest_update.get() + 1;
+    latest_update.set(update);
+    let latest_update = latest_update.clone();
 
     cx.spawn(async move |project, cx| {
-        let mut framework = None;
+        let mut has_rails_app = false;
         for root in roots {
             if is_file(&fs, &root.join("bin/rails")).await {
-                framework = Some(detect_test_framework(&fs, &root).await);
+                has_rails_app = true;
                 break;
             }
         }
-        let tasks_json = framework.map(|framework| test_tasks_json(framework).to_string());
+        if latest_update.get() != update {
+            return;
+        }
+        let tasks_json = has_rails_app.then(|| test_tasks_json().to_string());
 
         project
             .update(cx, |project, cx| {
@@ -152,28 +168,27 @@ pub fn lockfile_has_rspec(lockfile: &str) -> bool {
         .any(|line| line.trim_start().starts_with("rspec-core "))
 }
 
+/// One task serves every folder of the project, so it picks the runner in the
+/// folder of the test being run, the way `detect_test_framework` does: RSpec
+/// with a `spec` folder and `rspec-core` in the lockfile, Minitest otherwise.
+///
 /// `bin/rails test file:line` only runs the tests whose body contains that
 /// line, so for the run button on a test class's `class` line it would run
 /// nothing; there the whole file runs instead. RSpec runs the whole group
 /// for a `describe` line on its own.
-const MINITEST_COMMAND: &str = "if sed -n \"${ZED_ROW}p\" \"$ZED_RELATIVE_FILE\" \
+const TEST_COMMAND: &str = "if [ -d spec ] \
+     && grep -qE '^[[:space:]]*rspec-core ' Gemfile.lock 2>/dev/null; \
+     then bundle exec rspec \"$ZED_RELATIVE_FILE:$ZED_ROW\"; \
+     elif sed -n \"${ZED_ROW}p\" \"$ZED_RELATIVE_FILE\" \
      | grep -qE '^[[:space:]]*class[[:space:]]'; \
      then bin/rails test \"$ZED_RELATIVE_FILE\"; \
      else bin/rails test \"$ZED_RELATIVE_FILE:$ZED_ROW\"; fi";
 
-pub fn test_tasks_json(framework: TestFramework) -> serde_json::Value {
-    let (label, command, arguments) = match framework {
-        TestFramework::Minitest => ("test $ZED_RELATIVE_FILE:$ZED_ROW", MINITEST_COMMAND, vec![]),
-        TestFramework::Rspec => (
-            "rspec $ZED_RELATIVE_FILE:$ZED_ROW",
-            "bundle",
-            vec!["exec", "rspec", "$ZED_RELATIVE_FILE:$ZED_ROW"],
-        ),
-    };
+pub fn test_tasks_json() -> serde_json::Value {
     json!([{
-        "label": label,
-        "command": command,
-        "args": arguments,
+        "label": "test $ZED_RELATIVE_FILE:$ZED_ROW",
+        "command": TEST_COMMAND,
+        "args": [],
         "cwd": "$ZED_WORKTREE_ROOT",
         "tags": [RUBY_TEST_TAG],
     }])
@@ -195,12 +210,10 @@ mod tests {
 
     #[test]
     fn test_tasks_parse_as_task_templates() {
-        for framework in [TestFramework::Minitest, TestFramework::Rspec] {
-            let templates: Vec<task::TaskTemplate> =
-                serde_json::from_value(test_tasks_json(framework)).expect("valid task templates");
-            assert_eq!(templates.len(), 1);
-            assert_eq!(templates[0].tags, vec![RUBY_TEST_TAG.to_string()]);
-            assert!(templates[0].unknown_variables().is_empty());
-        }
+        let templates: Vec<task::TaskTemplate> =
+            serde_json::from_value(test_tasks_json()).expect("valid task templates");
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].tags, vec![RUBY_TEST_TAG.to_string()]);
+        assert!(templates[0].unknown_variables().is_empty());
     }
 }

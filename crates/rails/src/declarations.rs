@@ -65,15 +65,30 @@ const FOLDERS: &[(&str, Place)] = &[
 /// The kind of the file at `path`, relative to its project, when its
 /// location alone tells it; `None` for a file whose class decides.
 pub(crate) fn place_of(path: &str) -> Option<Place> {
-    let is_in = |folder: &str| path.starts_with(folder) || path.contains(&format!("/{folder}"));
-    let is_file = |file: &str| path == file || path.ends_with(&format!("/{file}"));
-    if is_file("config/routes.rb") {
+    let path = path_in_app(path);
+    if path == "config/routes.rb" {
         return Some(Place::Routes);
     }
     FOLDERS
         .iter()
-        .find(|(folder, _)| is_in(folder))
+        .find(|(folder, _)| path.starts_with(folder))
         .map(|(_, place)| *place)
+}
+
+/// `path` from the root of the Rails app it is in, which can be a folder of
+/// the project, as in `blog/app/models/post.rb`. The app's root is the folder
+/// that holds the first of its top-level folders, so a folder such as
+/// `app/models/config/` isn't taken for the app's `config/`.
+fn path_in_app(path: &str) -> &str {
+    const APP_FOLDERS: &[&str] = &["app", "config", "db", "lib", "test", "spec", "vendor"];
+    let mut start = 0;
+    for segment in path.split('/') {
+        if APP_FOLDERS.contains(&segment) {
+            return &path[start..];
+        }
+        start += segment.len() + 1;
+    }
+    path
 }
 
 /// The Rails base classes, by their fully qualified names, and the kind of
@@ -3981,6 +3996,10 @@ mod tests {
         assert_eq!(place_of("app/models/post.rb"), None);
         assert_eq!(place_of("app/jobs/import_job.rb"), None);
         assert_eq!(place_of("lib/importer.rb"), None);
+        assert_eq!(place_of("app/models/config/setting.rb"), None);
+        assert_eq!(place_of("lib/config/loader.rb"), None);
+        assert_eq!(place_of("blog/config/routes.rb"), Some(Place::Routes));
+        assert_eq!(place_of("blog/config/puma.rb"), Some(Place::Config));
     }
 
     #[test]
