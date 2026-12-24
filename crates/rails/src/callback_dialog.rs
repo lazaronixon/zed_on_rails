@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    project_facts::ProjectFacts,
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{condition_option, is_identifier},
 };
@@ -175,9 +176,9 @@ pub struct CallbackOptions {
     pub method_name: String,
     /// The `on:` values picked; none means the callback always runs.
     pub run_on: Vec<RunOn>,
-    /// A method name, or a Ruby expression.
+    /// A method name.
     pub if_condition: String,
-    /// A method name, or a Ruby expression.
+    /// A method name.
     pub unless_condition: String,
     /// Runs this callback before the ones declared earlier.
     pub prepend: bool,
@@ -206,9 +207,9 @@ impl CallbackOptions {
             [single] => declaration.push_str(&format!(", on: {single}")),
             several => declaration.push_str(&format!(", on: [ {} ]", several.join(", "))),
         }
-        for option in condition_option("if", &self.if_condition)
+        for option in condition_option("if", &self.if_condition)?
             .into_iter()
-            .chain(condition_option("unless", &self.unless_condition))
+            .chain(condition_option("unless", &self.unless_condition)?)
         {
             declaration.push_str(", ");
             declaration.push_str(&option);
@@ -231,6 +232,8 @@ pub(crate) struct CallbackDialog {
     run_on: Vec<RunOn>,
     prepend: bool,
     error: Option<SharedString>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl CallbackDialog {
@@ -250,7 +253,11 @@ impl CallbackDialog {
 
     fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let defaults = CallbackOptions::default();
+        let load_facts =
+            ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| this.facts = facts);
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: load_facts,
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -294,9 +301,16 @@ impl CallbackDialog {
             }
         };
         cx.emit(DismissEvent);
+        let facts = self.facts.clone();
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration_with(
+                    editor,
+                    &code,
+                    Some(&facts),
+                    window,
+                    cx,
+                );
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -375,12 +389,12 @@ impl CallbackDialog {
         }
         rows.push(settings_layout::row(
             "If",
-            Some("A method or Ruby expression. The callback only runs when it is true.".into()),
+            Some("A method. The callback only runs when it returns true.".into()),
             settings_layout::text_input(&self.if_input),
         ));
         rows.push(settings_layout::row(
             "Unless",
-            Some("A method or Ruby expression. The callback is skipped when it is true.".into()),
+            Some("A method. The callback is skipped when it returns true.".into()),
             settings_layout::text_input(&self.unless_input),
         ));
         rows.push(settings_layout::row(
@@ -406,9 +420,13 @@ impl Focusable for CallbackDialog {
 
 impl Render for CallbackDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let mut items = self.render_callback_section(window, cx);
         items.extend(self.render_options_section(cx));
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsCallbackDialog")
@@ -523,13 +541,19 @@ mod tests {
         assert_eq!(
             CallbackOptions {
                 if_condition: "email_changed?".to_string(),
+                unless_condition: ":imported?".to_string(),
+                ..callback(CallbackEvent::BeforeSave, "normalize_email")
+            }
+            .code(),
+            Ok("before_save :normalize_email, if: :email_changed?, unless: :imported?".to_string())
+        );
+        assert_eq!(
+            CallbackOptions {
                 unless_condition: "Current.user.nil?".to_string(),
                 ..callback(CallbackEvent::BeforeSave, "normalize_email")
             }
             .code(),
-            Ok("before_save :normalize_email, if: :email_changed?, \
-                unless: -> { Current.user.nil? }"
-                .to_string())
+            Err("If and Unless take a method name.")
         );
     }
 

@@ -17,6 +17,7 @@ pub struct RoutesOptions {
     pub controller: String,
     pub search: String,
     pub expanded: bool,
+    pub unused: bool,
 }
 
 impl RoutesOptions {
@@ -34,6 +35,9 @@ impl RoutesOptions {
         if self.expanded {
             arguments.push("--expanded".to_string());
         }
+        if self.unused {
+            arguments.push("--unused".to_string());
+        }
         arguments
     }
 }
@@ -45,6 +49,7 @@ pub(crate) struct RoutesDialog {
     controller_input: Entity<InputField>,
     search_input: Entity<InputField>,
     expanded: bool,
+    unused: bool,
 }
 
 impl RoutesDialog {
@@ -62,6 +67,7 @@ impl RoutesDialog {
             controller_input,
             search_input,
             expanded: false,
+            unused: false,
         }
     }
 
@@ -70,6 +76,7 @@ impl RoutesDialog {
             controller: self.controller_input.read(cx).text(cx),
             search: self.search_input.read(cx).text(cx),
             expanded: self.expanded,
+            unused: self.unused,
         }
     }
 
@@ -118,6 +125,13 @@ impl RoutesDialog {
                         })
                         .log_err();
                     }),
+            ),
+            settings_layout::row(
+                "Unused",
+                Some("Only the routes that point to no controller action.".into()),
+                settings_layout::switch("unused", self.unused, cx.weak_entity(), |this, unused| {
+                    this.unused = unused
+                }),
             ),
         ];
         settings_layout::group("Filters", rows, cx)
@@ -193,10 +207,19 @@ mod tests {
             controller: " admin/users ".to_string(),
             search: "edit".to_string(),
             expanded: true,
+            unused: true,
         };
         assert_eq!(
             options.arguments(),
-            ["routes", "-c", "admin/users", "-g", "edit", "--expanded"]
+            [
+                "routes",
+                "-c",
+                "admin/users",
+                "-g",
+                "edit",
+                "--expanded",
+                "--unused"
+            ]
         );
     }
 }

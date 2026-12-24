@@ -15229,11 +15229,15 @@ name = "rails"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clock",
+ "db",
  "editor",
  "fs",
  "futures 0.3.34",
  "gpui",
+ "language",
  "log",
+ "lsp",
  "menu",
  "picker",
  "project",

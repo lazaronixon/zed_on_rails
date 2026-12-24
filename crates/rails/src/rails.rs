@@ -4,9 +4,11 @@ mod attribute_dialog;
 mod broadcast_dialog;
 mod bundle_add_dialog;
 mod callback_dialog;
+mod combo_box;
 mod command_picker;
 mod composed_of_dialog;
 mod controller_generator_dialog;
+mod declarations;
 mod delegated_type_dialog;
 mod destroy_dialog;
 mod encryption_dialog;
@@ -19,6 +21,8 @@ mod model_generator_dialog;
 mod nested_attributes_dialog;
 mod new_project;
 mod normalization_dialog;
+mod options_dialog;
+mod project_facts;
 mod rich_text_dialog;
 mod routes_dialog;
 mod scope_dialog;
@@ -31,12 +35,16 @@ mod test_tasks;
 mod token_for_dialog;
 mod validation_dialog;
 
+use std::any::TypeId;
+use std::cell::RefCell;
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitStatus;
+use std::rc::Rc;
 
 use anyhow::{Result, anyhow};
-use gpui::{App, Context, PromptLevel, Task, WeakEntity, Window};
+use editor::Editor;
+use gpui::{App, Context, DispatchPhase, PromptLevel, Task, WeakEntity, Window};
 use task::{HideStrategy, RevealStrategy, RevealTarget, SaveStrategy, SpawnInTerminal, TaskId};
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
@@ -51,6 +59,36 @@ pub use routes_dialog::RoutesOptions;
 
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
+    // Insert Code is registered on each editor, and only while its file has
+    // something to insert, so the action is unavailable elsewhere: hidden
+    // from the context menu, grayed out in the Edit menu, its key unbound.
+    cx.observe_new(|editor: &mut Editor, _window, _cx| {
+        let class_cache = Rc::new(RefCell::new(None));
+        editor
+            .register_action_renderer(move |editor, window, cx| {
+                if !command_picker::can_insert_code(editor, &class_cache, cx) {
+                    return;
+                }
+                let Some(workspace) = editor.workspace() else {
+                    return;
+                };
+                let workspace = workspace.downgrade();
+                window.on_action(
+                    TypeId::of::<zed_actions::rails::InsertCode>(),
+                    move |_, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    command_picker::toggle_insert_code_picker(workspace, window, cx)
+                                })
+                                .log_err();
+                        }
+                    },
+                );
+            })
+            .detach();
+    })
+    .detach();
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         register_more_rails_actions(workspace);
         register_bundle_actions(workspace);
@@ -63,9 +101,6 @@ pub fn init(cx: &mut App) {
             )
             .register_action(|workspace, _: &zed_actions::rails::Generate, window, cx| {
                 command_picker::toggle_generate_picker(workspace, window, cx);
-            })
-            .register_action(|workspace, _: &zed_actions::rails::InsertCode, window, cx| {
-                command_picker::toggle_insert_code_picker(workspace, window, cx);
             })
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
                 start_server(workspace, window, cx);
@@ -87,7 +122,7 @@ pub fn init(cx: &mut App) {
                 },
             )
             .register_action(|workspace, _: &zed_actions::rails::RunCode, window, cx| {
-                command_picker::toggle_run_code_picker(workspace, window, cx);
+                options_dialog::toggle_run_code(workspace, window, cx);
             })
             .register_action(|workspace, _: &zed_actions::rails::RunScript, window, cx| {
                 command_picker::toggle_run_script_picker(workspace, window, cx);
@@ -123,7 +158,7 @@ pub fn init(cx: &mut App) {
             )
             .register_action(
                 |workspace, _: &zed_actions::rails::AssetsClean, window, cx| {
-                    run_rails_command(workspace, vec!["assets:clean".to_string()], window, cx);
+                    options_dialog::toggle_assets_clean(workspace, window, cx);
                 },
             )
             .register_action(
@@ -161,9 +196,6 @@ pub fn init(cx: &mut App) {
                     },
                 );
             })
-            .register_action(|workspace, _: &zed_actions::bundle::UpdateGems, window, cx| {
-                command_picker::toggle_bundle_update_picker(workspace, window, cx);
-            })
             .register_action(|workspace, _: &zed_actions::bundle::Add, window, cx| {
                 toggle_dialog(workspace, window, cx, |workspace, _, window, cx| {
                     BundleAddDialog::new(workspace, window, cx)
@@ -179,13 +211,8 @@ pub fn init(cx: &mut App) {
                 run_bundle_command(workspace, vec!["outdated".to_string()], window, cx);
             })
             .register_action(|workspace, _: &zed_actions::rails::Notes, window, cx| {
-                run_rails_command(workspace, vec!["notes".to_string()], window, cx);
+                options_dialog::toggle_notes(workspace, window, cx);
             })
-            .register_action(
-                |workspace, _: &zed_actions::rails::NotesByAnnotation, window, cx| {
-                    command_picker::toggle_notes_picker(workspace, window, cx);
-                },
-            )
             .register_action(|workspace, _: &zed_actions::rails::TmpClear, window, cx| {
                 run_rails_command(workspace, vec!["tmp:clear".to_string()], window, cx);
             })
@@ -554,11 +581,11 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
         }};
     }
 
-    register!(Destroy, command_picker::toggle_destroy_picker);
+    register!(Destroy, command_picker::toggle_destroy_dialog);
     register!(TestAll, run(&["test:all"]));
     register!(TestSystem, run(&["test:system"]));
     register!(TestDatabase, run(&["test:db"]));
-    register!(TestFolder, command_picker::toggle_test_folder_picker);
+    register!(TestWithOptions, options_dialog::toggle_tests);
     register!(DatabasePrepare, run(&["db:prepare"]));
     register!(
         DatabaseMigrateReset,
@@ -577,17 +604,7 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
     register!(DatabaseSchemaCacheDump, run(&["db:schema:cache:dump"]));
     register!(DatabaseSchemaCacheClear, run(&["db:schema:cache:clear"]));
     register!(DatabaseEnvironmentSet, run(&["db:environment:set"]));
-    register!(
-        CredentialsFetch,
-        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
-            command_picker::toggle_rails_input_picker(
-                workspace,
-                command_picker::RailsInput::CredentialsFetch(None),
-                window,
-                cx,
-            )
-        }
-    );
+    register!(CredentialsFetch, options_dialog::toggle_credentials_fetch);
     register!(
         CredentialsDiffEnroll,
         run(&["credentials:diff", "--enroll"])
@@ -612,7 +629,7 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
     register!(Restart, run(&["restart"]));
     register!(Version, run(&["version"]));
     register!(ZeitwerkCheck, run(&["zeitwerk:check"]));
-    register!(TimeZones, run(&["time:zones"]));
+    register!(TimeZones, options_dialog::toggle_time_zones);
     register!(DevCache, run(&["dev:cache"]));
     register!(InstallActionText, run(&["action_text:install"]));
     register!(InstallActiveStorage, run(&["active_storage:install"]));
@@ -638,14 +655,6 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
         }
     }
 
-    fn pick_environment(
-        command: command_picker::EnvironmentCommand,
-    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
-        move |workspace, window, cx| {
-            command_picker::toggle_environment_picker(workspace, command, window, cx);
-        }
-    }
-
     fn type_input(
         input: command_picker::RailsInput,
     ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
@@ -654,59 +663,15 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
         }
     }
 
-    use command_picker::{EnvironmentCommand, RailsInput};
+    use command_picker::RailsInput;
+    register!(ServerWithOptions, options_dialog::toggle_server);
     // Each console opens in a new tab, so a session in use keeps going.
     register!(ConsoleSandbox, interactive(&["console", "--sandbox"], true));
     register!(
-        ConsoleEnvironment,
-        pick_environment(EnvironmentCommand::Console)
+        DatabaseConsoleWithPassword,
+        interactive(&["dbconsole", "--include-password"], true)
     );
-    register!(
-        ServerEnvironment,
-        pick_environment(EnvironmentCommand::Server)
-    );
-    register!(ServerPort, type_input(RailsInput::ServerPort));
-    register!(
-        CredentialsEditEnvironment,
-        pick_environment(EnvironmentCommand::CredentialsEdit)
-    );
-    register!(
-        CredentialsShowEnvironment,
-        pick_environment(EnvironmentCommand::CredentialsShow)
-    );
-    register!(
-        CredentialsFetchEnvironment,
-        pick_environment(EnvironmentCommand::CredentialsFetch)
-    );
-    register!(
-        DatabaseTasks,
-        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
-            command_picker::toggle_database_tasks_picker(workspace, None, window, cx)
-        }
-    );
-    register!(
-        DatabaseTasksEnvironment,
-        pick_environment(EnvironmentCommand::DatabaseTasks)
-    );
-    register!(
-        DatabaseConsoleEnvironment,
-        pick_environment(EnvironmentCommand::DatabaseConsole)
-    );
-    register!(
-        RunCodeEnvironment,
-        pick_environment(EnvironmentCommand::Runner)
-    );
-    register!(TestFailFast, run(&["test", "--fail-fast"]));
-    register!(TestVerbose, run(&["test", "--verbose"]));
-    register!(TestName, type_input(RailsInput::TestName));
-    register!(TestSeed, type_input(RailsInput::TestSeed));
-    register!(TestOptions, type_input(RailsInput::TestOptions));
-    register!(RoutesUnused, run(&["routes", "--unused"]));
-    register!(RoutesExpanded, run(&["routes", "--expanded"]));
-    register!(ServerBinding, type_input(RailsInput::ServerBinding));
-    register!(AssetsCleanKeep, type_input(RailsInput::AssetsCleanKeep));
     register!(LogClearSelected, command_picker::toggle_log_file_picker);
-    register!(TimeZonesFilter, type_input(RailsInput::TimeZones));
     register!(InstallTurboImportmap, run(&["turbo:install:importmap"]));
     register!(InstallTurboBun, run(&["turbo:install:bun"]));
     register!(InstallTurboNode, run(&["turbo:install:node"]));
@@ -735,13 +700,42 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
     register!(StimulusManifestDisplay, run(&["stimulus:manifest:display"]));
     register!(StimulusManifestUpdate, run(&["stimulus:manifest:update"]));
     register!(YarnInstall, run(&["yarn:install"]));
+    register!(JavascriptBuild, run(&["javascript:build"]));
+    register!(JavascriptClobber, run(&["javascript:clobber"]));
+    register!(JavascriptInstall, run(&["javascript:install"]));
+    register!(InstallJavascriptBun, run(&["javascript:install:bun"]));
+    register!(
+        InstallJavascriptEsbuild,
+        run(&["javascript:install:esbuild"])
+    );
+    register!(InstallJavascriptRollup, run(&["javascript:install:rollup"]));
+    register!(
+        InstallJavascriptWebpack,
+        run(&["javascript:install:webpack"])
+    );
+    register!(CssBuild, run(&["css:build"]));
+    register!(CssClobber, run(&["css:clobber"]));
+    register!(CssInstall, run(&["css:install"]));
+    register!(InstallCssTailwind, run(&["css:install:tailwind"]));
+    register!(InstallCssBootstrap, run(&["css:install:bootstrap"]));
+    register!(InstallCssBulma, run(&["css:install:bulma"]));
+    register!(InstallCssPostcss, run(&["css:install:postcss"]));
+    register!(InstallCssSass, run(&["css:install:sass"]));
+    register!(TailwindBuild, run(&["tailwindcss:build"]));
+    // The watchers run until they are stopped, and a second one would only
+    // repeat the first one's builds, so each keeps to a single terminal tab.
+    register!(TailwindWatch, interactive(&["tailwindcss:watch"], false));
+    register!(TailwindClobber, run(&["tailwindcss:clobber"]));
+    register!(TailwindEngines, run(&["tailwindcss:engines"]));
+    register!(TailwindUpgrade, run(&["tailwindcss:upgrade"]));
+    register!(InstallTailwind, run(&["tailwindcss:install"]));
+    register!(DartSassBuild, run(&["dartsass:build"]));
+    register!(DartSassWatch, interactive(&["dartsass:watch"], false));
+    register!(DartSassClobber, run(&["dartsass:clobber"]));
+    register!(InstallDartSass, run(&["dartsass:install"]));
     register!(
         CacheDigestsDependencies,
-        type_input(RailsInput::CacheDigests { nested: false })
-    );
-    register!(
-        CacheDigestsNestedDependencies,
-        type_input(RailsInput::CacheDigests { nested: true })
+        options_dialog::toggle_template_dependencies
     );
 }
 
@@ -802,6 +796,9 @@ fn register_bundle_actions(workspace: &mut Workspace) {
     }
 
     use command_picker::BundleInput;
+    register!(OutdatedWithOptions, options_dialog::toggle_bundle_outdated);
+    register!(UpdateWithOptions, options_dialog::toggle_bundle_update);
+    register!(InstallWithOptions, options_dialog::toggle_bundle_install);
     register!(Check, run(&["check"]));
     register!(List, run(&["list"]));
     register!(Info, command_picker::toggle_bundle_info_picker);
@@ -930,6 +927,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run(&["app", "exec", "--interactive", "--reuse", "bash"])
     );
     register!(Logs, run(&["app", "logs", "-f"]));
+    register!(LogsWithOptions, options_dialog::toggle_kamal_logs);
     register!(Details, run(&["details"]));
     register!(Containers, run(&["app", "containers"]));
     register!(Version, run(&["app", "version"]));
@@ -1003,7 +1001,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
     register!(Exec, |workspace: &mut Workspace,
                      window: &mut Window,
                      cx: &mut Context<Workspace>| {
-        command_picker::toggle_kamal_exec_picker(workspace, None, window, cx)
+        options_dialog::toggle_kamal_exec(workspace, None, window, cx)
     });
     register!(Target, |workspace: &mut Workspace,
                        window: &mut Window,

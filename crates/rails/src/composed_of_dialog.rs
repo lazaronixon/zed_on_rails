@@ -173,7 +173,7 @@ impl ComposedOfDialog {
         cx.emit(DismissEvent);
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration(editor, &code, window, cx);
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -242,9 +242,13 @@ impl Focusable for ComposedOfDialog {
 
 impl Render for ComposedOfDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let mut items = self.render_value_object_section(cx);
         items.extend(self.render_methods_section(cx));
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsComposedOfDialog")

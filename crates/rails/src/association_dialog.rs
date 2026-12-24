@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::{plain_select, select_box},
+    project_facts::{self, ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, ruby_string},
 };
@@ -480,6 +482,8 @@ pub(crate) struct AssociationDialog {
     disable_joins: bool,
     index_errors: bool,
     error: Option<SharedString>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl AssociationDialog {
@@ -502,7 +506,11 @@ impl AssociationDialog {
         let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
         };
+        let load_facts =
+            ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| this.facts = facts);
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: load_facts,
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -602,9 +610,16 @@ impl AssociationDialog {
             }
         };
         cx.emit(DismissEvent);
+        let facts = self.facts.clone();
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration_with(
+                    editor,
+                    &code,
+                    Some(&facts),
+                    window,
+                    cx,
+                );
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -634,6 +649,75 @@ impl AssociationDialog {
             Some(description.into()),
             settings_layout::text_input(input),
         )
+    }
+
+    fn select_row(
+        id: &'static str,
+        title: &'static str,
+        description: &'static str,
+        input: &Entity<InputField>,
+        items: Vec<String>,
+        multiple: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        settings_layout::row(
+            title,
+            Some(description.into()),
+            select_box(
+                &format!("association-{id}"),
+                input,
+                items,
+                multiple,
+                window,
+                cx,
+            ),
+        )
+    }
+
+    fn dropdown_row(
+        id: &'static str,
+        title: &'static str,
+        description: &'static str,
+        input: &Entity<InputField>,
+        items: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        settings_layout::row(
+            title,
+            Some(description.into()),
+            plain_select(&format!("association-{id}"), input, items, false, cx),
+        )
+    }
+
+    /// The model the association points at.
+    fn target_class(&self, cx: &App) -> String {
+        let class_name = self.class_name_input.read(cx).text(cx);
+        let class_name = class_name.trim();
+        if !class_name.is_empty() {
+            return class_name.to_string();
+        }
+        let name = self.name_input.read(cx).text(cx);
+        project_facts::class_for_association(name.trim(), !self.kind.is_singular())
+    }
+
+    /// The columns of the table that holds the foreign key: this model's for
+    /// `belongs_to`, the other model's otherwise.
+    fn foreign_key_columns(&self, cx: &App) -> Vec<String> {
+        if self.kind == AssociationKind::BelongsTo {
+            self.facts.columns().to_vec()
+        } else {
+            self.facts.columns_of_model(&self.target_class(cx))
+        }
+    }
+
+    /// The columns of the table the foreign key points at.
+    fn primary_key_columns(&self, cx: &App) -> Vec<String> {
+        if self.kind == AssociationKind::BelongsTo {
+            self.facts.columns_of_model(&self.target_class(cx))
+        } else {
+            self.facts.columns().to_vec()
+        }
     }
 
     fn switch_row(
@@ -730,20 +814,37 @@ impl AssociationDialog {
             ),
         ];
         if kind.is_through() {
-            rows.push(Self::text_row(
+            let through = self.through_input.read(cx).text(cx);
+            let through_associations = self
+                .facts
+                .file_association_class(through.trim())
+                .map(|class| self.facts.associations_of_model(&class))
+                .unwrap_or_default();
+            rows.push(Self::dropdown_row(
+                "through",
                 "Through",
                 "The association on this model to go through.",
                 &self.through_input,
+                self.facts.items(Source::FileAssociations),
+                cx,
             ));
-            rows.push(Self::text_row(
+            rows.push(Self::dropdown_row(
+                "source",
                 "Source",
                 "The association on the through model, when its name differs.",
                 &self.source_input,
+                through_associations,
+                cx,
             ));
-            rows.push(Self::text_row(
+            rows.push(Self::select_row(
+                "source-type",
                 "Source type",
                 "The class, when the source association is polymorphic.",
                 &self.source_type_input,
+                self.facts.items(Source::Models),
+                false,
+                window,
+                cx,
             ));
         }
         if kind == AssociationKind::BelongsTo {
@@ -815,36 +916,57 @@ impl AssociationDialog {
         settings_layout::group("Association", rows, cx)
     }
 
-    fn render_keys_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_keys_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let kind = self.kind;
         let polymorphic_belongs_to = kind == AssociationKind::BelongsTo && self.polymorphic;
+        let foreign_key_columns = self.foreign_key_columns(cx);
         let mut rows = Vec::new();
         if !polymorphic_belongs_to {
-            rows.push(Self::text_row(
+            rows.push(Self::select_row(
+                "class-name",
                 "Class name",
                 "The model, when it can't be inferred from the name.",
                 &self.class_name_input,
+                self.facts.items(Source::Models),
+                false,
+                window,
+                cx,
             ));
         }
         if kind == AssociationKind::HasAndBelongsToMany {
-            rows.push(Self::text_row(
+            rows.push(Self::select_row(
+                "join-table",
                 "Join table",
                 "When it isn't the two table names in alphabetical order.",
                 &self.join_table_input,
+                self.facts.items(Source::Tables),
+                false,
+                window,
+                cx,
             ));
         }
         if !kind.is_through() {
-            rows.push(Self::text_row(
+            rows.push(Self::select_row(
+                "foreign-key",
                 "Foreign key",
                 "The column holding the key, when it isn't the default. Several for a composite key.",
                 &self.foreign_key_input,
+                foreign_key_columns.clone(),
+                true,
+                window,
+                cx,
             ));
         }
         if polymorphic_belongs_to || kind.is_has_direct() {
-            rows.push(Self::text_row(
+            rows.push(Self::select_row(
+                "foreign-type",
                 "Foreign type",
                 "The polymorphic _type column, when it isn't the default. Used with As.",
                 &self.foreign_type_input,
+                foreign_key_columns,
+                false,
+                window,
+                cx,
             ));
         }
         if kind == AssociationKind::HasAndBelongsToMany {
@@ -855,15 +977,24 @@ impl AssociationDialog {
             ));
         }
         if kind.is_direct() {
-            rows.push(Self::text_row(
+            let target_class = self.target_class(cx);
+            rows.push(Self::select_row(
+                "primary-key",
                 "Primary key",
                 "The column the foreign key points at, when it isn't id.",
                 &self.primary_key_input,
+                self.primary_key_columns(cx),
+                true,
+                window,
+                cx,
             ));
-            rows.push(Self::text_row(
+            rows.push(Self::dropdown_row(
+                "inverse-of",
                 "Inverse of",
                 "The association on the other model that points back here.",
                 &self.inverse_of_input,
+                self.facts.associations_of_model(&target_class),
+                cx,
             ));
         }
         settings_layout::group("Keys", rows, cx)
@@ -988,28 +1119,32 @@ impl AssociationDialog {
         if !self.kind.is_collection() {
             return Vec::new();
         }
-        let rows = vec![
-            Self::text_row(
+        let callbacks = [
+            (
                 "Before add",
                 "Methods called before a record is added.",
                 &self.before_add_input,
             ),
-            Self::text_row(
+            (
                 "After add",
                 "Methods called after a record is added.",
                 &self.after_add_input,
             ),
-            Self::text_row(
+            (
                 "Before remove",
                 "Methods called before a record is removed.",
                 &self.before_remove_input,
             ),
-            Self::text_row(
+            (
                 "After remove",
                 "Methods called after a record is removed.",
                 &self.after_remove_input,
             ),
         ];
+        let rows = callbacks
+            .into_iter()
+            .map(|(title, description, input)| Self::text_row(title, description, input))
+            .collect();
         settings_layout::group("Collection Callbacks", rows, cx)
     }
 }
@@ -1026,11 +1161,15 @@ impl Focusable for AssociationDialog {
 
 impl Render for AssociationDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let mut items = self.render_association_section(window, cx);
-        items.extend(self.render_keys_section(cx));
+        items.extend(self.render_keys_section(window, cx));
         items.extend(self.render_options_section(window, cx));
         items.extend(self.render_collection_callbacks_section(cx));
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsAssociationDialog")

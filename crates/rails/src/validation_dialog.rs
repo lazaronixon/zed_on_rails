@@ -2,15 +2,19 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
-use crate::settings_layout::{self, DropdownEntry, ScrollingContent};
+use crate::{
+    combo_box::{combo_box, select_box},
+    project_facts::{ProjectFacts, Source},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ValidationKind {
@@ -218,9 +222,9 @@ pub struct ValidationOptions {
     pub allow_blank: bool,
     pub strict: bool,
     pub run_on: RunOn,
-    /// A method name, or a Ruby expression.
+    /// A method name.
     pub if_condition: String,
-    /// A method name, or a Ruby expression.
+    /// A method name.
     pub unless_condition: String,
 }
 
@@ -264,19 +268,27 @@ pub(crate) fn words(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `if:` or `unless:` with a method name as a symbol, or any other Ruby
-/// expression as a lambda; `None` when `condition` is empty.
-pub(crate) fn condition_option(key: &str, condition: &str) -> Option<String> {
-    let condition = condition.trim();
-    if condition.is_empty() {
-        return None;
+/// The `if:` or `unless:` option naming the method `condition`, or `None`
+/// when it's empty.
+pub(crate) fn condition_option(key: &str, condition: &str) -> Result<Option<String>, &'static str> {
+    method_option(key, condition, "If and Unless take a method name.")
+}
+
+/// The `key: :method` option for the method named `text`, or `None` when
+/// it's empty; `error` when it isn't a method name.
+pub(crate) fn method_option(
+    key: &str,
+    text: &str,
+    error: &'static str,
+) -> Result<Option<String>, &'static str> {
+    let name = text.trim().trim_start_matches(':');
+    if name.is_empty() {
+        return Ok(None);
     }
-    let name = condition.trim_start_matches(':');
-    if is_identifier(name) {
-        Some(format!("{key}: :{name}"))
-    } else {
-        Some(format!("{key}: -> {{ {condition} }}"))
+    if !is_identifier(name) {
+        return Err(error);
     }
+    Ok(Some(format!("{key}: :{name}")))
 }
 
 pub(crate) fn is_identifier(text: &str) -> bool {
@@ -321,8 +333,8 @@ impl ValidationOptions {
             RunOn::Create => common.push("on: :create".to_string()),
             RunOn::Update => common.push("on: :update".to_string()),
         }
-        common.extend(condition_option("if", &self.if_condition));
-        common.extend(condition_option("unless", &self.unless_condition));
+        common.extend(condition_option("if", &self.if_condition)?);
+        common.extend(condition_option("unless", &self.unless_condition)?);
         if self.strict && self.kind != ValidationKind::CustomMethod {
             common.push("strict: true".to_string());
         }
@@ -539,6 +551,8 @@ pub(crate) struct ValidationDialog {
     strict: bool,
     run_on: RunOn,
     error: Option<SharedString>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl ValidationDialog {
@@ -609,7 +623,11 @@ impl ValidationDialog {
         let message_input = input("can't be blank", window, cx);
         let if_input = input("published?", window, cx);
         let unless_input = input("admin?", window, cx);
+        let load_facts =
+            ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| this.facts = facts);
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: load_facts,
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -694,9 +712,16 @@ impl ValidationDialog {
             }
         };
         cx.emit(DismissEvent);
+        let facts = self.facts.clone();
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration_with(
+                    editor,
+                    &code,
+                    Some(&facts),
+                    window,
+                    cx,
+                );
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -750,13 +775,27 @@ impl ValidationDialog {
                 } else {
                     "The attribute the error is added to. Leave empty for the whole record.".into()
                 }),
-                settings_layout::text_input(&self.attributes_input),
+                combo_box(
+                    "validation-attribute",
+                    &self.attributes_input,
+                    self.facts.items(Source::Attributes),
+                    false,
+                    window,
+                    cx,
+                ),
             ));
         } else {
             rows.push(settings_layout::row(
                 "Attributes",
                 Some("One or more, separated by spaces.".into()),
-                settings_layout::text_input(&self.attributes_input),
+                combo_box(
+                    "validation-attributes",
+                    &self.attributes_input,
+                    self.facts.items(Source::Attributes),
+                    true,
+                    window,
+                    cx,
+                ),
             ));
         }
 
@@ -765,7 +804,14 @@ impl ValidationDialog {
                 rows.push(settings_layout::row(
                     "Scope",
                     Some("Only compare with records that share these attributes.".into()),
-                    settings_layout::text_input(&self.scope_input),
+                    select_box(
+                        "validation-scope",
+                        &self.scope_input,
+                        self.facts.items(Source::Columns),
+                        true,
+                        window,
+                        cx,
+                    ),
                 ));
                 rows.push(settings_layout::row(
                     "Conditions",
@@ -968,12 +1014,12 @@ impl ValidationDialog {
         ));
         rows.push(settings_layout::row(
             "If",
-            Some("A method or Ruby expression. The check only runs when it is true.".into()),
+            Some("A method. The check only runs when it returns true.".into()),
             settings_layout::text_input(&self.if_input),
         ));
         rows.push(settings_layout::row(
             "Unless",
-            Some("A method or Ruby expression. The check is skipped when it is true.".into()),
+            Some("A method. The check is skipped when it returns true.".into()),
             settings_layout::text_input(&self.unless_input),
         ));
         if self.kind != ValidationKind::CustomMethod {
@@ -1003,9 +1049,13 @@ impl Focusable for ValidationDialog {
 
 impl Render for ValidationDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let mut items = self.render_validation_section(window, cx);
         items.extend(self.render_options_section(window, cx));
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsValidationDialog")
@@ -1262,17 +1312,21 @@ mod tests {
     fn test_conditions() {
         let options = ValidationOptions {
             if_condition: "paid_with_card?".to_string(),
-            unless_condition: "status == \"draft\"".to_string(),
+            unless_condition: "draft?".to_string(),
             ..validation(ValidationKind::Presence, "card_number")
         };
         assert_eq!(
             options.code(),
             Ok(
-                "validates :card_number, presence: true, if: :paid_with_card?, \
-                 unless: -> { status == \"draft\" }"
+                "validates :card_number, presence: true, if: :paid_with_card?, unless: :draft?"
                     .to_string()
             )
         );
+        let options = ValidationOptions {
+            unless_condition: "status == \"draft\"".to_string(),
+            ..validation(ValidationKind::Presence, "card_number")
+        };
+        assert_eq!(options.code(), Err("If and Unless take a method name."));
 
         let options = ValidationOptions {
             method_name: "check_card".to_string(),

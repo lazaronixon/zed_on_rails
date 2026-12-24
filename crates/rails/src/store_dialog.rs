@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,7 +11,9 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::select_box,
     enum_dialog::affix,
+    project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, words},
 };
@@ -135,6 +137,8 @@ impl StoreOptions {
 
 pub(crate) struct StoreDialog {
     editor: WeakEntity<Editor>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
     column_input: Entity<InputField>,
@@ -168,6 +172,10 @@ impl StoreDialog {
             cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
         };
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            }),
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -216,7 +224,7 @@ impl StoreDialog {
         cx.emit(DismissEvent);
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration(editor, &code, window, cx);
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -254,7 +262,14 @@ impl StoreDialog {
             settings_layout::row(
                 "Column",
                 Some("The column that holds the keys.".into()),
-                settings_layout::text_input(&self.column_input),
+                select_box(
+                    "store-column",
+                    &self.column_input,
+                    self.facts.items(Source::Columns),
+                    false,
+                    window,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Accessors",
@@ -347,9 +362,13 @@ impl Focusable for StoreDialog {
 
 impl Render for StoreDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let mut items = self.render_store_section(window, cx);
         items.extend(self.render_accessors_section(cx));
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsStoreDialog")

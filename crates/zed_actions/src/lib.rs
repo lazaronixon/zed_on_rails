@@ -398,13 +398,13 @@ pub mod rails {
             Console,
             /// Opens `rails dbconsole` for the current Rails project in a new terminal tab.
             DatabaseConsole,
-            /// Asks for Ruby code and runs it with `rails runner` in the current Rails project.
+            /// Opens a dialog that runs Ruby code with `rails runner`.
             RunCode,
             /// Picks a script in `script/` and runs it with `rails runner` in the current Rails project.
             RunScript,
             /// Runs `rails boot`, which loads the current Rails project and exits, to check that it starts.
             Boot,
-            /// Opens a form for `rails routes` options (controller, search, expanded) and lists
+            /// Opens a form for `rails routes` options (controller, search, expanded, unused) and lists
             /// the current Rails project's routes.
             Routes,
             /// Shows the versions and environment of the current Rails project with `rails about`.
@@ -419,13 +419,11 @@ pub mod rails {
             Stats,
             /// Compiles the current Rails project's assets with `rails assets:precompile`.
             AssetsPrecompile,
-            /// Removes old compiled assets with `rails assets:clean`.
+            /// Opens a dialog that removes old compiled assets with `rails assets:clean`,
+            /// keeping a chosen number of versions.
             AssetsClean,
-            /// Lists the TODO, FIXME and OPTIMIZE comments in the current Rails project with
-            /// `rails notes`.
+            /// Opens a dialog that lists annotated comments, such as TODO, with `rails notes`.
             Notes,
-            /// Picks annotation tags and lists those comments with `rails notes --annotations`.
-            NotesByAnnotation,
             /// Clears the cache, sockets and screenshots in `tmp/` with `rails tmp:clear`.
             TmpClear,
             /// Clears `tmp/cache` with `rails tmp:cache:clear`.
@@ -438,10 +436,10 @@ pub mod rails {
             TmpCreate,
             /// Generates a random secret key with `rails secret`.
             Secret,
-            /// Opens the current Rails project's encrypted credentials in `$EDITOR` with
+            /// Opens the credentials in `$EDITOR`, in a new terminal tab, with
             /// `rails credentials:edit`.
             CredentialsEdit,
-            /// Prints the current Rails project's decrypted credentials with `rails credentials:show`.
+            /// Prints the decrypted credentials with `rails credentials:show`.
             CredentialsShow,
             /// Removes all compiled assets with `rails assets:clobber`.
             AssetsClobber,
@@ -490,7 +488,7 @@ pub mod rails {
             DatabaseSystemChange,
             /// Runs `rails db:encryption:init` in the current Rails project.
             DatabaseEncryptionInit,
-            /// Picks a generator and opens a dialog that removes the code it made, with `rails destroy`.
+            /// Opens a dialog that removes the code a generator made, with `rails destroy`.
             Destroy,
             /// Runs every test, system tests included, with `rails test:all`.
             TestAll,
@@ -498,8 +496,6 @@ pub mod rails {
             TestSystem,
             /// Resets the test database and runs the tests with `rails test:db`.
             TestDatabase,
-            /// Picks a test folder, such as models, and runs its tests.
-            TestFolder,
             /// Creates the database if it is missing, or migrates it, with `rails db:prepare`.
             DatabasePrepare,
             /// Drops the database and recreates it from the migrations with `rails db:migrate:reset`, once confirmed.
@@ -510,7 +506,8 @@ pub mod rails {
             DatabaseSchemaCacheClear,
             /// Records the current environment in the database with `rails db:environment:set`.
             DatabaseEnvironmentSet,
-            /// Takes a key path and prints its value from the credentials with `rails credentials:fetch`.
+            /// Opens a dialog that prints one value from the credentials with
+            /// `rails credentials:fetch`.
             CredentialsFetch,
             /// Shows decrypted credentials in `git diff` with `rails credentials:diff --enroll`.
             CredentialsDiffEnroll,
@@ -528,7 +525,8 @@ pub mod rails {
             Version,
             /// Checks that the app's files load the way Zeitwerk expects with `rails zeitwerk:check`.
             ZeitwerkCheck,
-            /// Lists the time zones Rails knows with `rails time:zones`.
+            /// Opens a dialog that lists the time zones Rails knows, for a country or offset if
+            /// given, with `rails time:zones`.
             TimeZones,
             /// Turns caching in development on or off with `rails dev:cache`.
             DevCache,
@@ -552,26 +550,8 @@ pub mod rails {
             InstallImportmap,
             /// Generates a Dev Container setup with `rails devcontainer`.
             InstallDevcontainer,
-            /// Opens a console that rolls back its database changes on exit, with `rails console --sandbox`.
-            ConsoleSandbox,
-            /// Picks an environment and opens a console in it.
-            ConsoleEnvironment,
-            /// Picks an environment and starts the server in it.
-            ServerEnvironment,
-            /// Takes a port and starts the server on it.
-            ServerPort,
-            /// Picks an environment and edits its credentials.
-            CredentialsEditEnvironment,
-            /// Picks an environment and prints its credentials.
-            CredentialsShowEnvironment,
-            /// Picks an environment, takes a key path and prints its value from that environment's credentials.
-            CredentialsFetchEnvironment,
-            /// Lists the database tasks, including those for each database of a multi-database app, and runs the picked one.
-            DatabaseTasks,
             /// Picks a log file and empties it with `rails log:clear`.
             LogClearSelected,
-            /// Takes a country code or UTC offset and lists its time zones.
-            TimeZonesFilter,
             /// Installs Turbo for an app that uses Importmap.
             InstallTurboImportmap,
             /// Installs Turbo for an app that bundles JavaScript with Bun.
@@ -606,34 +586,69 @@ pub mod rails {
             StimulusManifestUpdate,
             /// Installs the JavaScript dependencies with `rails yarn:install`.
             YarnInstall,
-            /// Takes a template and lists the templates it renders directly.
+            /// Builds the JavaScript bundle with `rails javascript:build`, in apps that use jsbundling-rails.
+            JavascriptBuild,
+            /// Removes the JavaScript builds with `rails javascript:clobber`.
+            JavascriptClobber,
+            /// Installs the JavaScript dependencies with the app's package manager, with `rails javascript:install`.
+            JavascriptInstall,
+            /// Sets up Bun as the JavaScript bundler with `rails javascript:install:bun`.
+            InstallJavascriptBun,
+            /// Sets up esbuild as the JavaScript bundler with `rails javascript:install:esbuild`.
+            InstallJavascriptEsbuild,
+            /// Sets up Rollup as the JavaScript bundler with `rails javascript:install:rollup`.
+            InstallJavascriptRollup,
+            /// Sets up Webpack as the JavaScript bundler with `rails javascript:install:webpack`.
+            InstallJavascriptWebpack,
+            /// Builds the CSS bundle with `rails css:build`, in apps that use cssbundling-rails.
+            CssBuild,
+            /// Removes the CSS builds with `rails css:clobber`.
+            CssClobber,
+            /// Installs the CSS dependencies with the app's package manager, with `rails css:install`.
+            CssInstall,
+            /// Sets up Tailwind with cssbundling-rails, with `rails css:install:tailwind`.
+            InstallCssTailwind,
+            /// Sets up Bootstrap with cssbundling-rails, with `rails css:install:bootstrap`.
+            InstallCssBootstrap,
+            /// Sets up Bulma with cssbundling-rails, with `rails css:install:bulma`.
+            InstallCssBulma,
+            /// Sets up PostCSS with cssbundling-rails, with `rails css:install:postcss`.
+            InstallCssPostcss,
+            /// Sets up Sass with cssbundling-rails, with `rails css:install:sass`.
+            InstallCssSass,
+            /// Builds the Tailwind CSS with `rails tailwindcss:build`, in apps that use tailwindcss-rails.
+            TailwindBuild,
+            /// Rebuilds the Tailwind CSS whenever a file changes, with `rails tailwindcss:watch`.
+            TailwindWatch,
+            /// Removes the Tailwind CSS builds with `rails tailwindcss:clobber`.
+            TailwindClobber,
+            /// Creates Tailwind entry points for the app's engines with `rails tailwindcss:engines`.
+            TailwindEngines,
+            /// Upgrades the app from Tailwind CSS v3 to v4 with `rails tailwindcss:upgrade`.
+            TailwindUpgrade,
+            /// Sets up Tailwind with tailwindcss-rails, with `rails tailwindcss:install`.
+            InstallTailwind,
+            /// Builds the Dart Sass CSS with `rails dartsass:build`, in apps that use dartsass-rails.
+            DartSassBuild,
+            /// Rebuilds the Dart Sass CSS whenever a file changes, with `rails dartsass:watch`.
+            DartSassWatch,
+            /// Removes the Dart Sass CSS builds with `rails dartsass:clobber`.
+            DartSassClobber,
+            /// Sets up Dart Sass with dartsass-rails, with `rails dartsass:install`.
+            InstallDartSass,
+            /// Opens a dialog that lists the templates a template renders, nested ones too if
+            /// asked, with `rails cache_digests:dependencies`.
             CacheDigestsDependencies,
-            /// Takes a template and lists every template it renders, nested ones included.
-            CacheDigestsNestedDependencies,
-            /// Picks an environment and a database task, and runs the task with that RAILS_ENV.
-            DatabaseTasksEnvironment,
-            /// Picks an environment and opens a database console for it.
-            DatabaseConsoleEnvironment,
-            /// Picks an environment, takes Ruby code and runs it there with `rails runner`.
-            RunCodeEnvironment,
-            /// Runs the tests and stops at the first failure.
-            TestFailFast,
-            /// Runs the tests, printing each test's name and time.
-            TestVerbose,
-            /// Takes a test's name or a /pattern/ and runs the tests that match.
-            TestName,
-            /// Takes a seed and runs the tests in that run's order.
-            TestSeed,
-            /// Takes paths and options and runs `rails test` with them.
-            TestOptions,
-            /// Lists the routes that point to no controller action.
-            RoutesUnused,
-            /// Lists the routes with each part explained.
-            RoutesExpanded,
-            /// Takes an address and starts the server listening on it.
-            ServerBinding,
-            /// Takes how many old versions of each asset to keep and removes the rest.
-            AssetsCleanKeep
+            /// Opens a dialog that starts the server on a chosen port and address.
+            ServerWithOptions,
+            /// Opens a console in a new terminal tab that rolls back its database changes on
+            /// exit, with `rails console --sandbox`.
+            ConsoleSandbox,
+            /// Opens a database console in a new terminal tab, logged in with the password from
+            /// `config/database.yml`, with `rails dbconsole --include-password`.
+            DatabaseConsoleWithPassword,
+            /// Opens a dialog that runs `rails test` with chosen paths, name, seed and options.
+            TestWithOptions,
         ]
     );
 }
@@ -648,8 +663,6 @@ pub mod bundle {
             Install,
             /// Updates every gem to its latest allowed version with `bundle update`, once confirmed.
             Update,
-            /// Picks gems from the Gemfile, or takes typed gem names, and updates them with `bundle update`.
-            UpdateGems,
             /// Opens a dialog that adds a gem to the Gemfile and installs it with `bundle add`.
             Add,
             /// Picks gems from the Gemfile, or takes typed gem names, and removes them with `bundle remove`.
@@ -658,6 +671,13 @@ pub mod bundle {
             Open,
             /// Lists the gems that have newer versions with `bundle outdated`.
             Outdated,
+            /// Opens a dialog that lists outdated gems, filtered by kind of update.
+            OutdatedWithOptions,
+            /// Opens a dialog that updates all or chosen gems with `bundle update`, up to a
+            /// chosen kind of update.
+            UpdateWithOptions,
+            /// Opens a dialog that installs the gems with chosen options.
+            InstallWithOptions,
             /// Checks that every gem the Gemfile needs is installed, with `bundle check`.
             Check,
             /// Lists the gems in the bundle with `bundle list`.
@@ -732,6 +752,8 @@ pub mod kamal {
             Shell,
             /// Follows the app's logs on the servers with `kamal app logs -f`.
             Logs,
+            /// Opens a dialog that shows the app's logs with a chosen line count, search and start.
+            LogsWithOptions,
             /// Shows details about every container with `kamal details`.
             Details,
             /// Shows the app containers on the servers with `kamal app containers`.
@@ -796,9 +818,10 @@ pub mod kamal {
             ProxyLogs,
             /// Removes the kamal-proxy container and image with `kamal proxy remove`, once confirmed.
             ProxyRemove,
-            /// Takes a command and runs it in the app container on the primary host with `kamal app exec`.
+            /// Opens a dialog that runs a command in the app container with `kamal app exec`.
             Exec,
-            /// Picks an accessory, takes a command and runs it in the accessory's container with `kamal accessory exec`.
+            /// Picks an accessory and opens a dialog that runs a command in its container with
+            /// `kamal accessory exec`.
             AccessoryExec,
             /// Opens a dialog that sets the destination, hosts and roles the Kamal commands run on.
             Target,

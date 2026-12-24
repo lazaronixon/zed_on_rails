@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::select_box,
+    project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, words},
 };
@@ -128,6 +130,8 @@ impl SerializeOptions {
 
 pub(crate) struct SerializeDialog {
     editor: WeakEntity<Editor>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
     attribute_input: Entity<InputField>,
@@ -136,9 +140,27 @@ pub(crate) struct SerializeDialog {
     permitted_classes_input: Entity<InputField>,
     default_input: Entity<InputField>,
     coder: Coder,
+    /// The index in [`VALUE_TYPES`] of the value's class.
+    value_type: usize,
+    /// The [`PERMITTED_CLASSES`] checked.
+    permitted: Vec<&'static str>,
     comparable: bool,
     error: Option<SharedString>,
 }
+
+/// The classes the value can be; Custom names one in the type field.
+const VALUE_TYPES: &[&str] = &["Any", "Hash", "Array", "Custom"];
+
+/// Classes YAML commonly needs permission to load.
+const PERMITTED_CLASSES: &[&str] = &[
+    "Symbol",
+    "Date",
+    "Time",
+    "BigDecimal",
+    "ActiveSupport::TimeWithZone",
+    "ActiveSupport::TimeZone",
+    "ActiveSupport::HashWithIndifferentAccess",
+];
 
 impl SerializeDialog {
     /// Opens the dialog for the active editor, or reports that there is none.
@@ -160,30 +182,66 @@ impl SerializeDialog {
             cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
         };
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            }),
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
             attribute_input: input("preferences", window, cx),
             coder_class_input: input("AddressCoder", window, cx),
-            type_input: input("Hash", window, cx),
-            permitted_classes_input: input("Date Time", window, cx),
+            type_input: input("Billing::Address", window, cx),
+            permitted_classes_input: input("Money", window, cx),
             default_input: input("{}", window, cx),
             coder: Coder::default(),
+            value_type: 0,
+            permitted: Vec::new(),
             comparable: false,
             error: None,
         }
     }
 
     fn options(&self, cx: &App) -> SerializeOptions {
+        let value_type = match VALUE_TYPES.get(self.value_type).copied() {
+            Some("Custom") => self.type_input.read(cx).text(cx),
+            Some("Any") | None => String::new(),
+            Some(class) => class.to_string(),
+        };
+        let mut permitted_classes = PERMITTED_CLASSES
+            .iter()
+            .filter(|class| self.permitted.contains(class))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let other_classes = self.permitted_classes_input.read(cx).text(cx);
+        if !other_classes.trim().is_empty() {
+            permitted_classes.push(' ');
+            permitted_classes.push_str(other_classes.trim());
+        }
         SerializeOptions {
             attribute: self.attribute_input.read(cx).text(cx),
             coder: self.coder,
             coder_class: self.coder_class_input.read(cx).text(cx),
-            value_type: self.type_input.read(cx).text(cx),
+            value_type,
             comparable: self.comparable,
-            permitted_classes: self.permitted_classes_input.read(cx).text(cx),
+            permitted_classes,
             default: self.default_input.read(cx).text(cx),
         }
+    }
+
+    fn toggle_permitted(&mut self, class: &'static str, cx: &mut Context<Self>) {
+        match self
+            .permitted
+            .iter()
+            .position(|permitted| *permitted == class)
+        {
+            Some(position) => {
+                self.permitted.remove(position);
+            }
+            None => self.permitted.push(class),
+        }
+        cx.notify();
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
@@ -206,7 +264,7 @@ impl SerializeDialog {
         cx.emit(DismissEvent);
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration(editor, &code, window, cx);
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -237,7 +295,14 @@ impl SerializeDialog {
             settings_layout::row(
                 "Attribute",
                 Some("A text column that holds the serialized value.".into()),
-                settings_layout::text_input(&self.attribute_input),
+                select_box(
+                    "serialize-attribute",
+                    &self.attribute_input,
+                    self.facts.items(Source::Columns),
+                    false,
+                    window,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Coder",
@@ -252,17 +317,80 @@ impl SerializeDialog {
                 settings_layout::text_input(&self.coder_class_input),
             ));
         }
+        let type_entries = VALUE_TYPES
+            .iter()
+            .enumerate()
+            .map(|(index, value_type)| {
+                let this = cx.weak_entity();
+                DropdownEntry {
+                    label: (*value_type).into(),
+                    on_select: Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.value_type = index;
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                }
+            })
+            .collect();
         rows.push(settings_layout::row(
             "Type",
-            Some("Optional. The class of the value; a new one is used for empty records.".into()),
-            settings_layout::text_input(&self.type_input),
+            Some("The class of the value; a new one is used for empty records.".into()),
+            settings_layout::dropdown(
+                "value-type",
+                VALUE_TYPES
+                    .get(self.value_type)
+                    .copied()
+                    .unwrap_or_default(),
+                type_entries,
+                window,
+                cx,
+            ),
         ));
+        if VALUE_TYPES.get(self.value_type) == Some(&"Custom") {
+            rows.push(settings_layout::row(
+                "Type class",
+                Some("The class of the value.".into()),
+                settings_layout::text_input(&self.type_input),
+            ));
+        }
         if self.coder == Coder::Yaml {
+            let picked = PERMITTED_CLASSES
+                .iter()
+                .filter(|class| self.permitted.contains(class))
+                .map(|class| SharedString::from(*class))
+                .collect::<Vec<_>>();
+            let this = cx.weak_entity();
+            let on_toggle = Rc::new(move |class: SharedString, _: &mut Window, cx: &mut App| {
+                let Some(class) = PERMITTED_CLASSES
+                    .iter()
+                    .find(|permitted| **permitted == class.as_ref())
+                else {
+                    return;
+                };
+                this.update(cx, |this, cx| this.toggle_permitted(class, cx))
+                    .log_err();
+            });
             rows.push(settings_layout::row(
                 "Permitted classes",
-                Some(
-                    "Optional. Other classes YAML may load, separated by spaces or commas.".into(),
+                Some("Other classes YAML may load.".into()),
+                settings_layout::multi_select(
+                    "permitted-classes",
+                    PERMITTED_CLASSES
+                        .iter()
+                        .map(|class| SharedString::from(*class))
+                        .collect(),
+                    &picked,
+                    "None",
+                    on_toggle,
+                    window,
+                    cx,
                 ),
+            ));
+            rows.push(settings_layout::row(
+                "Other classes",
+                Some("Optional. Classes of your own, separated by spaces or commas.".into()),
                 settings_layout::text_input(&self.permitted_classes_input),
             ));
         }
@@ -297,8 +425,12 @@ impl Focusable for SerializeDialog {
 
 impl Render for SerializeDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let items = self.render_serialize_section(window, cx);
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsSerializeDialog")

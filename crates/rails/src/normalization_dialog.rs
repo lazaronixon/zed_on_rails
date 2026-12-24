@@ -1,7 +1,7 @@
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -9,6 +9,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::select_box,
+    project_facts::{ProjectFacts, Source},
     settings_layout::{self, ScrollingContent},
     validation_dialog::{is_identifier, words},
 };
@@ -84,6 +86,8 @@ impl NormalizationOptions {
 
 pub(crate) struct NormalizationDialog {
     editor: WeakEntity<Editor>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
     attributes_input: Entity<InputField>,
@@ -109,6 +113,10 @@ impl NormalizationDialog {
 
     fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            }),
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -148,20 +156,31 @@ impl NormalizationDialog {
         cx.emit(DismissEvent);
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration(editor, &code, window, cx);
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
     }
 
-    fn render_normalization_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_normalization_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let attributes = self.attributes_input.read(cx).text(cx);
         let names = words(&attributes);
         let rows = vec![
             settings_layout::row(
                 "Attributes",
                 Some("Separated by spaces or commas.".into()),
-                settings_layout::text_input(&self.attributes_input),
+                select_box(
+                    "normalization-attributes",
+                    &self.attributes_input,
+                    self.facts.items(Source::TypedAttributes),
+                    true,
+                    window,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Normalization",
@@ -200,9 +219,13 @@ impl Focusable for NormalizationDialog {
 }
 
 impl Render for NormalizationDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
-        let items = self.render_normalization_section(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
+        let items = self.render_normalization_section(window, cx);
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsNormalizationDialog")

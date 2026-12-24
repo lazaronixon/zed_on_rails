@@ -1,20 +1,28 @@
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     path::{Path, PathBuf},
+    pin::pin,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
+use db::kvp::KeyValueStore;
 use editor::Editor;
 use fs::Fs;
-use futures::StreamExt as _;
+use futures::{StreamExt as _, future::Either};
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Render,
+    Task, WeakEntity, Window,
 };
+use language::{Buffer, ToOffset as _};
+use lsp::LanguageServer;
 use picker::{Picker, PickerDelegate};
+use project::Project;
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt as _;
-use workspace::{ModalView, Workspace};
+use workspace::{ModalView, Toast, Workspace, notifications::NotificationId};
 
 use crate::{
     Database,
@@ -25,6 +33,7 @@ use crate::{
     callback_dialog::CallbackDialog,
     composed_of_dialog::ComposedOfDialog,
     controller_generator_dialog::ControllerGeneratorDialog,
+    declarations::{self, DECLARATIONS, Declaration},
     delegated_type_dialog::DelegatedTypeDialog,
     destroy_dialog::DestroyDialog,
     encryption_dialog::EncryptionDialog,
@@ -36,8 +45,9 @@ use crate::{
     model_generator_dialog::{ModelGenerator, ModelGeneratorDialog},
     nested_attributes_dialog::NestedAttributesDialog,
     normalization_dialog::NormalizationDialog,
+    options_dialog,
     rich_text_dialog::RichTextDialog,
-    run_bundle_command, run_interactive_command, run_kamal_command, run_rails_command,
+    run_bundle_command, run_kamal_command, run_rails_command,
     scope_dialog::ScopeDialog,
     secure_password_dialog::SecurePasswordDialog,
     secure_token_dialog::SecureTokenDialog,
@@ -105,20 +115,8 @@ enum ChoiceRun {
     BundleCommand(Vec<String>),
     /// Runs `bin/kamal` with these arguments.
     KamalCommand(Vec<String>),
-    /// Asks for a command to run in this accessory's container.
+    /// Opens the dialog that runs a command in this accessory's container.
     OpenKamalAccessoryExec(String),
-    /// Runs `bin/rails` with these arguments in a terminal the user works in,
-    /// a new one or the one the server uses.
-    RailsInteractive {
-        arguments: Vec<String>,
-        new_terminal: bool,
-    },
-    /// Asks for the text this Rails command takes.
-    OpenRailsInput(RailsInput),
-    /// Lists the database tasks, to run in this environment.
-    OpenDatabaseTasks(String),
-    /// Opens the dialog that removes what this generator made.
-    OpenDestroyDialog(String),
     /// Opens this address in the browser.
     OpenUrl(String),
     /// Typed text that can't run; its detail says why.
@@ -129,19 +127,309 @@ enum ChoiceRun {
     OpenGeneratorForm(String),
     /// Opens a dialog on the workspace.
     OpenDialog(fn(&mut Workspace, &mut Window, &mut Context<Workspace>)),
+    /// Opens the dialog that inserts this declaration.
+    OpenDeclaration(&'static Declaration),
 }
 
-/// Lists the kinds of code Insert Code… can write; picking one opens its dialog.
+/// What the file of an editor tells Insert Code about it.
+enum InsertCodeFile {
+    /// Its location tells its kind.
+    Place(declarations::Place),
+    /// A Ruby file whose class tells its kind.
+    Class,
+    /// A file Insert Code has nothing for.
+    Unmapped,
+}
+
+fn insert_code_file(editor: &Editor, cx: &App) -> (InsertCodeFile, Option<Entity<Buffer>>) {
+    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+        return (InsertCodeFile::Unmapped, None);
+    };
+    let Some(file) = buffer.read(cx).file() else {
+        return (InsertCodeFile::Unmapped, Some(buffer));
+    };
+    let path = file.path().as_unix_str();
+    let is_ruby = path.ends_with(".rb");
+    let file = match declarations::place_of(path) {
+        Some(declarations::Place::Config) => InsertCodeFile::Unmapped,
+        Some(declarations::Place::Stimulus) if path.ends_with(".js") || path.ends_with(".ts") => {
+            InsertCodeFile::Place(declarations::Place::Stimulus)
+        }
+        Some(place) if is_ruby && place != declarations::Place::Stimulus => {
+            InsertCodeFile::Place(place)
+        }
+        None if is_ruby => InsertCodeFile::Class,
+        _ => InsertCodeFile::Unmapped,
+    };
+    (file, Some(buffer))
+}
+
+/// Whether a buffer, at a given version, has a class, so the outline isn't
+/// rebuilt on every frame.
+pub(crate) struct ClassCache {
+    buffer: EntityId,
+    version: clock::Global,
+    non_text_state_update_count: usize,
+    has_class: bool,
+}
+
+/// Whether Insert Code has choices for the editor's file: a file whose
+/// location tells its kind, or a Ruby file with a class that Ruby LSP is
+/// running for.
+pub(crate) fn can_insert_code(
+    editor: &Editor,
+    class_cache: &RefCell<Option<ClassCache>>,
+    cx: &mut App,
+) -> bool {
+    let (file, buffer) = insert_code_file(editor, cx);
+    match file {
+        InsertCodeFile::Place(_) => true,
+        InsertCodeFile::Unmapped => false,
+        InsertCodeFile::Class => {
+            let (Some(buffer), Some(project)) = (buffer, editor.project().cloned()) else {
+                return false;
+            };
+            buffer_has_class(&buffer, class_cache, cx)
+                && ruby_lsp_server(&project, &buffer, cx).is_some()
+        }
+    }
+}
+
+fn buffer_has_class(
+    buffer: &Entity<Buffer>,
+    class_cache: &RefCell<Option<ClassCache>>,
+    cx: &App,
+) -> bool {
+    let buffer_id = buffer.entity_id();
+    let version = buffer.read(cx).version();
+    let non_text_state_update_count = buffer.read(cx).non_text_state_update_count();
+    let mut class_cache = class_cache.borrow_mut();
+    if let Some(cache) = class_cache.as_ref()
+        && cache.buffer == buffer_id
+        && cache.version == version
+        && cache.non_text_state_update_count == non_text_state_update_count
+    {
+        return cache.has_class;
+    }
+    let snapshot = buffer.read(cx).snapshot();
+    let has_class = class_name_end(&snapshot, 0).is_some();
+    *class_cache = Some(ClassCache {
+        buffer: buffer_id,
+        version,
+        non_text_state_update_count,
+        has_class,
+    });
+    has_class
+}
+
+fn ruby_lsp_server(
+    project: &Entity<Project>,
+    buffer: &Entity<Buffer>,
+    cx: &mut App,
+) -> Option<Arc<LanguageServer>> {
+    let lsp_store = project.read(cx).lsp_store();
+    lsp_store.update(cx, |lsp_store, cx| {
+        buffer.update(cx, |buffer, cx| {
+            lsp_store
+                .running_language_servers_for_local_buffer(buffer, cx)
+                .find(|(_, server)| server.name().0.as_ref() == "ruby-lsp")
+                .map(|(_, server)| server.clone())
+        })
+    })
+}
+
+/// Lists the kinds of code Insert Code… can write in the open file; picking
+/// one opens its dialog. Routes, Stimulus controllers and concerns are told by
+/// where they sit; a class is told by its ancestors, as Ruby LSP reports
+/// them.
 pub(crate) fn toggle_insert_code_picker(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if workspace.active_item_as::<Editor>(cx).is_none() {
+    let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
         workspace.show_error("Open a file to insert code into.".to_string(), cx);
         return;
+    };
+    match insert_code_file(editor.read(cx), cx).0 {
+        InsertCodeFile::Place(place) => {
+            open_insert_code_picker(workspace, place, window, cx);
+            return;
+        }
+        InsertCodeFile::Unmapped => {
+            workspace.show_error("Insert Code has nothing for this file.".to_string(), cx);
+            return;
+        }
+        InsertCodeFile::Class => {}
     }
-    let choices = vec![
+    struct WaitingForRubyLsp;
+    let waiting = NotificationId::unique::<WaitingForRubyLsp>();
+    cx.spawn_in(window, async move |workspace, cx| {
+        let started = Instant::now();
+        let mut ancestors = None;
+        let mut first_attempt = true;
+        // Ruby LSP answers nothing useful while it indexes, which takes a few
+        // seconds after the project opens, so ask again until it does.
+        while ancestors.is_none() && started.elapsed() < ANCESTORS_WAIT {
+            if !std::mem::take(&mut first_attempt) {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        Toast::new(waiting.clone(), "Waiting for Ruby LSP to finish indexing…"),
+                        cx,
+                    )
+                })?;
+                cx.background_executor().timer(ANCESTORS_RETRY_DELAY).await;
+            }
+            let request =
+                workspace.update(cx, |workspace, cx| class_ancestors(workspace, &editor, cx))?;
+            let timeout = cx.background_executor().timer(ANCESTORS_TIMEOUT);
+            ancestors = match futures::future::select(pin!(request), pin!(timeout)).await {
+                Either::Left((ancestors, _)) => ancestors.log_err().flatten(),
+                Either::Right(_) => None,
+            };
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.dismiss_toast(&waiting, cx);
+            match ancestors {
+                Some(ancestors) => {
+                    let place = declarations::place_of_ancestors(&ancestors);
+                    open_insert_code_picker(workspace, place, window, cx);
+                }
+                // The Ruby and Active Support entries fit any class.
+                None => {
+                    workspace.show_toast(
+                        Toast::new(
+                            waiting.clone(),
+                            "Ruby LSP didn't tell what this class is, so Insert Code lists \
+                             only what fits any class.",
+                        )
+                        .autohide(),
+                        cx,
+                    );
+                    open_insert_code_picker(workspace, declarations::Place::Plain, window, cx);
+                }
+            }
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+const ANCESTORS_TIMEOUT: Duration = Duration::from_millis(1500);
+const ANCESTORS_RETRY_DELAY: Duration = Duration::from_millis(1000);
+const ANCESTORS_WAIT: Duration = Duration::from_secs(20);
+
+/// The fully qualified names of the class around the cursor and its
+/// ancestors, from Ruby LSP; `None` when the file has no class or Ruby LSP
+/// isn't running for it.
+fn class_ancestors(
+    workspace: &Workspace,
+    editor: &Entity<Editor>,
+    cx: &mut App,
+) -> Task<Result<Option<Vec<String>>>> {
+    let cursor = editor.read(cx).selections.newest_anchor().head();
+    let multibuffer = editor.read(cx).buffer().clone();
+    let Some((buffer, cursor)) = multibuffer.read(cx).text_anchor_for_position(cursor, cx) else {
+        return Task::ready(Ok(None));
+    };
+    let snapshot = buffer.read(cx).snapshot();
+    let Some(name_end) = class_name_end(&snapshot, cursor.to_offset(&snapshot)) else {
+        return Task::ready(Ok(None));
+    };
+    let Some(path) = buffer
+        .read(cx)
+        .file()
+        .and_then(|file| file.as_local())
+        .map(|file| file.abs_path(cx))
+    else {
+        return Task::ready(Ok(None));
+    };
+    let Ok(uri) = lsp::Uri::from_file_path(&path) else {
+        return Task::ready(Ok(None));
+    };
+    let Some(server) = ruby_lsp_server(workspace.project(), &buffer, cx) else {
+        return Task::ready(Ok(None));
+    };
+    // Prism finds the constant the position falls in, so the position must
+    // be inside the name rather than just past it.
+    let position = snapshot.offset_to_point_utf16(name_end.saturating_sub(1));
+    let position = lsp::Position::new(position.row, position.column);
+    cx.background_spawn(async move {
+        let items = server
+            .request::<lsp::request::TypeHierarchyPrepare>(
+                lsp::TypeHierarchyPrepareParams {
+                    text_document_position_params: lsp::TextDocumentPositionParams {
+                        text_document: lsp::TextDocumentIdentifier { uri },
+                        position,
+                    },
+                    work_done_progress_params: Default::default(),
+                },
+                ANCESTORS_TIMEOUT,
+            )
+            .await
+            .into_response()?
+            .unwrap_or_default();
+        let mut ancestors = Vec::new();
+        let mut pending = VecDeque::from(items);
+        while let Some(item) = pending.pop_front() {
+            if ancestors.contains(&item.name) {
+                continue;
+            }
+            ancestors.push(item.name.clone());
+            if declarations::is_base_class(&item.name) {
+                break;
+            }
+            let parents = server
+                .request::<lsp::request::TypeHierarchySupertypes>(
+                    lsp::TypeHierarchySupertypesParams {
+                        item,
+                        work_done_progress_params: Default::default(),
+                        partial_result_params: Default::default(),
+                    },
+                    ANCESTORS_TIMEOUT,
+                )
+                .await
+                .into_response()?
+                .unwrap_or_default();
+            // The Rails base classes are reached through superclasses alone;
+            // following the mixins too would mean hundreds of requests.
+            pending.extend(
+                parents
+                    .into_iter()
+                    .filter(|parent| parent.kind == lsp::SymbolKind::CLASS),
+            );
+        }
+        Ok((!ancestors.is_empty()).then_some(ancestors))
+    })
+}
+
+/// Where the name ends of the innermost class around `cursor`, or of the
+/// file's first class when the cursor is outside every class.
+fn class_name_end(snapshot: &language::BufferSnapshot, cursor: usize) -> Option<usize> {
+    let classes = snapshot
+        .outline(None)
+        .items
+        .into_iter()
+        .filter(|item| item.text.starts_with("class ") && !item.text.starts_with("class <<"))
+        .collect::<Vec<_>>();
+    let around_cursor = classes
+        .iter()
+        .filter(|item| {
+            (item.range.start.to_offset(snapshot)..=item.range.end.to_offset(snapshot))
+                .contains(&cursor)
+        })
+        .max_by_key(|item| item.depth);
+    around_cursor
+        .or(classes.first())
+        .map(|item| item.selection_range.end.to_offset(snapshot))
+}
+
+fn open_insert_code_picker(
+    workspace: &mut Workspace,
+    place: declarations::Place,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let mut choices = vec![
         CommandChoice {
             label: "Active Record Validations".to_string(),
             detail: String::new(),
@@ -248,7 +536,91 @@ pub(crate) fn toggle_insert_code_picker(
             run: ChoiceRun::OpenDialog(BroadcastDialog::toggle),
         },
     ];
-    toggle_command_picker(workspace, "Insert Code…", choices, window, cx);
+    choices.extend(DECLARATIONS.iter().map(|declaration| CommandChoice {
+        label: declaration.label.to_string(),
+        detail: String::new(),
+        run: ChoiceRun::OpenDeclaration(declaration),
+    }));
+    choices.retain(|choice| declarations::places(&choice.label).contains(&place));
+    if choices.is_empty() {
+        workspace.show_error("Insert Code has nothing for this file.".to_string(), cx);
+        return;
+    }
+    let recent = recent_insert_code(cx);
+    let mut entries = choices
+        .into_iter()
+        .map(|choice| {
+            let (framework_position, framework, name) = declarations::framework(&choice.label);
+            let order = (
+                recent
+                    .iter()
+                    .position(|label| *label == choice.label)
+                    .unwrap_or(usize::MAX),
+                framework_position,
+                name.to_string(),
+            );
+            let shown = CommandChoice {
+                label: name.to_string(),
+                detail: format!("{framework} · {}", declarations::methods(&choice.label)),
+                run: choice.run,
+            };
+            (order, choice.label, shown)
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|first, second| first.0.cmp(&second.0));
+    let (labels, choices): (Vec<String>, Vec<CommandChoice>) = entries
+        .into_iter()
+        .map(|(_, label, choice)| (label, choice))
+        .unzip();
+    let workspace_handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        let command_picker = CommandPicker::new(
+            "Insert Code: search by name or method",
+            choices,
+            None,
+            workspace_handle,
+            window,
+            cx,
+        );
+        command_picker.picker.update(cx, |picker, _| {
+            picker.delegate.on_confirm = Some(Box::new(move |choice_index, cx| {
+                if let Some(label) = labels.get(choice_index) {
+                    remember_insert_code(label.clone(), cx);
+                }
+            }));
+        });
+        command_picker
+    });
+}
+
+const RECENT_INSERT_CODE_KEY: &str = "rails_recent_insert_code";
+const RECENT_INSERT_CODE_LIMIT: usize = 5;
+
+/// The labels of the Insert Code entries picked last, most recent first.
+fn recent_insert_code(cx: &App) -> Vec<String> {
+    KeyValueStore::global(cx)
+        .read_kvp(RECENT_INSERT_CODE_KEY)
+        .log_err()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).log_err())
+        .unwrap_or_default()
+}
+
+fn remember_insert_code(label: String, cx: &mut App) {
+    let mut recent = recent_insert_code(cx);
+    recent.retain(|other| *other != label);
+    recent.insert(0, label);
+    recent.truncate(RECENT_INSERT_CODE_LIMIT);
+    let Some(json) = serde_json::to_string(&recent).log_err() else {
+        return;
+    };
+    let key_value_store = KeyValueStore::global(cx);
+    cx.background_spawn(async move {
+        key_value_store
+            .write_kvp(RECENT_INSERT_CODE_KEY.to_string(), json)
+            .await
+    })
+    .detach_and_log_err(cx);
 }
 
 /// Lists the project's migrations and runs `db:migrate:up` or `db:migrate:down`
@@ -427,56 +799,6 @@ pub(crate) fn toggle_database_system_picker(
         workspace,
         "Change the database system to… (db:system:change)",
         choices,
-        window,
-        cx,
-    );
-}
-
-/// Offers the annotations Rails looks for by default, or takes typed tags, and
-/// runs `rails notes --annotations` with them.
-pub(crate) fn toggle_notes_picker(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    with_rails_project_root(workspace, window, cx, |workspace, _, window, cx| {
-        let choices = ["TODO", "FIXME", "OPTIMIZE"]
-            .into_iter()
-            .map(|annotation| CommandChoice {
-                label: annotation.to_string(),
-                detail: "rails notes --annotations".to_string(),
-                run: ChoiceRun::RailsCommand(notes_arguments(annotation)),
-            })
-            .collect();
-        let workspace_handle = cx.weak_entity();
-        workspace.toggle_modal(window, cx, |window, cx| {
-            CommandPicker::new(
-                "Pick an annotation or type tags, such as HACK REVIEW… (rails notes)",
-                choices,
-                Some(Box::new(|tags: &str| CommandChoice {
-                    label: tags.to_string(),
-                    detail: "rails notes --annotations".to_string(),
-                    run: ChoiceRun::RailsCommand(notes_arguments(tags)),
-                })),
-                workspace_handle,
-                window,
-                cx,
-            )
-        });
-    });
-}
-
-/// Lists the gems the Gemfile depends on, or takes typed gem names, and runs
-/// `bundle update` with them.
-pub(crate) fn toggle_bundle_update_picker(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    toggle_bundle_gem_picker(
-        workspace,
-        "Pick a gem or type gem names to update… (bundle update)",
-        "update",
         window,
         cx,
     );
@@ -742,38 +1064,6 @@ pub fn parse_lockfile_dependencies(lockfile: &str) -> Vec<String> {
     gems
 }
 
-/// Arguments for `rails notes --annotations` with space-separated tags.
-pub fn notes_arguments(tags: &str) -> Vec<String> {
-    let mut arguments = vec!["notes".to_string(), "--annotations".to_string()];
-    arguments.extend(tags.split_whitespace().map(str::to_string));
-    arguments
-}
-
-/// Asks for Ruby code and runs it with `rails runner`.
-pub(crate) fn toggle_run_code_picker(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    with_rails_project_root(workspace, window, cx, |workspace, _, window, cx| {
-        let workspace_handle = cx.weak_entity();
-        workspace.toggle_modal(window, cx, |window, cx| {
-            CommandPicker::new(
-                "Type Ruby code to run… (rails runner)",
-                Vec::new(),
-                Some(Box::new(|code: &str| CommandChoice {
-                    label: code.to_string(),
-                    detail: "rails runner".to_string(),
-                    run: ChoiceRun::RailsCommand(vec!["runner".to_string(), code.to_string()]),
-                })),
-                workspace_handle,
-                window,
-                cx,
-            )
-        });
-    });
-}
-
 /// Lists the Ruby files in `script/` and runs `rails runner` with the one the
 /// user picks.
 pub(crate) fn toggle_run_script_picker(
@@ -881,24 +1171,55 @@ pub(crate) fn toggle_generate_picker(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    toggle_generator_picker(false, workspace, window, cx);
+    with_generators(
+        workspace,
+        window,
+        cx,
+        |workspace, generators, window, cx| {
+            let choices = generators
+                .into_iter()
+                .map(|generator| CommandChoice {
+                    run: ChoiceRun::OpenGeneratorForm(generator.name.clone()),
+                    label: generator.name,
+                    detail: String::new(),
+                })
+                .collect();
+            toggle_command_picker(workspace, "Generate…", choices, window, cx);
+        },
+    );
 }
 
-/// Lists the same generators as Generate…; picking one opens a dialog that
-/// removes what it made, with `rails destroy`.
-pub(crate) fn toggle_destroy_picker(
+/// Opens the dialog that removes what a generator made, with `rails destroy`,
+/// offering the same generators as Generate….
+pub(crate) fn toggle_destroy_dialog(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    toggle_generator_picker(true, workspace, window, cx);
+    with_generators(
+        workspace,
+        window,
+        cx,
+        |workspace, generators, window, cx| {
+            let workspace_handle = cx.weak_entity();
+            let generators = generators
+                .into_iter()
+                .map(|generator| generator.name)
+                .collect();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                DestroyDialog::new(workspace_handle, generators, window, cx)
+            });
+        },
+    );
 }
 
-fn toggle_generator_picker(
-    destroy: bool,
+/// Calls `open` with the generators the project's `rails generate` lists, or
+/// reports why there are none.
+fn with_generators(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
+    open: impl FnOnce(&mut Workspace, Vec<Generator>, &mut Window, &mut Context<Workspace>) + 'static,
 ) {
     with_rails_project_root(
         workspace,
@@ -924,20 +1245,7 @@ fn toggle_generator_picker(
                             );
                             return;
                         }
-                        let choices = generators
-                            .into_iter()
-                            .map(|generator| CommandChoice {
-                                run: if destroy {
-                                    ChoiceRun::OpenDestroyDialog(generator.name.clone())
-                                } else {
-                                    ChoiceRun::OpenGeneratorForm(generator.name.clone())
-                                },
-                                label: generator.name,
-                                detail: String::new(),
-                            })
-                            .collect();
-                        let placeholder = if destroy { "Destroy…" } else { "Generate…" };
-                        toggle_command_picker(workspace, placeholder, choices, window, cx);
+                        open(workspace, generators, window, cx);
                     })
                     .log_err();
             })
@@ -1166,175 +1474,44 @@ pub(crate) fn toggle_kamal_accessory_picker(
     );
 }
 
-/// Takes a command and runs it interactively in the app's container, or in
-/// `accessory`'s, on the primary host, reusing the running container.
-pub(crate) fn toggle_kamal_exec_picker(
-    workspace: &mut Workspace,
-    accessory: Option<String>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let (placeholder, detail) = match &accessory {
-        Some(accessory) => (
-            "Type a command to run in the accessory…",
-            format!("kamal accessory exec {accessory}"),
-        ),
-        None => (
-            "Type a command to run in the app container…",
-            "kamal app exec".to_string(),
-        ),
-    };
-    let workspace_handle = cx.weak_entity();
-    workspace.toggle_modal(window, cx, |window, cx| {
-        CommandPicker::new(
-            placeholder,
-            Vec::new(),
-            Some(Box::new(move |command: &str| {
-                let mut arguments = match &accessory {
-                    Some(accessory) => vec![
-                        "accessory".to_string(),
-                        "exec".to_string(),
-                        accessory.clone(),
-                    ],
-                    None => vec!["app".to_string(), "exec".to_string()],
-                };
-                arguments.extend([
-                    "--interactive".to_string(),
-                    "--reuse".to_string(),
-                    command.trim().to_string(),
-                ]);
-                CommandChoice {
-                    label: command.to_string(),
-                    detail: detail.clone(),
-                    run: ChoiceRun::KamalCommand(arguments),
-                }
-            })),
-            workspace_handle,
-            window,
-            cx,
-        )
-    });
-}
-
 /// The Rails commands that take typed text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RailsInput {
-    /// A key path for `rails credentials:fetch`, such as `aws.access_key_id`,
-    /// in the default credentials or this environment's.
-    CredentialsFetch(Option<String>),
-    /// The port for `rails server`.
-    ServerPort,
-    /// A country code or UTC offset for `rails time:zones`.
-    TimeZones,
     /// The path or URL of a template for `rails app:template`.
     AppTemplate,
     /// The path and options for `rails plugin new`.
     PluginNew,
-    /// A template for `rails cache_digests:dependencies`, or with `nested`,
-    /// `cache_digests:nested_dependencies`.
-    CacheDigests { nested: bool },
-    /// The address for `rails server --binding`.
-    ServerBinding,
-    /// Ruby code for `rails runner`, run in this environment.
-    Runner(String),
-    /// A test name or `/pattern/` for `rails test --name`.
-    TestName,
-    /// The seed for `rails test --seed`, to repeat a run's order.
-    TestSeed,
-    /// Paths and options for `rails test`.
-    TestOptions,
-    /// How many old versions of each asset `rails assets:clean` keeps.
-    AssetsCleanKeep,
 }
 
 impl RailsInput {
     fn placeholder(&self) -> &'static str {
         match self {
-            Self::CredentialsFetch(_) => "Type the key to fetch, as in aws.access_key_id…",
-            Self::ServerPort => "Type the port, as in 3001…",
-            Self::TimeZones => "Type a country code or UTC offset, as in US or -5…",
             Self::AppTemplate => "Type the path or URL of the template…",
             Self::PluginNew => {
                 "Type a path inside the project and options, as in engines/billing --mountable…"
             }
-            Self::CacheDigests { .. } => "Type the template, as in posts/show…",
-            Self::ServerBinding => "Type the address to listen on, as in 0.0.0.0…",
-            Self::Runner(_) => "Type Ruby code to run, as in puts User.count…",
-            Self::TestName => "Type the test's name or a /pattern/…",
-            Self::TestSeed => "Type the seed a run printed, as in 12345…",
-            Self::TestOptions => "Type paths and options, as in test/models --fail-fast…",
-            Self::AssetsCleanKeep => "Type how many old versions to keep, as in 2…",
         }
     }
 
     fn detail(&self) -> String {
         match self {
-            Self::CredentialsFetch(None) => "rails credentials:fetch".to_string(),
-            Self::CredentialsFetch(Some(environment)) => {
-                format!("rails credentials:fetch --environment={environment}")
-            }
-            Self::ServerPort => "rails server --port".to_string(),
-            Self::TimeZones => "rails time:zones".to_string(),
             Self::AppTemplate => "rails app:template".to_string(),
             Self::PluginNew => "rails plugin new".to_string(),
-            Self::CacheDigests { nested: false } => "rails cache_digests:dependencies".to_string(),
-            Self::CacheDigests { nested: true } => {
-                "rails cache_digests:nested_dependencies".to_string()
-            }
-            Self::ServerBinding => "rails server --binding".to_string(),
-            Self::Runner(environment) => format!("rails runner --environment={environment}"),
-            Self::TestName => "rails test --name".to_string(),
-            Self::TestSeed => "rails test --seed".to_string(),
-            Self::TestOptions => "rails test".to_string(),
-            Self::AssetsCleanKeep => "rails assets:clean".to_string(),
         }
     }
 
     fn arguments(&self, text: &str) -> Vec<String> {
         let text = text.trim();
-        let split = || {
-            shlex::split(text)
-                .unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect())
-        };
         match self {
-            Self::CredentialsFetch(environment) => {
-                let mut arguments = vec!["credentials:fetch".to_string(), text.to_string()];
-                if let Some(environment) = environment {
-                    arguments.push(format!("--environment={environment}"));
-                }
-                arguments
-            }
-            Self::ServerPort => vec!["server".to_string(), format!("--port={text}")],
-            Self::TimeZones => vec![format!("time:zones[{text}]")],
             Self::AppTemplate => vec!["app:template".to_string(), format!("LOCATION={text}")],
             Self::PluginNew => {
                 let mut arguments = vec!["plugin".to_string(), "new".to_string()];
-                arguments.extend(split());
+                arguments.extend(
+                    shlex::split(text)
+                        .unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect()),
+                );
                 arguments
             }
-            Self::CacheDigests { nested } => {
-                let task = if *nested {
-                    "cache_digests:nested_dependencies"
-                } else {
-                    "cache_digests:dependencies"
-                };
-                vec![task.to_string(), format!("TEMPLATE={text}")]
-            }
-            Self::ServerBinding => vec!["server".to_string(), format!("--binding={text}")],
-            // The code is one argument, so `runner` gets it as typed.
-            Self::Runner(environment) => vec![
-                "runner".to_string(),
-                format!("--environment={environment}"),
-                text.to_string(),
-            ],
-            Self::TestName => vec!["test".to_string(), format!("--name={text}")],
-            Self::TestSeed => vec!["test".to_string(), format!("--seed={text}")],
-            Self::TestOptions => {
-                let mut arguments = vec!["test".to_string()];
-                arguments.extend(split());
-                arguments
-            }
-            Self::AssetsCleanKeep => vec![format!("assets:clean[{text}]")],
         }
     }
 
@@ -1356,15 +1533,7 @@ impl RailsInput {
         if self.rejection(text).is_some() {
             return ChoiceRun::Unavailable;
         }
-        let arguments = self.arguments(text);
-        match self {
-            // The server runs in its own terminal tab, like Run Project.
-            Self::ServerPort | Self::ServerBinding => ChoiceRun::RailsInteractive {
-                arguments,
-                new_terminal: false,
-            },
-            _ => ChoiceRun::RailsCommand(arguments),
-        }
+        ChoiceRun::RailsCommand(self.arguments(text))
     }
 }
 
@@ -1419,224 +1588,6 @@ fn is_path_inside_project(path: &str) -> bool {
     depth > 0
 }
 
-/// The Rails commands that run in a chosen environment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EnvironmentCommand {
-    Console,
-    Server,
-    CredentialsEdit,
-    CredentialsShow,
-    CredentialsFetch,
-    DatabaseConsole,
-    Runner,
-    DatabaseTasks,
-}
-
-impl EnvironmentCommand {
-    fn choice_run(self, environment: &str) -> ChoiceRun {
-        let option = format!("--environment={environment}");
-        match self {
-            // Each console opens in a new tab, so a session in use keeps going.
-            Self::Console => ChoiceRun::RailsInteractive {
-                arguments: vec!["console".to_string(), option],
-                new_terminal: true,
-            },
-            Self::Server => ChoiceRun::RailsInteractive {
-                arguments: vec!["server".to_string(), option],
-                new_terminal: false,
-            },
-            Self::CredentialsEdit => ChoiceRun::RailsInteractive {
-                arguments: vec!["credentials:edit".to_string(), option],
-                new_terminal: true,
-            },
-            Self::CredentialsShow => {
-                ChoiceRun::RailsCommand(vec!["credentials:show".to_string(), option])
-            }
-            Self::CredentialsFetch => ChoiceRun::OpenRailsInput(RailsInput::CredentialsFetch(
-                Some(environment.to_string()),
-            )),
-            Self::DatabaseConsole => ChoiceRun::RailsInteractive {
-                arguments: vec!["dbconsole".to_string(), option],
-                new_terminal: true,
-            },
-            Self::Runner => ChoiceRun::OpenRailsInput(RailsInput::Runner(environment.to_string())),
-            Self::DatabaseTasks => ChoiceRun::OpenDatabaseTasks(environment.to_string()),
-        }
-    }
-
-    fn detail(self) -> &'static str {
-        match self {
-            Self::Console => "rails console --environment",
-            Self::Server => "rails server --environment",
-            Self::CredentialsEdit => "rails credentials:edit --environment",
-            Self::CredentialsShow => "rails credentials:show --environment",
-            Self::CredentialsFetch => "rails credentials:fetch --environment",
-            Self::DatabaseConsole => "rails dbconsole --environment",
-            Self::Runner => "rails runner --environment",
-            Self::DatabaseTasks => "rails db:… RAILS_ENV",
-        }
-    }
-}
-
-/// The environment named by a file in `config/environments/` or
-/// `config/credentials/`, such as `production` for `production.rb` or
-/// `production.yml.enc`.
-fn environment_name(file_name: &str) -> Option<&str> {
-    file_name
-        .strip_suffix(".rb")
-        .or_else(|| file_name.strip_suffix(".yml.enc"))
-        .filter(|name| !name.is_empty())
-}
-
-/// Picks one of the app's environments, or takes a typed one, and runs
-/// `command` in it.
-pub(crate) fn toggle_environment_picker(
-    workspace: &mut Workspace,
-    command: EnvironmentCommand,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    with_rails_project_root(
-        workspace,
-        window,
-        cx,
-        move |workspace, project_root, window, cx| {
-            let fs = workspace.app_state().fs.clone();
-            cx.spawn_in(window, async move |workspace, cx| {
-                let mut environments = Vec::new();
-                for directory in ["config/environments", "config/credentials"] {
-                    let Ok(mut entries) = fs.read_dir(&project_root.join(directory)).await else {
-                        continue;
-                    };
-                    while let Some(entry) = entries.next().await {
-                        if let Some(path) = entry.log_err()
-                            && let Some(file_name) = path.file_name().and_then(|name| name.to_str())
-                            && let Some(environment) = environment_name(file_name)
-                        {
-                            environments.push(environment.to_string());
-                        }
-                    }
-                }
-                environments.sort();
-                environments.dedup();
-                let choices = environments
-                    .into_iter()
-                    .map(|environment| CommandChoice {
-                        run: command.choice_run(&environment),
-                        label: environment,
-                        detail: command.detail().to_string(),
-                    })
-                    .collect();
-                workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        let workspace_handle = cx.weak_entity();
-                        workspace.toggle_modal(window, cx, |window, cx| {
-                            CommandPicker::new(
-                                "Pick an environment or type its name…",
-                                choices,
-                                Some(Box::new(move |environment: &str| CommandChoice {
-                                    label: environment.to_string(),
-                                    detail: command.detail().to_string(),
-                                    run: command.choice_run(environment.trim()),
-                                })),
-                                workspace_handle,
-                                window,
-                                cx,
-                            )
-                        });
-                    })
-                    .log_err();
-            })
-            .detach();
-        },
-    );
-}
-
-/// A task `rails --tasks` lists, with its description.
-#[derive(Debug, PartialEq, Eq)]
-struct RailsTask {
-    name: String,
-    description: String,
-}
-
-/// Reads the tasks from what `rails --tasks` printed, such as
-/// `bin/rails db:create   # Create the database`.
-fn parse_rails_tasks(output: &str) -> Vec<RailsTask> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim().strip_prefix("bin/rails ")?;
-            let (name, description) = line.split_once('#').unwrap_or((line, ""));
-            let name = name.trim();
-            (!name.is_empty()).then(|| RailsTask {
-                name: name.to_string(),
-                description: description.trim().to_string(),
-            })
-        })
-        .collect()
-}
-
-/// Lists the database tasks, including those for each database of a
-/// multi-database app, and runs the picked one, in `environment` if given.
-pub(crate) fn toggle_database_tasks_picker(
-    workspace: &mut Workspace,
-    environment: Option<String>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    with_rails_project_root(
-        workspace,
-        window,
-        cx,
-        move |workspace, project_root, window, cx| {
-            let output = rails_output(workspace, project_root, vec!["--tasks".to_string()], cx);
-            cx.spawn_in(window, async move |workspace, cx| {
-                let output = output.await;
-                workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        let tasks = match output {
-                            Ok(output) => parse_rails_tasks(&output),
-                            Err(error) => {
-                                workspace.show_error(format!("{error:#}"), cx);
-                                return;
-                            }
-                        };
-                        let choices = tasks
-                            .into_iter()
-                            .filter(|task| task.name.starts_with("db:"))
-                            .map(|task| {
-                                // A task such as `assets:clean[count]` runs with
-                                // its defaults when named without the brackets.
-                                let command = task
-                                    .name
-                                    .split_once('[')
-                                    .map_or(task.name.as_str(), |(command, _)| command)
-                                    .to_string();
-                                let mut arguments = vec![command];
-                                if let Some(environment) = &environment {
-                                    arguments.push(format!("RAILS_ENV={environment}"));
-                                }
-                                CommandChoice {
-                                    label: task.name,
-                                    detail: task.description,
-                                    run: ChoiceRun::RailsCommand(arguments),
-                                }
-                            })
-                            .collect();
-                        let placeholder = if environment.is_some() {
-                            "Run a database task in the picked environment…"
-                        } else {
-                            "Run a database task…"
-                        };
-                        toggle_command_picker(workspace, placeholder, choices, window, cx);
-                    })
-                    .log_err();
-            })
-            .detach();
-        },
-    );
-}
-
 /// Picks one of the files in `log/` and empties it with `rails log:clear`.
 pub(crate) fn toggle_log_file_picker(
     workspace: &mut Workspace,
@@ -1688,41 +1639,6 @@ pub(crate) fn toggle_log_file_picker(
             .detach();
         },
     );
-}
-
-/// The test folders `rails test:NAME` runs, with their titles.
-const TEST_FOLDERS: [(&str, &str); 11] = [
-    ("models", "Models"),
-    ("controllers", "Controllers"),
-    ("integration", "Integration"),
-    ("jobs", "Jobs"),
-    ("mailers", "Mailers"),
-    ("helpers", "Helpers"),
-    ("channels", "Channels"),
-    ("mailboxes", "Mailboxes"),
-    ("generators", "Generators"),
-    ("units", "Units: models, helpers and unit"),
-    (
-        "functionals",
-        "Functionals: controllers, mailers and functional",
-    ),
-];
-
-/// Picks a test folder and runs its tests with `rails test:NAME`.
-pub(crate) fn toggle_test_folder_picker(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let choices = TEST_FOLDERS
-        .into_iter()
-        .map(|(folder, title)| CommandChoice {
-            label: title.to_string(),
-            detail: format!("rails test:{folder}"),
-            run: ChoiceRun::RailsCommand(vec![format!("test:{folder}")]),
-        })
-        .collect();
-    toggle_command_picker(workspace, "Pick the tests to run…", choices, window, cx);
 }
 
 /// Whether `relative_path` is an encrypted file other than the credentials,
@@ -2274,6 +2190,7 @@ impl CommandPicker {
             typed_choice_for,
             typed_choice: None,
             selected_index: 0,
+            on_confirm: None,
         };
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
         Self { picker }
@@ -2307,6 +2224,8 @@ struct CommandPickerDelegate {
     typed_choice_for: Option<TypedChoiceFor>,
     typed_choice: Option<CommandChoice>,
     selected_index: usize,
+    /// Told the index in `choices` of the choice picked, before it runs.
+    on_confirm: Option<Box<dyn Fn(usize, &mut App)>>,
 }
 
 impl CommandPickerDelegate {
@@ -2393,6 +2312,11 @@ impl PickerDelegate for CommandPickerDelegate {
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        if let (Some(on_confirm), Some(choice_index)) =
+            (&self.on_confirm, self.matches.get(self.selected_index))
+        {
+            on_confirm(*choice_index, cx);
+        }
         let Some(choice) = self.choice_at(self.selected_index) else {
             return;
         };
@@ -2432,46 +2356,12 @@ impl PickerDelegate for CommandPickerDelegate {
                 window.defer(cx, move |window, cx| {
                     workspace
                         .update(cx, |workspace, cx| {
-                            toggle_kamal_exec_picker(workspace, Some(accessory), window, cx)
-                        })
-                        .log_err();
-                });
-            }
-            ChoiceRun::RailsInteractive {
-                arguments,
-                new_terminal,
-            } => {
-                let arguments = arguments.clone();
-                let new_terminal = *new_terminal;
-                self.dismissed(window, cx);
-                self.workspace
-                    .update(cx, |workspace, cx| {
-                        run_interactive_command(workspace, arguments, new_terminal, window, cx)
-                    })
-                    .log_err();
-            }
-            ChoiceRun::OpenDatabaseTasks(environment) => {
-                let environment = environment.clone();
-                let workspace = self.workspace.clone();
-                self.dismissed(window, cx);
-                // Deferred so this picker is closed before the next one opens.
-                window.defer(cx, move |window, cx| {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            toggle_database_tasks_picker(workspace, Some(environment), window, cx)
-                        })
-                        .log_err();
-                });
-            }
-            ChoiceRun::OpenRailsInput(input) => {
-                let input = input.clone();
-                let workspace = self.workspace.clone();
-                self.dismissed(window, cx);
-                // Deferred so this picker is closed before the next one opens.
-                window.defer(cx, move |window, cx| {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            toggle_rails_input_picker(workspace, input, window, cx)
+                            options_dialog::toggle_kamal_exec(
+                                workspace,
+                                Some(accessory),
+                                window,
+                                cx,
+                            )
                         })
                         .log_err();
                 });
@@ -2502,22 +2392,6 @@ impl PickerDelegate for CommandPickerDelegate {
                 self.dismissed(window, cx);
                 cx.open_url(&url);
             }
-            ChoiceRun::OpenDestroyDialog(generator) => {
-                let generator = generator.clone();
-                let workspace = self.workspace.clone();
-                self.dismissed(window, cx);
-                // Deferred so this picker is closed before the next one opens.
-                window.defer(cx, move |window, cx| {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            let workspace_handle = cx.weak_entity();
-                            workspace.toggle_modal(window, cx, |window, cx| {
-                                DestroyDialog::new(workspace_handle, generator, window, cx)
-                            });
-                        })
-                        .log_err();
-                });
-            }
             ChoiceRun::OpenDialog(toggle_dialog) => {
                 let toggle_dialog = *toggle_dialog;
                 let workspace = self.workspace.clone();
@@ -2526,6 +2400,17 @@ impl PickerDelegate for CommandPickerDelegate {
                 window.defer(cx, move |window, cx| {
                     workspace
                         .update(cx, |workspace, cx| toggle_dialog(workspace, window, cx))
+                        .log_err();
+                });
+            }
+            ChoiceRun::OpenDeclaration(declaration) => {
+                let declaration = *declaration;
+                let workspace = self.workspace.clone();
+                self.dismissed(window, cx);
+                // Deferred so this picker is closed before the dialog opens.
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| declaration.open(workspace, window, cx))
                         .log_err();
                 });
             }
@@ -2554,11 +2439,13 @@ impl PickerDelegate for CommandPickerDelegate {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(Label::new(choice.label.clone()))
+                        .min_w_0()
+                        .child(Label::new(choice.label.clone()).flex_none())
                         .child(
                             Label::new(choice.detail.clone())
                                 .size(LabelSize::Small)
-                                .color(Color::Muted),
+                                .color(Color::Muted)
+                                .truncate(),
                         ),
                 ),
         )
@@ -2644,46 +2531,6 @@ DEPENDENCIES
     #[test]
     fn test_rails_input_arguments() {
         assert_eq!(
-            RailsInput::Runner("production".to_string()).arguments("puts User.count"),
-            vec!["runner", "--environment=production", "puts User.count"]
-        );
-        assert_eq!(
-            RailsInput::TestName.arguments("/login/"),
-            vec!["test", "--name=/login/"]
-        );
-        assert_eq!(
-            RailsInput::TestSeed.arguments("1234"),
-            vec!["test", "--seed=1234"]
-        );
-        assert_eq!(
-            RailsInput::TestOptions.arguments("test/models --fail-fast"),
-            vec!["test", "test/models", "--fail-fast"]
-        );
-        assert_eq!(
-            RailsInput::ServerBinding.arguments("0.0.0.0"),
-            vec!["server", "--binding=0.0.0.0"]
-        );
-        assert_eq!(
-            RailsInput::AssetsCleanKeep.arguments("2"),
-            vec!["assets:clean[2]"]
-        );
-        assert_eq!(
-            RailsInput::CredentialsFetch(None).arguments("aws.access_key_id"),
-            vec!["credentials:fetch", "aws.access_key_id"]
-        );
-        assert_eq!(
-            RailsInput::CredentialsFetch(Some("production".to_string())).arguments("aws.key"),
-            vec!["credentials:fetch", "aws.key", "--environment=production"]
-        );
-        assert_eq!(
-            RailsInput::ServerPort.arguments("3001"),
-            vec!["server", "--port=3001"]
-        );
-        assert_eq!(
-            RailsInput::TimeZones.arguments("US"),
-            vec!["time:zones[US]"]
-        );
-        assert_eq!(
             RailsInput::AppTemplate.arguments("template.rb"),
             vec!["app:template", "LOCATION=template.rb"]
         );
@@ -2716,28 +2563,6 @@ DEPENDENCIES
                 ChoiceRun::Unavailable
             ));
         }
-        assert_eq!(
-            RailsInput::CacheDigests { nested: true }.arguments("posts/show"),
-            vec!["cache_digests:nested_dependencies", "TEMPLATE=posts/show"]
-        );
-        assert_eq!(environment_name("production.rb"), Some("production"));
-        assert_eq!(environment_name("staging.yml.enc"), Some("staging"));
-        assert_eq!(environment_name("production.key"), None);
-        assert_eq!(
-            parse_rails_tasks(
-                "bin/rails assets:clean[count]  # Removes old files\nbin/rails db:migrate:queue # Migrate queue\nnoise\n"
-            ),
-            vec![
-                RailsTask {
-                    name: "assets:clean[count]".to_string(),
-                    description: "Removes old files".to_string(),
-                },
-                RailsTask {
-                    name: "db:migrate:queue".to_string(),
-                    description: "Migrate queue".to_string(),
-                },
-            ]
-        );
         assert!(is_encrypted_file("config/payments.yml.enc"));
         assert!(!is_encrypted_file("config/credentials.yml.enc"));
         assert!(!is_encrypted_file("config/credentials/production.yml.enc"));
@@ -2856,15 +2681,6 @@ BUNDLED WITH
             bundle_arguments("update", " rails  puma "),
             ["update", "rails", "puma"]
         );
-    }
-
-    #[test]
-    fn test_notes_arguments() {
-        assert_eq!(
-            notes_arguments(" HACK  REVIEW "),
-            ["notes", "--annotations", "HACK", "REVIEW"]
-        );
-        assert_eq!(notes_arguments("TODO"), ["notes", "--annotations", "TODO"]);
     }
 
     #[test]

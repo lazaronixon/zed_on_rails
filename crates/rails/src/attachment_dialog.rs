@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::plain_select,
+    project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::is_identifier,
 };
@@ -146,6 +148,8 @@ impl AttachmentOptions {
 
 pub(crate) struct AttachmentDialog {
     editor: WeakEntity<Editor>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
     name_input: Entity<InputField>,
@@ -178,6 +182,10 @@ impl AttachmentDialog {
             cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
         };
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            }),
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -224,7 +232,7 @@ impl AttachmentDialog {
         cx.emit(DismissEvent);
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration(editor, &code, window, cx);
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -292,7 +300,13 @@ impl AttachmentDialog {
             settings_layout::row(
                 "Service",
                 Some("Optional. A service from config/storage.yml other than the app's.".into()),
-                settings_layout::text_input(&self.service_input),
+                plain_select(
+                    "attachment-service",
+                    &self.service_input,
+                    self.facts.items(Source::StorageServices),
+                    false,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Strict loading",
@@ -348,9 +362,13 @@ impl Focusable for AttachmentDialog {
 
 impl Render for AttachmentDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let mut items = self.render_attachment_section(window, cx);
         items.extend(self.render_variants_section(cx));
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         let documentation_page = match self.attachments {
             Attachments::One => {

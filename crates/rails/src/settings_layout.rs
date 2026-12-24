@@ -1,6 +1,6 @@
 //! Building blocks that give the Rails dialogs the look of the settings screen.
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use gpui::{AnyElement, App, Entity, FocusHandle, ScrollHandle, WeakEntity, Window};
 use ui::{
@@ -86,6 +86,42 @@ pub(crate) fn documentation_button(url: String) -> Button {
     Button::new("documentation", "Documentation")
         .style(ButtonStyle::Subtle)
         .on_click(move |_, _, cx| cx.open_url(&url))
+}
+
+/// `items` followed by a Preview section with the code a dialog would
+/// insert, or why it can't yet.
+pub(crate) fn with_code_preview(
+    mut items: Vec<AnyElement>,
+    code: Result<String, impl Into<SharedString>>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let content = match code {
+        Ok(code) => Label::new(code)
+            .size(LabelSize::Small)
+            .buffer_font(cx)
+            .into_any_element(),
+        Err(error) => Label::new(error)
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .into_any_element(),
+    };
+    items.extend(group(
+        "Preview",
+        vec![
+            div()
+                .w_full()
+                .my_1()
+                .p_2()
+                .rounded_sm()
+                .bg(cx.theme().colors().editor_background)
+                .border_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(content)
+                .into_any_element(),
+        ],
+        cx,
+    ));
+    items
 }
 
 /// A small muted heading over a faint divider.
@@ -182,6 +218,70 @@ pub(crate) fn switch<T: 'static>(
 pub(crate) struct DropdownEntry {
     pub label: SharedString,
     pub on_select: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+/// An outlined dropdown for picking any number of `items`, which stays open
+/// while they're checked and unchecked. Its button shows the items picked,
+/// or `empty_label` when there are none.
+pub(crate) fn multi_select(
+    id: &str,
+    items: Vec<SharedString>,
+    picked: &[SharedString],
+    empty_label: &'static str,
+    on_toggle: Rc<dyn Fn(SharedString, &mut Window, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    const SHOWN: usize = 3;
+    let summary: SharedString = match picked.len() {
+        0 => empty_label.into(),
+        count if count <= SHOWN => picked.join(", ").into(),
+        count => format!("{} +{}", picked[..SHOWN].join(", "), count - SHOWN).into(),
+    };
+    // Keyed by the items, not the picks, so the open menu survives each pick
+    // and is only replaced when the items it offers change.
+    let menu_key = SharedString::from(format!("{id}-menu-{}", items.join(",")));
+    // The menu keeps its own copy of the picks: it's first built while the
+    // dialog that owns them is rendering, when the dialog can't be read.
+    let checked = Rc::new(RefCell::new(picked.to_vec()));
+    let menu = window.use_keyed_state(menu_key, cx, move |window, cx| {
+        ContextMenu::build_persistent(window, cx, move |mut menu, _, _| {
+            for item in &items {
+                let on_toggle = on_toggle.clone();
+                let checked_items = checked.clone();
+                let toggled_item = item.clone();
+                menu = menu.toggleable_entry(
+                    item.clone(),
+                    checked.borrow().contains(item),
+                    IconPosition::End,
+                    None,
+                    move |window, cx| {
+                        {
+                            let mut checked_items = checked_items.borrow_mut();
+                            match checked_items.iter().position(|item| *item == toggled_item) {
+                                Some(position) => {
+                                    checked_items.remove(position);
+                                }
+                                None => checked_items.push(toggled_item.clone()),
+                            }
+                        }
+                        on_toggle(toggled_item.clone(), window, cx)
+                    },
+                );
+            }
+            menu
+        })
+    });
+    DropdownMenu::new(
+        SharedString::from(id.to_string()),
+        summary,
+        menu.read(cx).clone(),
+    )
+    .trigger_size(ButtonSize::Medium)
+    .style(DropdownStyle::Outlined)
+    .attach(gpui::Anchor::BottomRight)
+    .tab_index(0)
+    .into_any_element()
 }
 
 /// An outlined dropdown like the settings screen's, with a check next to the selected entry.

@@ -243,6 +243,8 @@ pub fn deploy_context_menu(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
             });
 
+        let can_insert_code = window.is_action_available(&zed_actions::rails::InsertCode, cx);
+
         ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
             let builder = menu
                 .on_blur_subscription(Subscription::new(|| {}))
@@ -291,6 +293,9 @@ pub fn deploy_context_menu(
                         quick_launch: false,
                     }),
                 )
+                .when(can_insert_code, |builder| {
+                    builder.action("Insert Code", Box::new(zed_actions::rails::InsertCode))
+                })
                 .when(!disable_ai && has_selections, |this| {
                     this.action("Add to Agent Thread", Box::new(AddSelectionToThread))
                 })

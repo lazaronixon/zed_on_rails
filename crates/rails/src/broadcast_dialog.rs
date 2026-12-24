@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::select_box,
+    project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, ruby_string},
 };
@@ -122,6 +124,8 @@ impl BroadcastOptions {
 
 pub(crate) struct BroadcastDialog {
     editor: WeakEntity<Editor>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
     stream_input: Entity<InputField>,
@@ -152,6 +156,10 @@ impl BroadcastDialog {
             cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
         };
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            }),
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -194,7 +202,7 @@ impl BroadcastDialog {
         cx.emit(DismissEvent);
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration(editor, &code, window, cx);
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -282,7 +290,14 @@ impl BroadcastDialog {
                     "Optional. The partial rendered for the record; the model's own by default."
                         .into(),
                 ),
-                settings_layout::text_input(&self.partial_input),
+                select_box(
+                    "broadcast-partial",
+                    &self.partial_input,
+                    self.facts.items(Source::Partials),
+                    false,
+                    window,
+                    cx,
+                ),
             ));
         }
         settings_layout::group("Broadcast", rows, cx)
@@ -301,8 +316,12 @@ impl Focusable for BroadcastDialog {
 
 impl Render for BroadcastDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let items = self.render_broadcast_section(window, cx);
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsBroadcastDialog")

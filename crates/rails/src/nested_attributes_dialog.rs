@@ -10,7 +10,7 @@ use workspace::{ModalView, Workspace};
 
 use crate::{
     settings_layout::{self, ScrollingContent},
-    validation_dialog::{is_identifier, words},
+    validation_dialog::{is_identifier, method_option, words},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub struct NestedAttributesOptions {
     /// Association names, separated by spaces or commas.
     pub associations: String,
     pub allow_destroy: bool,
-    /// `all_blank`, a method name, or Ruby code that uses `attributes`.
+    /// `all_blank`, or a method that takes the attributes.
     pub reject_if: String,
     pub limit: String,
     pub update_only: bool,
@@ -48,15 +48,13 @@ impl NestedAttributesOptions {
         if self.allow_destroy {
             code.push_str(", allow_destroy: true");
         }
-        let reject_if = self.reject_if.trim();
-        if !reject_if.is_empty() {
-            let name = reject_if.trim_start_matches(':');
-            // Rails calls a lambda with the record's attributes, so it has to take them.
-            if is_identifier(name) {
-                code.push_str(&format!(", reject_if: :{name}"));
-            } else {
-                code.push_str(&format!(", reject_if: ->(attributes) {{ {reject_if} }}"));
-            }
+        if let Some(option) = method_option(
+            "reject_if",
+            &self.reject_if,
+            "Reject if takes all_blank or a method name.",
+        )? {
+            code.push_str(", ");
+            code.push_str(&option);
         }
         let limit = self.limit.trim();
         if !limit.is_empty() {
@@ -143,7 +141,7 @@ impl NestedAttributesDialog {
         cx.emit(DismissEvent);
         self.editor
             .update(cx, |editor, cx| {
-                editor.insert(&code, window, cx);
+                crate::options_dialog::insert_declaration(editor, &code, window, cx);
                 window.focus(&editor.focus_handle(cx), cx);
             })
             .log_err();
@@ -168,7 +166,10 @@ impl NestedAttributesDialog {
             ),
             settings_layout::row(
                 "Reject if",
-                Some("Optional. all_blank, a method name, or Ruby code using attributes.".into()),
+                Some(
+                    "Optional. all_blank, or a method that takes the attributes and returns true to skip them."
+                        .into(),
+                ),
                 settings_layout::text_input(&self.reject_if_input),
             ),
             settings_layout::row(
@@ -203,8 +204,12 @@ impl Focusable for NestedAttributesDialog {
 
 impl Render for NestedAttributesDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let error = self
+            .error
+            .clone()
+            .filter(|_| self.options(cx).code().is_err());
         let items = self.render_nested_attributes_section(cx);
+        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsNestedAttributesDialog")
@@ -300,14 +305,23 @@ mod tests {
         );
         assert_eq!(
             NestedAttributesOptions {
-                reject_if: "attributes[\"title\"].blank?".to_string(),
+                reject_if: "blank_profile?".to_string(),
                 update_only: true,
                 ..nested("profile")
             }
             .code(),
-            Ok("accepts_nested_attributes_for :profile, \
-                reject_if: ->(attributes) { attributes[\"title\"].blank? }, update_only: true"
-                .to_string())
+            Ok(
+                "accepts_nested_attributes_for :profile, reject_if: :blank_profile?, update_only: true"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            NestedAttributesOptions {
+                reject_if: "attributes[\"title\"].blank?".to_string(),
+                ..nested("profile")
+            }
+            .code(),
+            Err("Reject if takes all_blank or a method name.")
         );
     }
 
