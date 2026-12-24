@@ -17,6 +17,8 @@ use workspace::{ModalView, Workspace};
 use crate::{
     combo_box::{combo_box, plain_select, select_box},
     command_picker::is_path_inside_project,
+    command_preview,
+    kamal::kamal_target,
     project_facts::{self, ProjectFacts, Source},
     run_bundle_command, run_interactive_command, run_kamal_command, run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
@@ -405,6 +407,7 @@ pub(crate) struct OptionsDialog {
     /// The items checked in each picks field.
     picked: Vec<Vec<String>>,
     error: Option<&'static str>,
+    project_root: Option<PathBuf>,
     facts: ProjectFacts,
     _load_facts: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -450,7 +453,7 @@ impl OptionsDialog {
             })
             .collect();
         let picked = vec![Vec::new(); spec.fields.len()];
-        let load_facts = match (&editor, project_root) {
+        let load_facts = match (&editor, project_root.clone()) {
             (Some(editor), _) => {
                 ProjectFacts::load_into(editor, cx, |this: &mut Self, facts| this.facts = facts)
             }
@@ -498,6 +501,7 @@ impl OptionsDialog {
             lists,
             picked,
             error: None,
+            project_root,
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
             _subscriptions: subscriptions,
@@ -939,19 +943,39 @@ impl OptionsDialog {
             .into_any_element()
     }
 
-    /// The code the dialog would insert, or why it can't yet, under the
-    /// options of a dialog that inserts code.
-    fn render_preview(&self, items: Vec<AnyElement>, cx: &App) -> Vec<AnyElement> {
-        if self.editor.is_none() {
-            return items;
+    /// The code the dialog would insert, or the command it would run, or why
+    /// it can't yet, under the options.
+    fn render_preview(
+        &self,
+        items: Vec<AnyElement>,
+        command: &Result<DialogCommand, &'static str>,
+        cx: &App,
+    ) -> Vec<AnyElement> {
+        if self.editor.is_some() {
+            return match command {
+                Ok(DialogCommand::Insert(code)) => {
+                    settings_layout::with_code_preview(items, Ok::<_, &str>(code.clone()), cx)
+                }
+                Ok(_) => items,
+                Err(error) => settings_layout::with_code_preview(items, Err(*error), cx),
+            };
         }
-        match (self.spec.build)(&self.values(cx)) {
-            Ok(DialogCommand::Insert(code)) => {
-                settings_layout::with_code_preview(items, Ok::<_, &str>(code), cx)
+        let command_line = match command {
+            Ok(
+                DialogCommand::Rails(arguments) | DialogCommand::RailsInteractive { arguments, .. },
+            ) => Ok(command_preview("bin/rails", arguments)),
+            Ok(DialogCommand::Bundle(arguments)) => Ok(command_preview("bundle", arguments)),
+            Ok(DialogCommand::Kamal(arguments)) => {
+                let mut arguments = arguments.clone();
+                if let Some(project_root) = &self.project_root {
+                    arguments.extend(kamal_target(project_root, cx).arguments());
+                }
+                Ok(command_preview("bin/kamal", &arguments))
             }
-            Ok(_) => items,
-            Err(error) => settings_layout::with_code_preview(items, Err(error), cx),
-        }
+            Ok(DialogCommand::Insert(code)) => Ok(code.clone()),
+            Err(error) => Err(*error),
+        };
+        settings_layout::with_command_preview(items, command_line, cx)
     }
 
     fn render_fields(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1125,8 +1149,10 @@ impl Focusable for OptionsDialog {
 
 impl Render for OptionsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let command = (self.spec.build)(&self.values(cx));
+        let can_run = command.is_ok();
         let items = self.render_fields(window, cx);
-        let items = self.render_preview(items, cx);
+        let items = self.render_preview(items, &command, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsOptionsDialog")
@@ -1177,6 +1203,7 @@ impl Render for OptionsDialog {
                                     .child(
                                         Button::new("run", self.spec.run_label)
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(!can_run)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.run(window, cx)
                                             })),
@@ -2556,6 +2583,70 @@ fn kamal_secrets_fetch_spec() -> OptionsSpec {
     }
 }
 
+fn kamal_secrets_extract_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
+    let name = values.text("name");
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return Err("Type the name of the secret.");
+    }
+    let secrets = fetched_secrets(values.text("secrets"))
+        .ok_or("Paste the JSON that Fetch Secrets printed.")?;
+    Ok(DialogCommand::Kamal(vec![
+        "secrets".to_string(),
+        "extract".to_string(),
+        name.to_string(),
+        secrets,
+    ]))
+}
+
+/// The JSON in what `kamal secrets fetch` printed, which shell-escapes it,
+/// as in `\{\"KEY\":\ \"value\"\}`; plain JSON is taken as it is.
+fn fetched_secrets(text: &str) -> Option<String> {
+    let text = text.trim();
+    let json = if text.starts_with('{') {
+        text.to_string()
+    } else {
+        match shlex::split(text)?.as_slice() {
+            [word] => word.clone(),
+            _ => return None,
+        }
+    };
+    (json.starts_with('{') && json.ends_with('}')).then_some(json)
+}
+
+fn kamal_secrets_extract_spec() -> OptionsSpec {
+    OptionsSpec {
+        id: "kamal-secrets-extract",
+        title: "Extract Secret".into(),
+        description: "Prints one secret from what Fetch Secrets printed, with kamal secrets \
+                      extract."
+            .into(),
+        run_label: "Extract",
+        fields: vec![
+            OptionField::text(
+                "name",
+                "Secret",
+                "The secret's name, or the end of it, such as DB_PASSWORD.",
+                "DB_PASSWORD",
+            ),
+            OptionField::text(
+                "secrets",
+                "Fetched JSON",
+                "The JSON that Fetch Secrets printed.",
+                "{\"Deploy/Production/DB_PASSWORD\": \"…\"}",
+            ),
+        ],
+        build: Rc::new(kamal_secrets_extract_command),
+    }
+}
+
+pub(crate) fn toggle_kamal_secrets_extract(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_in_project(workspace, kamal_secrets_extract_spec, window, cx);
+}
+
 pub(crate) fn toggle_plugin_new(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -2950,6 +3041,35 @@ end
             Ok(interactive(&["server"], false))
         );
         assert!(server_command(&values(&[("port", text("abc"))])).is_err());
+    }
+
+    #[test]
+    fn test_kamal_secrets_extract() {
+        let escaped = r#"\{\"Deploy/DB_PASSWORD\":\ \"s3cret\"\}"#;
+        assert_eq!(
+            arguments(kamal_secrets_extract_command(&values(&[
+                ("name", text("DB_PASSWORD")),
+                ("secrets", text(escaped)),
+            ]))),
+            [
+                "secrets",
+                "extract",
+                "DB_PASSWORD",
+                r#"{"Deploy/DB_PASSWORD": "s3cret"}"#
+            ]
+        );
+        assert_eq!(
+            fetched_secrets(r#"{"KEY": "value"}"#).as_deref(),
+            Some(r#"{"KEY": "value"}"#)
+        );
+        assert_eq!(fetched_secrets("KEY value"), None);
+        assert!(
+            kamal_secrets_extract_command(&values(&[
+                ("name", text("DB_PASSWORD")),
+                ("secrets", text("")),
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

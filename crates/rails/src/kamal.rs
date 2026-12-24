@@ -90,6 +90,128 @@ pub(crate) async fn kamal_destinations(fs: &dyn Fs, project_root: &PathBuf) -> V
     destinations
 }
 
+fn list_values(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The hosts `target` reaches: the hosts it names, or the servers of its
+/// roles in its destination's config, falling back to `config/deploy.yml`.
+/// Empty when the config can't be read.
+pub(crate) async fn target_hosts(
+    fs: &dyn Fs,
+    project_root: &PathBuf,
+    target: &KamalTarget,
+) -> Vec<String> {
+    let hosts = list_values(&target.hosts);
+    if !hosts.is_empty() {
+        return hosts;
+    }
+    let roles = list_values(&target.roles);
+    let destination = target.destination.trim();
+    let mut config_paths = Vec::new();
+    if !destination.is_empty() {
+        config_paths.push(project_root.join(format!("config/deploy.{destination}.yml")));
+    }
+    config_paths.push(project_root.join("config/deploy.yml"));
+    for config_path in config_paths {
+        if let Ok(config) = fs.load(&config_path).await
+            && let Some(hosts) = parse_servers(&config, &roles)
+        {
+            return hosts;
+        }
+    }
+    Vec::new()
+}
+
+/// The hosts under `servers:` in a deploy config, only those of `roles` when
+/// any are given; `None` when the config has no `servers:`. A plain list of
+/// servers is the `web` role.
+fn parse_servers(config: &str, roles: &[String]) -> Option<Vec<String>> {
+    let mut in_servers = false;
+    let mut found_servers = false;
+    let mut hosts = Vec::new();
+    let mut role = String::new();
+    // The keys above the current line, by indent, to tell a role's hosts from
+    // lists in its other settings, such as `env: secret:`.
+    let mut keys: Vec<(usize, String)> = Vec::new();
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        // YAML allows a list right under its key without indenting it.
+        let is_compact_host = in_servers && trimmed.starts_with("- ");
+        if indent == 0 && !is_compact_host {
+            in_servers = trimmed == "servers:";
+            found_servers |= in_servers;
+            role = "web".to_string();
+            keys.clear();
+            continue;
+        }
+        if !in_servers {
+            continue;
+        }
+        keys.retain(|(key_indent, _)| *key_indent < indent);
+        if let Some(item) = trimmed.strip_prefix("- ") {
+            let parent = keys.last().map(|(_, key)| key.as_str());
+            let is_host = match parent {
+                None => true,
+                Some(key) => key == "hosts" || keys.len() == 1,
+            };
+            let selected = roles.is_empty() || roles.contains(&role);
+            let host = item
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_matches(['"', '\'']);
+            if is_host && selected && !host.is_empty() {
+                hosts.push(host.to_string());
+            }
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once(':') {
+            if keys.is_empty() {
+                role = key.trim().to_string();
+            }
+            keys.push((indent, key.trim().to_string()));
+        }
+    }
+    found_servers.then_some(hosts)
+}
+
+/// `question`, such as "Stop the app?", naming where it runs: the
+/// destination, and the hosts when it runs `on_servers`, as in "Stop the app
+/// on production (3 hosts)?".
+pub(crate) fn confirmation_message(
+    question: &str,
+    target: &KamalTarget,
+    hosts: &[String],
+    on_servers: bool,
+) -> String {
+    let destination = target.destination.trim();
+    let hosts_label = match hosts {
+        _ if !on_servers => None,
+        [] => None,
+        [host] => Some(host.clone()),
+        [first, second] => Some(format!("{first}, {second}")),
+        _ => Some(format!("{} hosts", hosts.len())),
+    };
+    let question = question.trim_end_matches('?');
+    let preposition = if on_servers { "on" } else { "for" };
+    match (destination.is_empty(), hosts_label) {
+        (true, None) => format!("{question}?"),
+        (true, Some(hosts_label)) => format!("{question} on {hosts_label}?"),
+        (false, None) => format!("{question} {preposition} {destination}?"),
+        (false, Some(hosts_label)) => format!("{question} on {destination} ({hosts_label})?"),
+    }
+}
+
 pub(crate) struct KamalTargetDialog {
     project_root: PathBuf,
     destinations: Vec<String>,
@@ -350,5 +472,60 @@ mod tests {
         assert_eq!(destination_name("deploy..yml"), None);
         assert_eq!(destination_name("deploy.staging.yml.bak"), None);
         assert_eq!(destination_name("database.yml"), None);
+    }
+
+    #[test]
+    fn test_parse_servers() {
+        let plain =
+            "service: shop\nservers:\n  - 192.168.0.1\n  - \"192.168.0.2\"\nproxy:\n  ssl: true\n";
+        assert_eq!(
+            parse_servers(plain, &[]),
+            Some(vec!["192.168.0.1".to_string(), "192.168.0.2".to_string()])
+        );
+        let roles = "servers:\n  web:\n    - 10.0.0.1: experiments\n  job:\n    hosts:\n      - 10.0.0.2\n    cmd: bin/jobs\n    env:\n      secret:\n        - DB_PASSWORD\nregistry:\n  username: me\n";
+        assert_eq!(
+            parse_servers(roles, &[]),
+            Some(vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()])
+        );
+        assert_eq!(
+            parse_servers(roles, &["job".to_string()]),
+            Some(vec!["10.0.0.2".to_string()])
+        );
+        assert_eq!(parse_servers("service: shop\n", &[]), None);
+        let compact = "servers:\n- 1.2.3.4\n- 1.2.3.5\nproxy:\n  host: example.com\n";
+        assert_eq!(
+            parse_servers(compact, &[]),
+            Some(vec!["1.2.3.4".to_string(), "1.2.3.5".to_string()])
+        );
+        let compact_roles = "servers:\n  web:\n  - 10.0.0.1\n  job:\n    hosts:\n    - 10.0.0.2\n";
+        assert_eq!(
+            parse_servers(compact_roles, &[]),
+            Some(vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_confirmation_message() {
+        let hosts = ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map(str::to_string);
+        let production = KamalTarget {
+            destination: "production".to_string(),
+            ..KamalTarget::default()
+        };
+        assert_eq!(
+            confirmation_message("Stop the app?", &production, &hosts, true),
+            "Stop the app on production (3 hosts)?"
+        );
+        assert_eq!(
+            confirmation_message("Stop the app?", &KamalTarget::default(), &hosts[..1], true),
+            "Stop the app on 10.0.0.1?"
+        );
+        assert_eq!(
+            confirmation_message("Print the secrets?", &production, &hosts, false),
+            "Print the secrets for production?"
+        );
+        assert_eq!(
+            confirmation_message("Print the secrets?", &KamalTarget::default(), &[], true),
+            "Print the secrets?"
+        );
     }
 }

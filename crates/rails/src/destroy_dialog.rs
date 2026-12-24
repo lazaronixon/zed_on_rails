@@ -1,8 +1,8 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
+    Task, WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,7 @@ use workspace::{ModalView, Workspace};
 
 use crate::{
     combo_box::combo_box,
+    command_preview,
     project_facts::{ProjectFacts, Source},
     run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
@@ -63,6 +64,7 @@ pub(crate) struct DestroyDialog {
     name_input: Entity<InputField>,
     facts: ProjectFacts,
     _load_facts: Task<()>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DestroyDialog {
@@ -81,16 +83,29 @@ impl DestroyDialog {
             ProjectFacts::load_root_into(project_root, cx, |this: &mut Self, facts| {
                 this.facts = facts
             });
+        let name_input = cx.new(|cx| InputField::new(window, cx, "Post").tab_index(0));
+        let subscriptions = settings_layout::redraw_on_edit([&name_input], window, cx);
         Self {
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
+            _subscriptions: subscriptions,
             workspace,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
             generators,
             selected_generator,
-            name_input: cx.new(|cx| InputField::new(window, cx, "Post").tab_index(0)),
+            name_input,
         }
+    }
+
+    /// The arguments, or why they can't run yet: the generators whose output
+    /// the project's files tell need the name of what to destroy.
+    fn command(&self, cx: &App) -> Result<Vec<String>, SharedString> {
+        let options = self.options(cx);
+        if options.name.trim().is_empty() && names_source(&options.generator).is_some() {
+            return Err(format!("Enter the name of the {} to destroy.", options.generator).into());
+        }
+        Ok(options.arguments())
     }
 
     fn generator(&self) -> String {
@@ -116,7 +131,10 @@ impl DestroyDialog {
     }
 
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let arguments = self.options(cx).arguments();
+        let Ok(arguments) = self.command(cx) else {
+            window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
+            return;
+        };
         cx.emit(DismissEvent);
         self.workspace
             .update(cx, |workspace, cx| {
@@ -203,7 +221,14 @@ impl Focusable for DestroyDialog {
 
 impl Render for DestroyDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let command = self.command(cx);
+        let can_run = command.is_ok();
         let items = self.render_destroy_section(window, cx);
+        let items = settings_layout::with_command_preview(
+            items,
+            command.map(|arguments| command_preview("bin/rails", &arguments)),
+            cx,
+        );
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsDestroyDialog")
@@ -242,6 +267,7 @@ impl Render for DestroyDialog {
                         ModalFooter::new().end_slot(
                             Button::new("destroy", "Destroy")
                                 .style(ButtonStyle::Subtle)
+                                .disabled(!can_run)
                                 .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
                         ),
                     ),

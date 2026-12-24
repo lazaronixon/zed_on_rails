@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
@@ -8,7 +8,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    run_rails_command,
+    command_preview, run_rails_command,
     settings_layout::{self, ScrollingContent},
 };
 
@@ -50,6 +50,7 @@ pub(crate) struct RoutesDialog {
     search_input: Entity<InputField>,
     expanded: bool,
     unused: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl RoutesDialog {
@@ -60,7 +61,10 @@ impl RoutesDialog {
     ) -> Self {
         let controller_input = cx.new(|cx| InputField::new(window, cx, "admin/users").tab_index(0));
         let search_input = cx.new(|cx| InputField::new(window, cx, "users#edit").tab_index(0));
+        let subscriptions =
+            settings_layout::redraw_on_edit([&controller_input, &search_input], window, cx);
         Self {
+            _subscriptions: subscriptions,
             workspace,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -151,6 +155,11 @@ impl Focusable for RoutesDialog {
 impl Render for RoutesDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.render_section(cx);
+        let items = settings_layout::with_command_preview(
+            items,
+            Ok::<_, SharedString>(command_preview("bin/rails", &self.options(cx).arguments())),
+            cx,
+        );
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsRoutesDialog")

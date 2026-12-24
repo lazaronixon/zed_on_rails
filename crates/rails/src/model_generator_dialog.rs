@@ -1,8 +1,8 @@
 use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
+    Task, WeakEntity, Window,
 };
 use ui::{IconButton, Modal, ModalFooter, ModalHeader, Tooltip, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,7 @@ use workspace::{ModalView, Workspace};
 
 use crate::{
     combo_box::{combo_box, select_box},
+    command_preview,
     project_facts::{ProjectFacts, RESOURCE_ACTIONS, Source},
     run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
@@ -283,6 +284,7 @@ struct FieldRow {
     field_type: &'static str,
     index: FieldIndex,
     not_null: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// The Fields section that the generator dialogs share: one row per column,
@@ -331,12 +333,14 @@ impl FieldList {
 
     fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputField> {
         let name_input = cx.new(|cx| InputField::new(window, cx, "field name").tab_index(0));
+        let subscriptions = settings_layout::redraw_on_edit([&name_input], window, cx);
         self.rows.push(FieldRow {
             id: self.next_id,
             name_input: name_input.clone(),
             field_type: FIELD_TYPES[0].0,
             index: FieldIndex::default(),
             not_null: false,
+            _subscriptions: subscriptions,
         });
         self.next_id += 1;
         name_input
@@ -514,6 +518,7 @@ pub(crate) struct ModelGeneratorDialog {
     error: Option<SharedString>,
     facts: ProjectFacts,
     _load_facts: Task<()>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ModelGeneratorDialog {
@@ -529,28 +534,45 @@ impl ModelGeneratorDialog {
                 this.facts = facts
             });
         let defaults = ModelGeneratorOptions::default();
+        let name_input = cx.new(|cx| InputField::new(window, cx, "admin/account").tab_index(0));
+        let parent_input =
+            cx.new(|cx| InputField::new(window, cx, "ApplicationRecord").tab_index(0));
+        let model_name_input = cx.new(|cx| InputField::new(window, cx, "Account").tab_index(0));
+        let actions_input = cx.new(|cx| InputField::new(window, cx, "index show").tab_index(0));
+        let fields = cx.new(|cx| {
+            let description = if generator.has_model() {
+                "The model's columns. Timestamps are added for you, and fields left \
+                 without a name are skipped."
+            } else {
+                "The model's attributes, shown in the views and used by the tests. \
+                 Nothing is added to the database."
+            };
+            FieldList::new(description, window, cx)
+        });
+        let mut subscriptions = settings_layout::redraw_on_edit(
+            [
+                &name_input,
+                &parent_input,
+                &model_name_input,
+                &actions_input,
+            ],
+            window,
+            cx,
+        );
+        subscriptions.push(cx.observe(&fields, |_, _, cx| cx.notify()));
         Self {
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
+            _subscriptions: subscriptions,
             generator,
             workspace,
-            name_input: cx.new(|cx| InputField::new(window, cx, "admin/account").tab_index(0)),
-            parent_input: cx
-                .new(|cx| InputField::new(window, cx, "ApplicationRecord").tab_index(0)),
-            model_name_input: cx.new(|cx| InputField::new(window, cx, "Account").tab_index(0)),
-            actions_input: cx.new(|cx| InputField::new(window, cx, "index show").tab_index(0)),
+            name_input,
+            parent_input,
+            model_name_input,
+            actions_input,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
-            fields: cx.new(|cx| {
-                let description = if generator.has_model() {
-                    "The model's columns. Timestamps are added for you, and fields left \
-                     without a name are skipped."
-                } else {
-                    "The model's attributes, shown in the views and used by the tests. \
-                     Nothing is added to the database."
-                };
-                FieldList::new(description, window, cx)
-            }),
+            fields,
             api: defaults.api,
             system_tests: defaults.system_tests,
             resource_route: defaults.resource_route,
@@ -598,21 +620,31 @@ impl ModelGeneratorDialog {
         cx.emit(DismissEvent);
     }
 
-    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn command(&self, cx: &App) -> Result<Vec<String>, &'static str> {
         let options = self.options(cx);
         if options.name.trim().is_empty() {
-            let noun = match self.generator {
-                ModelGenerator::Model | ModelGenerator::ScaffoldController => "model",
-                ModelGenerator::Resource => "resource",
-                ModelGenerator::Scaffold => "scaffold",
-            };
-            self.error = Some(format!("Enter the name of the {noun}.").into());
-            self.content.scroll_handle().set_offset(Default::default());
-            window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
-            cx.notify();
-            return;
+            return Err(match self.generator {
+                ModelGenerator::Model | ModelGenerator::ScaffoldController => {
+                    "Enter the name of the model."
+                }
+                ModelGenerator::Resource => "Enter the name of the resource.",
+                ModelGenerator::Scaffold => "Enter the name of the scaffold.",
+            });
         }
-        let arguments = options.arguments();
+        Ok(options.arguments())
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let arguments = match self.command(cx) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                self.error = Some(error.into());
+                self.content.scroll_handle().set_offset(Default::default());
+                window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
+                cx.notify();
+                return;
+            }
+        };
         cx.emit(DismissEvent);
         self.workspace
             .update(cx, |workspace, cx| {
@@ -870,6 +902,14 @@ impl Render for ModelGeneratorDialog {
         }
         items.extend(self.render_generate_section(cx));
         items.extend(self.render_run_section(cx));
+        let command = self.command(cx);
+        let can_run = command.is_ok();
+        let error = error.filter(|_| !can_run);
+        let items = settings_layout::with_command_preview(
+            items,
+            command.map(|arguments| command_preview("bin/rails", &arguments)),
+            cx,
+        );
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsModelGeneratorDialog")
@@ -912,6 +952,7 @@ impl Render for ModelGeneratorDialog {
                             .end_slot(
                                 Button::new("generate", "Generate")
                                     .style(ButtonStyle::Subtle)
+                                    .disabled(!can_run)
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.run(window, cx)),
                                     ),

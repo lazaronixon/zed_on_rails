@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
 use ui_input::InputField;
@@ -10,7 +10,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    run_bundle_command,
+    command_preview, run_bundle_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
 };
 
@@ -106,6 +106,7 @@ pub(crate) struct BundleAddDialog {
     group: GemGroup,
     skip_install: bool,
     error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl BundleAddDialog {
@@ -116,20 +117,41 @@ impl BundleAddDialog {
     ) -> Self {
         let mut input =
             |placeholder: &str| cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0));
+        let gem_input = input("pundit");
+        let version_input = input("~> 2.3");
+        let git_input = input("https://github.com/owner/repo.git");
+        let github_input = input("owner/repo");
+        let branch_input = input("main");
+        let path_input = input("../my_gem");
+        let require_input = input("false");
+        let subscriptions = settings_layout::redraw_on_edit(
+            [
+                &gem_input,
+                &version_input,
+                &git_input,
+                &github_input,
+                &branch_input,
+                &path_input,
+                &require_input,
+            ],
+            window,
+            cx,
+        );
         Self {
             workspace,
-            gem_input: input("pundit"),
-            version_input: input("~> 2.3"),
-            git_input: input("https://github.com/owner/repo.git"),
-            github_input: input("owner/repo"),
-            branch_input: input("main"),
-            path_input: input("../my_gem"),
-            require_input: input("false"),
+            gem_input,
+            version_input,
+            git_input,
+            github_input,
+            branch_input,
+            path_input,
+            require_input,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
             group: GemGroup::default(),
             skip_install: false,
             error: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -155,16 +177,25 @@ impl BundleAddDialog {
         cx.emit(DismissEvent);
     }
 
-    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn command(&self, cx: &App) -> Result<Vec<String>, &'static str> {
         let options = self.options(cx);
         if options.gem.trim().is_empty() {
-            self.error = Some("Enter the name of the gem to add.".into());
-            self.content.scroll_handle().set_offset(Default::default());
-            window.focus(&self.gem_input.read(cx).focus_handle(cx), cx);
-            cx.notify();
-            return;
+            return Err("Enter the name of the gem to add.");
         }
-        let arguments = options.arguments();
+        Ok(options.arguments())
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let arguments = match self.command(cx) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                self.error = Some(error.into());
+                self.content.scroll_handle().set_offset(Default::default());
+                window.focus(&self.gem_input.read(cx).focus_handle(cx), cx);
+                cx.notify();
+                return;
+            }
+        };
         cx.emit(DismissEvent);
         self.workspace
             .update(cx, |workspace, cx| {
@@ -286,10 +317,17 @@ impl Focusable for BundleAddDialog {
 
 impl Render for BundleAddDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let command = self.command(cx);
+        let can_run = command.is_ok();
+        let error = self.error.clone().filter(|_| !can_run);
         let mut items = self.render_gem_section(window, cx);
         items.extend(self.render_source_section(cx));
         items.extend(self.render_options_section(cx));
+        let items = settings_layout::with_command_preview(
+            items,
+            command.map(|arguments| command_preview("bundle", &arguments)),
+            cx,
+        );
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsBundleAddDialog")
@@ -334,6 +372,7 @@ impl Render for BundleAddDialog {
                             .end_slot(
                                 Button::new("add", "Add")
                                     .style(ButtonStyle::Subtle)
+                                    .disabled(!can_run)
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.run(window, cx)),
                                     ),

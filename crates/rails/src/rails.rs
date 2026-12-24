@@ -37,6 +37,7 @@ mod validation_dialog;
 
 use std::any::TypeId;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -44,7 +45,9 @@ use std::rc::Rc;
 
 use anyhow::{Result, anyhow};
 use editor::Editor;
-use gpui::{App, Context, DispatchPhase, PromptLevel, Task, WeakEntity, Window};
+use gpui::{
+    App, Context, DispatchPhase, Global, Menu, MenuItem, PromptLevel, Task, WeakEntity, Window,
+};
 use task::{HideStrategy, RevealStrategy, RevealTarget, SaveStrategy, SpawnInTerminal, TaskId};
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
@@ -56,6 +59,204 @@ pub use command_picker::{Migration, MigrationDirection, parse_migration_file_nam
 pub use new_project::{CssFramework, Database, JavaScriptBundler, RailsNewOptions, SkipOption};
 use routes_dialog::RoutesDialog;
 pub use routes_dialog::RoutesOptions;
+
+/// What the Rails project in the active window has installed, so the Run menu
+/// leaves out the commands it can't run. `None` outside a Rails project and
+/// before one is read, when every command shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectTools(Option<InstalledTools>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstalledTools {
+    /// Every gem in `Gemfile.lock`, dependencies included.
+    gems: BTreeSet<String>,
+    /// Whether `config/deploy.yml` exists, so Kamal is set up even without its gem.
+    kamal_config: bool,
+}
+
+impl Global for ProjectTools {}
+
+impl InstalledTools {
+    /// Whether the menu action named `action_name`, such as
+    /// `rails::TailwindBuild`, can run here: the gem that adds its command is
+    /// in the bundle.
+    fn allows(&self, action_name: &str) -> bool {
+        if action_name.starts_with("kamal::") {
+            return self.kamal_config || self.gems.contains("kamal");
+        }
+        let Some(action) = action_name.strip_prefix("rails::") else {
+            return true;
+        };
+        required_gem(action).is_none_or(|gem| self.gems.contains(gem))
+    }
+}
+
+/// The gem that adds the Rails command behind a `rails::` menu action.
+fn required_gem(action: &str) -> Option<&'static str> {
+    let gem = match action {
+        "SolidQueueStart" | "SolidQueueCheck" | "SolidQueueUpdate" | "InstallSolidQueue" => {
+            "solid_queue"
+        }
+        "InstallSolidCache" => "solid_cache",
+        "InstallSolidCable" => "solid_cable",
+        "TailwindBuild" | "TailwindWatch" | "TailwindClobber" | "TailwindEngines"
+        | "TailwindUpgrade" | "InstallTailwind" => "tailwindcss-rails",
+        "DartSassBuild" | "DartSassWatch" | "DartSassClobber" | "InstallDartSass" => {
+            "dartsass-rails"
+        }
+        "JavascriptBuild"
+        | "JavascriptClobber"
+        | "JavascriptInstall"
+        | "InstallJavascriptBun"
+        | "InstallJavascriptEsbuild"
+        | "InstallJavascriptRollup"
+        | "InstallJavascriptWebpack" => "jsbundling-rails",
+        "CssBuild"
+        | "CssClobber"
+        | "CssInstall"
+        | "InstallCssTailwind"
+        | "InstallCssBootstrap"
+        | "InstallCssBulma"
+        | "InstallCssPostcss"
+        | "InstallCssSass" => "cssbundling-rails",
+        "InstallTurbo" | "InstallTurboImportmap" | "InstallTurboBun" | "InstallTurboNode" => {
+            "turbo-rails"
+        }
+        "InstallStimulus"
+        | "InstallStimulusImportmap"
+        | "InstallStimulusBun"
+        | "InstallStimulusNode"
+        | "StimulusManifestDisplay"
+        | "StimulusManifestUpdate" => "stimulus-rails",
+        "InstallImportmap" => "importmap-rails",
+        _ => return None,
+    };
+    Some(gem)
+}
+
+/// Leaves out of `menus` the Rails and Kamal commands the active project
+/// can't run, then the submenus and separators that leaves empty.
+pub fn hide_unavailable_commands(menus: &mut [Menu], cx: &App) {
+    let Some(tools) = cx
+        .try_global::<ProjectTools>()
+        .and_then(|tools| tools.0.as_ref())
+    else {
+        return;
+    };
+    for menu in menus {
+        hide_unavailable_items(&mut menu.items, tools);
+    }
+}
+
+fn hide_unavailable_items(items: &mut Vec<MenuItem>, tools: &InstalledTools) {
+    let count = items.len();
+    items.retain_mut(|item| match item {
+        MenuItem::Action { action, .. } => tools.allows(action.name()),
+        MenuItem::Submenu(menu) => {
+            hide_unavailable_items(&mut menu.items, tools);
+            menu.items
+                .iter()
+                .any(|item| !matches!(item, MenuItem::Separator))
+        }
+        _ => true,
+    });
+    if items.len() == count {
+        return;
+    }
+    let mut follows_separator = true;
+    items.retain(|item| {
+        let is_separator = matches!(item, MenuItem::Separator);
+        let keep = !(is_separator && follows_separator);
+        if keep {
+            follows_separator = is_separator;
+        }
+        keep
+    });
+    if matches!(items.last(), Some(MenuItem::Separator)) {
+        items.pop();
+    }
+}
+
+/// Keeps `ProjectTools` on the project in the active window: read when the
+/// window becomes active, and again when its Gemfile.lock or Kamal config
+/// changes.
+fn watch_project_tools(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    refresh_project_tools(workspace, window, cx);
+    cx.observe_window_activation(window, |workspace, window, cx| {
+        if window.is_window_active() {
+            refresh_project_tools(workspace, window, cx);
+        }
+    })
+    .detach();
+    let project = workspace.project().clone();
+    cx.subscribe_in(&project, window, |workspace, _, event, window, cx| {
+        let changed = match event {
+            project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => true,
+            project::Event::WorktreeUpdatedEntries(_, changes) => {
+                changes.iter().any(|(path, _, _)| {
+                    matches!(path.as_unix_str(), "Gemfile.lock" | "config/deploy.yml")
+                })
+            }
+            _ => false,
+        };
+        if changed && window.is_window_active() {
+            refresh_project_tools(workspace, window, cx);
+        }
+    })
+    .detach();
+}
+
+fn refresh_project_tools(workspace: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    if !workspace.project().read(cx).is_local() {
+        // A remote project's files aren't read here, so every command shows,
+        // rather than the commands of the window active before it.
+        if cx.try_global::<ProjectTools>() != Some(&ProjectTools(None)) {
+            cx.set_global(ProjectTools(None));
+        }
+        return;
+    }
+    let roots: Vec<PathBuf> = workspace
+        .project()
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .collect();
+    let fs = workspace.app_state().fs.clone();
+    cx.spawn_in(window, async move |_, cx| {
+        let mut tools = None;
+        for root in roots {
+            if !fs.is_file(&root.join("bin/rails")).await {
+                continue;
+            }
+            let lockfile = fs
+                .load(&root.join("Gemfile.lock"))
+                .await
+                .unwrap_or_default();
+            tools = Some(InstalledTools {
+                gems: command_picker::parse_lockfile_specs(&lockfile)
+                    .into_iter()
+                    .map(|(gem, _)| gem)
+                    .collect(),
+                kamal_config: fs.is_file(&root.join("config/deploy.yml")).await,
+            });
+            break;
+        }
+        let tools = ProjectTools(tools);
+        cx.update(|window, cx| {
+            // Another window may have become active while this one was read,
+            // and its project's tools are the ones the menu shows.
+            if window.is_window_active() && cx.try_global::<ProjectTools>() != Some(&tools) {
+                cx.set_global(tools);
+            }
+        })
+        .log_err();
+    })
+    .detach();
+}
 
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
@@ -89,7 +290,10 @@ pub fn init(cx: &mut App) {
             .detach();
     })
     .detach();
-    cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+    cx.observe_new(|workspace: &mut Workspace, window, cx| {
+        if let Some(window) = window {
+            watch_project_tools(workspace, window, cx);
+        }
         register_more_rails_actions(workspace);
         register_bundle_actions(workspace);
         register_kamal_actions(workspace);
@@ -655,15 +859,6 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
         }
     }
 
-    fn type_input(
-        input: command_picker::RailsInput,
-    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
-        move |workspace, window, cx| {
-            command_picker::toggle_rails_input_picker(workspace, input.clone(), window, cx);
-        }
-    }
-
-    use command_picker::RailsInput;
     register!(ServerWithOptions, options_dialog::toggle_server);
     // Each console opens in a new tab, so a session in use keeps going.
     register!(ConsoleSandbox, interactive(&["console", "--sandbox"], true));
@@ -692,7 +887,7 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
     // `app:update` asks before overwriting each changed file, so it needs a
     // terminal the user can answer in.
     register!(AppUpdate, interactive(&["app:update"], true));
-    register!(AppTemplate, type_input(RailsInput::AppTemplate));
+    register!(AppTemplate, command_picker::toggle_app_template_picker);
     register!(PluginNew, options_dialog::toggle_plugin_new);
     register!(SolidQueueStart, interactive(&["solid_queue:start"], true));
     register!(SolidQueueCheck, run(&["solid_queue:check"]));
@@ -806,7 +1001,7 @@ fn register_bundle_actions(workspace: &mut Workspace) {
     register!(Licenses, run(&["licenses"]));
     register!(Fund, run(&["fund"]));
     register!(Platform, run(&["platform"]));
-    register!(Exec, type_input(BundleInput::Exec));
+    register!(Exec, command_picker::toggle_bundle_exec_picker);
     register!(Binstubs, command_picker::toggle_bundle_binstubs_picker);
     register!(Cache, run(&["cache"]));
     register!(Lock, run(&["lock"]));
@@ -843,7 +1038,10 @@ fn register_bundle_actions(workspace: &mut Workspace) {
     register!(Issue, run(&["issue"]));
     register!(PluginList, run(&["plugin", "list"]));
     register!(PluginInstall, type_input(BundleInput::PluginInstall));
-    register!(PluginUninstall, type_input(BundleInput::PluginUninstall));
+    register!(
+        PluginUninstall,
+        command_picker::toggle_bundle_plugin_uninstall_picker
+    );
     register!(Version, run(&["version"]));
     register!(Help, command_picker::toggle_bundle_help_picker);
 }
@@ -878,14 +1076,42 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         detail: &'static str,
         confirm_label: &'static str,
     ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
-        move |_, window, cx| {
-            after_confirmation(
-                message,
-                detail,
-                confirm_label,
+        // These reach real servers, so the question names the destination and
+        // hosts the target points at before anything runs.
+        let on_servers = !matches!(arguments.first(), Some(&("config" | "secrets" | "build")));
+        move |workspace, window, cx| {
+            with_rails_project_root(
+                workspace,
                 window,
                 cx,
-                |workspace, window, cx| run_kamal_command(workspace, owned(arguments), window, cx),
+                move |workspace, project_root, window, cx| {
+                    let target = kamal::kamal_target(&project_root, cx);
+                    let fs = workspace.app_state().fs.clone();
+                    cx.spawn_in(window, async move |workspace, cx| {
+                        let hosts = if on_servers {
+                            kamal::target_hosts(fs.as_ref(), &project_root, &target).await
+                        } else {
+                            Vec::new()
+                        };
+                        let message =
+                            kamal::confirmation_message(message, &target, &hosts, on_servers);
+                        workspace
+                            .update_in(cx, |_, window, cx| {
+                                after_confirmation(
+                                    &message,
+                                    detail,
+                                    confirm_label,
+                                    window,
+                                    cx,
+                                    |workspace, window, cx| {
+                                        run_kamal_command(workspace, owned(arguments), window, cx)
+                                    },
+                                );
+                            })
+                            .log_err();
+                    })
+                    .detach();
+                },
             );
         }
     }
@@ -1064,7 +1290,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         )
     );
     register!(SecretsFetch, options_dialog::toggle_kamal_secrets_fetch);
-    register!(SecretsExtract, type_input(KamalInput::SecretsExtract));
+    register!(SecretsExtract, options_dialog::toggle_kamal_secrets_extract);
     register!(
         SecretsPrint,
         run_after_confirmation(
@@ -1372,4 +1598,68 @@ fn spawn_command(
         save: SaveStrategy::None,
     };
     Ok(workspace.spawn_in_terminal(spawn_in_terminal, window, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action_names(items: &[MenuItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Separator => "-".to_string(),
+                MenuItem::Action { name, .. } => name.to_string(),
+                MenuItem::Submenu(menu) => format!("{} >", menu.name),
+                MenuItem::SystemMenu(_) => "system".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_hide_unavailable_items() {
+        let tools = InstalledTools {
+            gems: ["rails", "tailwindcss-rails"]
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
+            kamal_config: false,
+        };
+        let mut items = vec![
+            MenuItem::action("Migrate", zed_actions::rails::DatabaseMigrate),
+            MenuItem::separator(),
+            MenuItem::submenu(Menu::new("Solid Queue").items([
+                MenuItem::action("Start", zed_actions::rails::SolidQueueStart),
+                MenuItem::action("Check", zed_actions::rails::SolidQueueCheck),
+            ])),
+            MenuItem::separator(),
+            MenuItem::submenu(Menu::new("Tailwind").items([
+                MenuItem::action("Build", zed_actions::rails::TailwindBuild),
+                MenuItem::separator(),
+                MenuItem::action("Dart Sass", zed_actions::rails::DartSassBuild),
+            ])),
+            MenuItem::submenu(
+                Menu::new("Kamal").items([MenuItem::action("Deploy", zed_actions::kamal::Deploy)]),
+            ),
+            MenuItem::separator(),
+            MenuItem::action("Bundle Install", zed_actions::bundle::Install),
+        ];
+        hide_unavailable_items(&mut items, &tools);
+        assert_eq!(
+            action_names(&items),
+            ["Migrate", "-", "Tailwind >", "-", "Bundle Install"]
+        );
+        let MenuItem::Submenu(tailwind) = &items[2] else {
+            panic!("expected the Tailwind submenu");
+        };
+        assert_eq!(action_names(&tailwind.items), ["Build"]);
+
+        let with_kamal = InstalledTools {
+            gems: BTreeSet::new(),
+            kamal_config: true,
+        };
+        assert!(with_kamal.allows("kamal::Deploy"));
+        assert!(!with_kamal.allows("rails::InstallImportmap"));
+        assert!(with_kamal.allows("rails::DatabaseMigrate"));
+    }
 }

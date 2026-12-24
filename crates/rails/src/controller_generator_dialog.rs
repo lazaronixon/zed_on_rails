@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
-    WeakEntity, Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
+    Task, WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,7 @@ use workspace::{ModalView, Workspace};
 
 use crate::{
     combo_box::combo_box,
+    command_preview,
     project_facts::{ProjectFacts, RESOURCE_ACTIONS, Source},
     run_rails_command,
     settings_layout::{self, ScrollingContent},
@@ -98,6 +99,7 @@ pub(crate) struct ControllerGeneratorDialog {
     error: Option<SharedString>,
     facts: ProjectFacts,
     _load_facts: Task<()>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ControllerGeneratorDialog {
@@ -113,14 +115,23 @@ impl ControllerGeneratorDialog {
             });
         let mut input =
             |placeholder: &str| cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0));
+        let name_input = input("admin/dashboard");
+        let actions_input = input("index show");
+        let parent_input = input("ApplicationController");
+        let subscriptions = settings_layout::redraw_on_edit(
+            [&name_input, &actions_input, &parent_input],
+            window,
+            cx,
+        );
         let defaults = ControllerGeneratorOptions::default();
         Self {
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
+            _subscriptions: subscriptions,
             workspace,
-            name_input: input("admin/dashboard"),
-            actions_input: input("index show"),
-            parent_input: input("ApplicationController"),
+            name_input,
+            actions_input,
+            parent_input,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
             routes: defaults.routes,
@@ -155,16 +166,25 @@ impl ControllerGeneratorDialog {
         cx.emit(DismissEvent);
     }
 
-    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn command(&self, cx: &App) -> Result<Vec<String>, &'static str> {
         let options = self.options(cx);
         if options.name.trim().is_empty() {
-            self.error = Some("Enter the name of the controller.".into());
-            self.content.scroll_handle().set_offset(Default::default());
-            window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
-            cx.notify();
-            return;
+            return Err("Enter the name of the controller.");
         }
-        let arguments = options.arguments();
+        Ok(options.arguments())
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let arguments = match self.command(cx) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                self.error = Some(error.into());
+                self.content.scroll_handle().set_offset(Default::default());
+                window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
+                cx.notify();
+                return;
+            }
+        };
         cx.emit(DismissEvent);
         self.workspace
             .update(cx, |workspace, cx| {
@@ -281,10 +301,17 @@ impl Focusable for ControllerGeneratorDialog {
 
 impl Render for ControllerGeneratorDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
+        let command = self.command(cx);
+        let can_run = command.is_ok();
+        let error = self.error.clone().filter(|_| !can_run);
         let mut items = self.render_controller_section(window, cx);
         items.extend(self.render_generate_section(cx));
         items.extend(self.render_run_section(cx));
+        let items = settings_layout::with_command_preview(
+            items,
+            command.map(|arguments| command_preview("bin/rails", &arguments)),
+            cx,
+        );
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsControllerGeneratorDialog")
@@ -333,6 +360,7 @@ impl Render for ControllerGeneratorDialog {
                         .end_slot(
                             Button::new("generate", "Generate")
                                 .style(ButtonStyle::Subtle)
+                                .disabled(!can_run)
                                 .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
                         ),
                 ),

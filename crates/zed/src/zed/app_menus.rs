@@ -66,7 +66,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         view_items.push(MenuItem::separator());
     }
 
-    vec![
+    let mut menus = vec![
         Menu {
             name: "Zed".into(),
             disabled: false,
@@ -817,5 +817,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 ),
             ],
         },
-    ]
+    ];
+    rails::hide_unavailable_commands(&mut menus, cx);
+    menus
 }

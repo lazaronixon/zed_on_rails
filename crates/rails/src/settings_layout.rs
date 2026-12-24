@@ -2,13 +2,48 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use gpui::{AnyElement, App, Entity, FocusHandle, ScrollHandle, WeakEntity, Window};
+use gpui::{AnyElement, App, Entity, FocusHandle, ScrollHandle, Subscription, WeakEntity, Window};
 use ui::{
     ContextMenu, Divider, DividerColor, DropdownMenu, DropdownStyle, IconPosition, Switch,
     ToggleState, prelude::*,
 };
-use ui_input::InputField;
+use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
+
+/// Redraws the dialog as any of `inputs` is typed in, so its preview and its
+/// Run button follow what's typed.
+pub(crate) fn redraw_on_edit<'a, T: 'static>(
+    inputs: impl IntoIterator<Item = &'a Entity<InputField>>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> Vec<Subscription> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            let this = cx.weak_entity();
+            let editor = input.read(cx).editor().clone();
+            editor.subscribe(
+                Box::new(move |event, _, cx| {
+                    if event == ErasedEditorEvent::BufferEdited {
+                        this.update(cx, |_, cx| cx.notify()).log_err();
+                    }
+                }),
+                window,
+                cx,
+            )
+        })
+        .collect()
+}
+
+/// The command the dialog will run, or why it can't run yet, as its last
+/// group.
+pub(crate) fn with_command_preview(
+    items: Vec<AnyElement>,
+    command: Result<String, impl Into<SharedString>>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    with_preview("Command", items, command, cx)
+}
 
 /// A dialog's scrolling content. Each item is a direct child of the `Modal`'s
 /// scroll area and tracks focus, so the item that holds focus can be scrolled
@@ -91,6 +126,15 @@ pub(crate) fn documentation_button(url: String) -> Button {
 /// `items` followed by a Preview section with the code a dialog would
 /// insert, or why it can't yet.
 pub(crate) fn with_code_preview(
+    items: Vec<AnyElement>,
+    code: Result<String, impl Into<SharedString>>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    with_preview("Preview", items, code, cx)
+}
+
+fn with_preview(
+    title: &'static str,
     mut items: Vec<AnyElement>,
     code: Result<String, impl Into<SharedString>>,
     cx: &App,
@@ -106,7 +150,7 @@ pub(crate) fn with_code_preview(
             .into_any_element(),
     };
     items.extend(group(
-        "Preview",
+        title,
         vec![
             div()
                 .w_full()

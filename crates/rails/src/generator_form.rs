@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
+    WeakEntity, Window,
 };
 use std::rc::Rc;
 
@@ -10,7 +10,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    run_rails_command,
+    command_preview, run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
 };
 
@@ -288,6 +288,7 @@ pub(crate) struct GeneratorForm {
     /// One control per option, in the order of `help.option_groups`.
     option_controls: Vec<OptionControl>,
     error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl GeneratorForm {
@@ -298,7 +299,7 @@ impl GeneratorForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let argument_inputs = help
+        let argument_inputs: Vec<Entity<InputField>> = help
             .arguments
             .iter()
             .enumerate()
@@ -334,7 +335,16 @@ impl GeneratorForm {
                     )
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let option_inputs = option_controls.iter().filter_map(|control| match control {
+            OptionControl::Input(input) => Some(input),
+            _ => None,
+        });
+        let subscriptions = settings_layout::redraw_on_edit(
+            argument_inputs.iter().chain(option_inputs),
+            window,
+            cx,
+        );
         Self {
             workspace,
             focus_handle: cx.focus_handle(),
@@ -344,6 +354,7 @@ impl GeneratorForm {
             argument_inputs,
             option_controls,
             error: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -374,15 +385,11 @@ impl GeneratorForm {
         Some(format!("Argument {} is required.", position + 1).into())
     }
 
-    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let positional = self.positional_values(cx);
+    fn command(&self, cx: &App) -> Result<Vec<String>, SharedString> {
         if let Some(error) = self.missing_field_error(cx) {
-            self.error = Some(error);
-            self.content.scroll_handle().set_offset(Default::default());
-            cx.notify();
-            return;
+            return Err(error);
         }
-
+        let positional = self.positional_values(cx);
         let options: Vec<(&GeneratorOption, OptionValue)> = self
             .help
             .option_groups
@@ -398,7 +405,23 @@ impl GeneratorForm {
                 (option, value)
             })
             .collect();
-        let arguments = generator_form_arguments(&self.generator, &positional, &options);
+        Ok(generator_form_arguments(
+            &self.generator,
+            &positional,
+            &options,
+        ))
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let arguments = match self.command(cx) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                self.error = Some(error);
+                self.content.scroll_handle().set_offset(Default::default());
+                cx.notify();
+                return;
+            }
+        };
         cx.emit(DismissEvent);
         self.workspace
             .update(cx, |workspace, cx| {
@@ -501,12 +524,14 @@ impl Focusable for GeneratorForm {
 
 impl Render for GeneratorForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let command = self.command(cx);
+        let can_run = command.is_ok();
         let mut items: Vec<AnyElement> = self
             .argument_inputs
             .iter()
             .map(|input| input.clone().into_any_element())
             .collect();
-        if let Some(error) = self.error.clone() {
+        if let Some(error) = self.error.clone().filter(|_| !can_run) {
             items.push(
                 Label::new(error)
                     .size(LabelSize::Small)
@@ -526,6 +551,11 @@ impl Render for GeneratorForm {
             }
             items.extend(settings_layout::group(group.title.clone(), rows, cx));
         }
+        let items = settings_layout::with_command_preview(
+            items,
+            command.map(|arguments| command_preview("bin/rails", &arguments)),
+            cx,
+        );
         let items = self.content.render(items, cx);
 
         let modal = Modal::new("rails-generator-form", Some(self.content.scroll_handle()))
@@ -539,6 +569,7 @@ impl Render for GeneratorForm {
         let footer = ModalFooter::new().end_slot(
             Button::new("generate", "Generate")
                 .style(ButtonStyle::Subtle)
+                .disabled(!can_run)
                 .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
         );
 

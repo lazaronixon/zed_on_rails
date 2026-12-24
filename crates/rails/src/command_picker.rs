@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     pin::pin,
     sync::Arc,
@@ -635,27 +635,40 @@ pub(crate) fn toggle_migration_picker(
         cx,
         move |workspace, project_root, window, cx| {
             let fs = workspace.app_state().fs.clone();
+            let status = migration_status(workspace, project_root.clone(), cx);
             cx.spawn_in(window, async move |workspace, cx| {
                 let migrations = read_migrations(fs.as_ref(), &project_root).await;
+                let status = status.await;
+                // Up offers only the pending migrations and Down only the ones
+                // that ran; every one when the status can't be read.
+                let wants_applied = direction == MigrationDirection::Down;
                 let choices = migrations
                     .into_iter()
+                    .filter(|migration| {
+                        status.as_ref().is_none_or(|status| {
+                            status.get(&migration.version).copied().unwrap_or(false)
+                                == wants_applied
+                        })
+                    })
                     .map(|migration| CommandChoice {
                         run: ChoiceRun::RailsCommand(vec![
                             direction.task().to_string(),
                             format!("VERSION={}", migration.version),
                         ]),
+                        detail: migration_detail(&migration.version),
                         label: migration.name,
-                        detail: migration.version,
                     })
                     .collect::<Vec<_>>();
 
                 workspace
                     .update_in(cx, |workspace, window, cx| {
                         if choices.is_empty() {
-                            workspace.show_error(
-                                "This project has no migrations in db/migrate.".to_string(),
-                                cx,
-                            );
+                            let message = match (status.is_some(), direction) {
+                                (false, _) => "This project has no migrations in db/migrate.",
+                                (true, MigrationDirection::Up) => "Every migration has run.",
+                                (true, MigrationDirection::Down) => "No migration has run yet.",
+                            };
+                            workspace.show_error(message.to_string(), cx);
                             return;
                         }
                         toggle_command_picker(
@@ -686,15 +699,21 @@ pub(crate) fn toggle_rollback_picker(
         cx,
         move |workspace, project_root, window, cx| {
             let fs = workspace.app_state().fs.clone();
+            let status = migration_status(workspace, project_root.clone(), cx);
             cx.spawn_in(window, async move |workspace, cx| {
                 let mut migrations = read_migrations(fs.as_ref(), &project_root).await;
-                let schema_version = fs
+                // Pending migrations are not counted by `STEP`, so leave them
+                // out: by their status, or else by the schema's version.
+                if let Some(status) = status.await {
+                    migrations.retain(|migration| {
+                        status.get(&migration.version).copied().unwrap_or(false)
+                    });
+                } else if let Some(schema_version) = fs
                     .load(&project_root.join("db/schema.rb"))
                     .await
                     .ok()
-                    .and_then(|contents| parse_schema_version(&contents));
-                // Pending migrations are not counted by `STEP`, so leave them out.
-                if let Some(schema_version) = schema_version {
+                    .and_then(|contents| parse_schema_version(&contents))
+                {
                     migrations.retain(|migration| migration.version <= schema_version);
                 }
                 let choices = migrations
@@ -708,7 +727,10 @@ pub(crate) fn toggle_rollback_picker(
                                 format!("STEP={step}"),
                             ]),
                             label: migration.name,
-                            detail: format!("STEP={step}"),
+                            detail: format!(
+                                "STEP={step} · {}",
+                                migration_detail(&migration.version)
+                            ),
                         }
                     })
                     .collect::<Vec<_>>();
@@ -735,6 +757,71 @@ pub(crate) fn toggle_rollback_picker(
             .detach();
         },
     );
+}
+
+/// Whether each migration has run, by version, from `db:migrate:status`;
+/// `None` when it can't tell, such as before the database exists.
+fn migration_status(
+    workspace: &Workspace,
+    project_root: PathBuf,
+    cx: &mut App,
+) -> Task<Option<HashMap<String, bool>>> {
+    let output = rails_output(
+        workspace,
+        project_root,
+        vec!["db:migrate:status".to_string()],
+        cx,
+    );
+    // A database that doesn't answer would hold the picker back with no
+    // feedback, so after a while it opens with every migration instead.
+    let timeout = cx.background_executor().timer(MIGRATION_STATUS_TIMEOUT);
+    cx.background_spawn(async move {
+        let output = match futures::future::select(pin!(output), timeout).await {
+            Either::Left((output, _)) => output.log_err()?,
+            Either::Right(_) => return None,
+        };
+        let status = parse_migration_status(&output);
+        (!status.is_empty()).then_some(status)
+    })
+}
+
+const MIGRATION_STATUS_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// The `up` or `down` of each version in `db:migrate:status` output.
+fn parse_migration_status(output: &str) -> HashMap<String, bool> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let applied = match words.next()? {
+                "up" => true,
+                "down" => false,
+                _ => return None,
+            };
+            let version = words.next()?;
+            version
+                .chars()
+                .all(|character| character.is_ascii_digit())
+                .then(|| (version.to_string(), applied))
+        })
+        .collect()
+}
+
+/// When the migration was written, from its version, such as
+/// `2024-01-02 10:30` for `20240102103000`; the version itself otherwise.
+fn migration_detail(version: &str) -> String {
+    let digit = |range: std::ops::Range<usize>| version.get(range).unwrap_or_default();
+    if version.len() < 12 || !version.chars().all(|character| character.is_ascii_digit()) {
+        return version.to_string();
+    }
+    format!(
+        "{}-{}-{} {}:{}",
+        digit(0..4),
+        digit(4..6),
+        digit(6..8),
+        digit(8..10),
+        digit(10..12)
+    )
 }
 
 /// Reads `db/migrate`, newest migration first.
@@ -836,17 +923,24 @@ fn toggle_bundle_spec_picker(
         move |workspace, project_root, window, cx| {
             let fs = workspace.app_state().fs.clone();
             cx.spawn_in(window, async move |workspace, cx| {
-                let gems = fs
+                let lockfile = fs
                     .load(&project_root.join("Gemfile.lock"))
                     .await
-                    .map(|lockfile| parse_lockfile_specs(&lockfile))
                     .unwrap_or_default();
+                let named = parse_lockfile_dependencies(&lockfile);
+                let mut gems = parse_lockfile_specs(&lockfile);
+                // The gems the Gemfile names come before their dependencies.
+                gems.sort_by_key(|(gem, _)| !named.contains(gem));
                 let choices = gems
                     .into_iter()
                     .map(|(gem, version)| CommandChoice {
                         run: run_for(&gem),
+                        detail: if named.contains(&gem) {
+                            format!("{version} · in Gemfile")
+                        } else {
+                            version
+                        },
                         label: gem,
-                        detail: version,
                     })
                     .collect();
                 workspace
@@ -994,17 +1088,22 @@ fn toggle_bundle_gem_picker(
         move |workspace, project_root, window, cx| {
             let fs = workspace.app_state().fs.clone();
             cx.spawn_in(window, async move |workspace, cx| {
-                let gems = fs
+                let lockfile = fs
                     .load(&project_root.join("Gemfile.lock"))
                     .await
-                    .map(|lockfile| parse_lockfile_dependencies(&lockfile))
                     .unwrap_or_default();
-                let choices = gems
+                let versions = parse_lockfile_specs(&lockfile)
+                    .into_iter()
+                    .collect::<HashMap<_, _>>();
+                let choices = parse_lockfile_dependencies(&lockfile)
                     .into_iter()
                     .map(|gem| CommandChoice {
                         run: ChoiceRun::BundleCommand(bundle_arguments(subcommand, &gem)),
+                        detail: match versions.get(&gem) {
+                            Some(version) => format!("{version} · bundle {subcommand}"),
+                            None => format!("bundle {subcommand}"),
+                        },
                         label: gem,
-                        detail: format!("bundle {subcommand}"),
                     })
                     .collect();
                 workspace
@@ -1488,57 +1587,72 @@ pub(crate) fn toggle_kamal_accessory_picker(
     );
 }
 
-/// The Rails commands that take typed text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RailsInput {
-    /// The path or URL of a template for `rails app:template`.
-    AppTemplate,
+/// Arguments for `rails app:template` with the template at `location`.
+fn app_template_arguments(location: &str) -> Vec<String> {
+    vec![
+        "app:template".to_string(),
+        format!("LOCATION={}", location.trim()),
+    ]
 }
 
-impl RailsInput {
-    fn placeholder(&self) -> &'static str {
-        match self {
-            Self::AppTemplate => "Type the path or URL of the template…",
-        }
-    }
-
-    fn detail(&self) -> String {
-        match self {
-            Self::AppTemplate => "rails app:template".to_string(),
-        }
-    }
-
-    fn arguments(&self, text: &str) -> Vec<String> {
-        let text = text.trim();
-        match self {
-            Self::AppTemplate => vec!["app:template".to_string(), format!("LOCATION={text}")],
-        }
-    }
+/// Whether a project file looks like an app template: a Ruby file named for
+/// one, outside the app's own code.
+fn is_app_template(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let is_app_code = ["app/", "test/", "spec/", "db/", "vendor/", "node_modules/"]
+        .iter()
+        .any(|folder| path.starts_with(folder));
+    file_name.ends_with(".rb") && file_name.contains("template") && !is_app_code
 }
 
-/// Takes typed text and runs the Rails command `input` builds from it.
-pub(crate) fn toggle_rails_input_picker(
+/// Picks one of the project's app templates, or takes a typed path or URL,
+/// and applies it with `rails app:template`.
+pub(crate) fn toggle_app_template_picker(
     workspace: &mut Workspace,
-    input: RailsInput,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let workspace_handle = cx.weak_entity();
-    let placeholder = input.placeholder();
-    workspace.toggle_modal(window, cx, |window, cx| {
-        CommandPicker::new(
-            placeholder,
-            Vec::new(),
-            Some(Box::new(move |text: &str| CommandChoice {
-                label: text.to_string(),
-                detail: input.detail(),
-                run: ChoiceRun::RailsCommand(input.arguments(text)),
-            })),
-            workspace_handle,
-            window,
-            cx,
-        )
-    });
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        |workspace, project_root, window, cx| {
+            let choices = workspace
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .filter(|worktree| worktree.read(cx).abs_path().as_ref() == project_root)
+                .flat_map(|worktree| {
+                    worktree
+                        .read(cx)
+                        .files(false, 0)
+                        .map(|entry| entry.path.as_unix_str().to_string())
+                        .filter(|path| is_app_template(path))
+                        .collect::<Vec<_>>()
+                })
+                .map(|path| CommandChoice {
+                    run: ChoiceRun::RailsCommand(app_template_arguments(&path)),
+                    label: path,
+                    detail: "rails app:template".to_string(),
+                })
+                .collect();
+            let workspace_handle = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                CommandPicker::new(
+                    "Pick a template, or type its path or URL… (rails app:template)",
+                    choices,
+                    Some(Box::new(|location: &str| CommandChoice {
+                        label: location.to_string(),
+                        detail: "rails app:template".to_string(),
+                        run: ChoiceRun::RailsCommand(app_template_arguments(location)),
+                    })),
+                    workspace_handle,
+                    window,
+                    cx,
+                )
+            });
+        },
+    );
 }
 
 /// Whether a relative path stays inside the folder it's relative to, without
@@ -1710,8 +1824,6 @@ pub(crate) enum KamalInput {
     ServerExec,
     /// The message for `kamal lock acquire`.
     LockMessage,
-    /// The arguments for `kamal secrets extract`.
-    SecretsExtract,
 }
 
 impl KamalInput {
@@ -1719,7 +1831,6 @@ impl KamalInput {
         match self {
             Self::ServerExec => "Type a command to run on the servers…",
             Self::LockMessage => "Type why the deploys are locked…",
-            Self::SecretsExtract => "Type the secret's name and the fetched JSON…",
         }
     }
 
@@ -1727,71 +1838,204 @@ impl KamalInput {
         match self {
             Self::ServerExec => "kamal server exec",
             Self::LockMessage => "kamal lock acquire",
-            Self::SecretsExtract => "kamal secrets extract",
         }
     }
 
     fn arguments(self, text: &str) -> Vec<String> {
         let text = text.trim();
-        let split = || {
-            shlex::split(text)
-                .unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect())
-        };
-        let mut arguments: Vec<String> = match self {
+        match self {
             Self::ServerExec => vec!["server".into(), "exec".into(), text.into()],
             Self::LockMessage => {
                 vec!["lock".into(), "acquire".into(), format!("--message={text}")]
             }
-            Self::SecretsExtract => vec!["secrets".into(), "extract".into()],
-        };
-        if self == Self::SecretsExtract {
-            arguments.extend(split());
         }
-        arguments
     }
 }
 
 /// The Bundler commands that take typed text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BundleInput {
-    /// A command for `bundle exec`, run with the bundle's gems.
-    Exec,
     /// A plugin's name and options for `bundle plugin install`.
     PluginInstall,
-    /// A plugin's name for `bundle plugin uninstall`.
-    PluginUninstall,
 }
 
 impl BundleInput {
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Exec => "Type a command to run with the bundle, as in rubocop -a…",
             Self::PluginInstall => "Type the plugin's name and options…",
-            Self::PluginUninstall => "Type the plugin's name…",
         }
     }
 
     fn detail(self) -> &'static str {
         match self {
-            Self::Exec => "bundle exec",
             Self::PluginInstall => "bundle plugin install",
-            Self::PluginUninstall => "bundle plugin uninstall",
         }
     }
 
     fn arguments(self, text: &str) -> Vec<String> {
         let text = text.trim();
         let mut arguments: Vec<String> = match self {
-            Self::Exec => vec!["exec".into()],
             Self::PluginInstall => vec!["plugin".into(), "install".into()],
-            Self::PluginUninstall => vec!["plugin".into(), "uninstall".into()],
         };
-        arguments.extend(
-            shlex::split(text)
-                .unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect()),
-        );
+        arguments.extend(split_command_line(text));
         arguments
     }
+}
+
+/// `text` split into words the way a shell would, or at spaces when its
+/// quotes don't close.
+fn split_command_line(text: &str) -> Vec<String> {
+    shlex::split(text).unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect())
+}
+
+/// Gems people run with `bundle exec`, by the gem and its executable.
+const BUNDLE_EXECUTABLES: &[(&str, &str)] = &[
+    ("rubocop", "rubocop"),
+    ("standard", "standardrb"),
+    ("brakeman", "brakeman"),
+    ("bundler-audit", "bundle-audit"),
+    ("rspec-core", "rspec"),
+    ("rake", "rake"),
+    ("erb_lint", "erb_lint"),
+    ("haml_lint", "haml-lint"),
+    ("slim_lint", "slim-lint"),
+    ("rufo", "rufo"),
+    ("reek", "reek"),
+    ("rails_best_practices", "rails_best_practices"),
+    ("database_consistency", "database_consistency"),
+    ("i18n-tasks", "i18n-tasks"),
+    ("annotaterb", "annotaterb"),
+    ("annotate", "annotate"),
+    ("sorbet", "srb"),
+    ("steep", "steep"),
+    ("yard", "yard"),
+    ("foreman", "foreman"),
+    ("sidekiq", "sidekiq"),
+    ("good_job", "good_job"),
+    ("debug", "rdbg"),
+];
+
+/// The executables of `BUNDLE_EXECUTABLES` whose gem is in the bundle, with
+/// that gem.
+fn bundle_executables(lockfile: &str) -> Vec<(&'static str, &'static str)> {
+    let gems = parse_lockfile_specs(lockfile)
+        .into_iter()
+        .map(|(gem, _)| gem)
+        .collect::<std::collections::HashSet<_>>();
+    BUNDLE_EXECUTABLES
+        .iter()
+        .filter(|(gem, _)| gems.contains(*gem))
+        .copied()
+        .collect()
+}
+
+/// Picks a common executable from the bundle, or takes a typed command, and
+/// runs it with `bundle exec`.
+pub(crate) fn toggle_bundle_exec_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let arguments = |command: &str| {
+        let mut arguments = vec!["exec".to_string()];
+        arguments.extend(split_command_line(command.trim()));
+        arguments
+    };
+    with_project_file(
+        workspace,
+        "Gemfile.lock",
+        window,
+        cx,
+        move |lockfile| {
+            bundle_executables(&lockfile)
+                .into_iter()
+                .map(|(gem, executable)| CommandChoice {
+                    run: ChoiceRun::BundleCommand(arguments(executable)),
+                    label: executable.to_string(),
+                    detail: format!("bundle exec · {gem}"),
+                })
+                .collect()
+        },
+        "Pick a command, or type one with its options, as in rubocop -a… (bundle exec)",
+        move |command| CommandChoice {
+            label: command.to_string(),
+            detail: "bundle exec".to_string(),
+            run: ChoiceRun::BundleCommand(arguments(command)),
+        },
+    );
+}
+
+/// The plugins `bundle plugin list` prints: each name is followed by a line
+/// of dashes, then its commands.
+fn parse_plugin_list(output: &str) -> Vec<String> {
+    let lines = output.lines().collect::<Vec<_>>();
+    lines
+        .windows(2)
+        .filter(|pair| pair[1].trim() == "-----" && !pair[0].trim().is_empty())
+        .map(|pair| pair[0].trim().to_string())
+        .collect()
+}
+
+/// Picks an installed Bundler plugin, or takes a typed name, and removes it
+/// with `bundle plugin uninstall`.
+pub(crate) fn toggle_bundle_plugin_uninstall_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let arguments = |plugin: &str| {
+        vec![
+            "plugin".to_string(),
+            "uninstall".to_string(),
+            plugin.trim().to_string(),
+        ]
+    };
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let output = project_output(
+                workspace,
+                PathBuf::from("bundle"),
+                "bundle",
+                project_root,
+                vec!["plugin".to_string(), "list".to_string()],
+                false,
+                cx,
+            );
+            cx.spawn_in(window, async move |workspace, cx| {
+                let choices = parse_plugin_list(&output.await.log_err().unwrap_or_default())
+                    .into_iter()
+                    .map(|plugin| CommandChoice {
+                        run: ChoiceRun::BundleCommand(arguments(&plugin)),
+                        label: plugin,
+                        detail: "bundle plugin uninstall".to_string(),
+                    })
+                    .collect();
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let workspace_handle = cx.weak_entity();
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            CommandPicker::new(
+                                "Pick a plugin, or type its name… (bundle plugin uninstall)",
+                                choices,
+                                Some(Box::new(move |plugin: &str| CommandChoice {
+                                    label: plugin.to_string(),
+                                    detail: "bundle plugin uninstall".to_string(),
+                                    run: ChoiceRun::BundleCommand(arguments(plugin)),
+                                })),
+                                workspace_handle,
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
 }
 
 /// Takes typed text and runs the Bundler command `input` builds from it.
@@ -2173,7 +2417,7 @@ pub(crate) fn toggle_kamal_rollback_picker(
                 vec![
                     "log".to_string(),
                     "-20".to_string(),
-                    "--format=%H%x09%s".to_string(),
+                    "--format=%H%x09%cr%x09%s".to_string(),
                 ],
                 false,
                 cx,
@@ -2184,10 +2428,14 @@ pub(crate) fn toggle_kamal_rollback_picker(
                     .log_err()
                     .unwrap_or_default()
                     .lines()
-                    .filter_map(|line| line.split_once('\t'))
-                    .map(|(version, subject)| CommandChoice {
+                    .filter_map(|line| {
+                        let (version, rest) = line.split_once('\t')?;
+                        let (committed, subject) = rest.split_once('\t')?;
+                        Some((version, committed, subject))
+                    })
+                    .map(|(version, committed, subject)| CommandChoice {
                         label: subject.to_string(),
-                        detail: version.get(..12).unwrap_or(version).to_string(),
+                        detail: format!("{} · {committed}", version.get(..12).unwrap_or(version)),
                         run: ChoiceRun::KamalCommand(vec![
                             "rollback".to_string(),
                             version.to_string(),
@@ -2663,9 +2911,16 @@ DEPENDENCIES
     #[test]
     fn test_rails_input_arguments() {
         assert_eq!(
-            RailsInput::AppTemplate.arguments("template.rb"),
-            vec!["app:template", "LOCATION=template.rb"]
+            app_template_arguments(" lib/templates/api_template.rb "),
+            vec!["app:template", "LOCATION=lib/templates/api_template.rb"]
         );
+        assert!(is_app_template("template.rb"));
+        assert!(is_app_template("lib/templates/api_template.rb"));
+        assert!(!is_app_template("app/models/template.rb"));
+        assert!(!is_app_template(
+            "lib/templates/erb/scaffold/index.html.erb"
+        ));
+        assert!(!is_app_template("lib/tasks/cleanup.rb"));
         assert!(is_path_inside_project("engines/billing"));
         assert!(is_path_inside_project("./engines/../billing"));
         for outside in [
@@ -2690,13 +2945,29 @@ DEPENDENCIES
     #[test]
     fn test_bundle_input_arguments() {
         assert_eq!(
-            BundleInput::Exec.arguments(" rubocop -a "),
-            vec!["exec", "rubocop", "-a"]
+            BundleInput::PluginInstall.arguments("bundler-graph --source https://example.com"),
+            vec![
+                "plugin",
+                "install",
+                "bundler-graph",
+                "--source",
+                "https://example.com"
+            ]
+        );
+        let lockfile = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rubocop (1.60.0)\n      parser (>= 3.3)\n    rspec-core (3.13.0)\n    rake (13.1.0)\n\nDEPENDENCIES\n  rubocop\n";
+        assert_eq!(
+            bundle_executables(lockfile),
+            vec![
+                ("rubocop", "rubocop"),
+                ("rspec-core", "rspec"),
+                ("rake", "rake")
+            ]
         );
         assert_eq!(
-            BundleInput::PluginUninstall.arguments("bundler-graph"),
-            vec!["plugin", "uninstall", "bundler-graph"]
+            parse_plugin_list("bundler-graph\n-----\n  graph\n\nbundler-why\n-----\n  why\n\n"),
+            vec!["bundler-graph", "bundler-why"]
         );
+        assert!(parse_plugin_list("No plugins installed\n").is_empty());
     }
 
     #[test]
@@ -2731,10 +3002,18 @@ DEPENDENCIES
             KamalInput::LockMessage.arguments("Database migration"),
             vec!["lock", "acquire", "--message=Database migration"]
         );
-        assert_eq!(
-            KamalInput::SecretsExtract.arguments("KEY '{\"KEY\": \"value\"}'"),
-            vec!["secrets", "extract", "KEY", "{\"KEY\": \"value\"}"]
-        );
+    }
+
+    #[test]
+    fn test_migration_status() {
+        let output = "\ndatabase: storage/development.sqlite3\n\n Status   Migration ID    Migration Name\n--------------------------------------------------\n   up     20240101120000  Create users\n  down    20240102103000  Add email to users\n";
+        let status = parse_migration_status(output);
+        assert_eq!(status.get("20240101120000"), Some(&true));
+        assert_eq!(status.get("20240102103000"), Some(&false));
+        assert_eq!(status.len(), 2);
+        assert!(parse_migration_status("ActiveRecord::NoDatabaseError").is_empty());
+        assert_eq!(migration_detail("20240102103000"), "2024-01-02 10:30");
+        assert_eq!(migration_detail("1"), "1");
     }
 
     #[test]
