@@ -1,8 +1,8 @@
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{IconButton, Modal, ModalFooter, ModalHeader, Tooltip, prelude::*};
 use ui_input::InputField;
@@ -10,6 +10,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::{combo_box, select_box},
+    project_facts::{ProjectFacts, RESOURCE_ACTIONS, Source},
     run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
 };
@@ -510,17 +512,26 @@ pub(crate) struct ModelGeneratorDialog {
     pretend: bool,
     force: bool,
     error: Option<SharedString>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl ModelGeneratorDialog {
     pub(crate) fn new(
         generator: ModelGenerator,
         workspace: WeakEntity<Workspace>,
+        project_root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let load_facts =
+            ProjectFacts::load_root_into(project_root, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            });
         let defaults = ModelGeneratorOptions::default();
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: load_facts,
             generator,
             workspace,
             name_input: cx.new(|cx| InputField::new(window, cx, "admin/account").tab_index(0)),
@@ -610,7 +621,7 @@ impl ModelGeneratorDialog {
             .log_err();
     }
 
-    fn render_model_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn render_model_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.generator == ModelGenerator::ScaffoldController {
             let rows = vec![
                 settings_layout::row(
@@ -625,7 +636,14 @@ impl ModelGeneratorDialog {
                 settings_layout::row(
                     "Model class",
                     Some("The existing model, when the name doesn't match it.".into()),
-                    settings_layout::text_input(&self.model_name_input),
+                    select_box(
+                        "scaffold-model-class",
+                        &self.model_name_input,
+                        self.facts.items(Source::Models),
+                        false,
+                        window,
+                        cx,
+                    ),
                 ),
             ];
             return settings_layout::group("Model", rows, cx);
@@ -638,14 +656,29 @@ impl ModelGeneratorDialog {
             ),
             settings_layout::row(
                 "Parent class",
-                Some("Name another model for single table inheritance.".into()),
-                settings_layout::text_input(&self.parent_input),
+                Some(
+                    "Pick another model for single table inheritance, or type an abstract \
+                     class. Leave empty for ApplicationRecord."
+                        .into(),
+                ),
+                combo_box(
+                    "model-parent",
+                    &self.parent_input,
+                    self.facts.items(Source::Models),
+                    false,
+                    window,
+                    cx,
+                ),
             ),
         ];
         settings_layout::group("Model", rows, cx)
     }
 
-    fn render_controller_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn render_controller_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let this = cx.weak_entity();
         let is_scaffold = self.generator.is_scaffold();
         let has_views = !(is_scaffold && self.api);
@@ -661,8 +694,21 @@ impl ModelGeneratorDialog {
         } else {
             rows.push(settings_layout::row(
                 "Actions",
-                Some("Leave empty for a controller without actions.".into()),
-                settings_layout::text_input(&self.actions_input),
+                Some(
+                    "Leave empty for a controller without actions. Type one of your own to add it."
+                        .into(),
+                ),
+                combo_box(
+                    "resource-actions",
+                    &self.actions_input,
+                    RESOURCE_ACTIONS
+                        .iter()
+                        .map(|action| action.to_string())
+                        .collect(),
+                    true,
+                    window,
+                    cx,
+                ),
             ));
         }
         rows.push(settings_layout::row(
@@ -794,7 +840,7 @@ impl Focusable for ModelGeneratorDialog {
 }
 
 impl Render for ModelGeneratorDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone();
         let (headline, description) = match self.generator {
             ModelGenerator::Model => (
@@ -817,10 +863,10 @@ impl Render for ModelGeneratorDialog {
                  with rails generate scaffold_controller.",
             ),
         };
-        let mut items = self.render_model_section(cx);
+        let mut items = self.render_model_section(window, cx);
         items.push(self.fields.clone().into_any_element());
         if self.generator.has_controller() {
-            items.extend(self.render_controller_section(cx));
+            items.extend(self.render_controller_section(window, cx));
         }
         items.extend(self.render_generate_section(cx));
         items.extend(self.render_run_section(cx));

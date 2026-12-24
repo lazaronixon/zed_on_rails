@@ -44,6 +44,24 @@ pub(crate) enum Source {
     Databases,
     Mailboxes,
     Partials,
+    /// The gems the Gemfile names; only a command's dialog reads them.
+    Gems,
+    /// The test folders and files; only a command's dialog reads them.
+    TestPaths,
+    /// The templates that aren't partials or layouts; only a command's dialog
+    /// reads them.
+    Templates,
+    /// What the generators made, by the name `rails destroy` takes; only a
+    /// command's dialog reads them.
+    Controllers,
+    Mailers,
+    Jobs,
+    Channels,
+    Migrations,
+    StimulusControllers,
+    /// The controllers' class names, with `ApplicationController`; only a
+    /// command's dialog reads them.
+    ControllerClasses,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,9 +93,107 @@ pub(crate) struct ProjectFacts {
     databases: Vec<String>,
     mailboxes: Vec<String>,
     partials: Vec<String>,
+    /// The gems the Gemfile names.
+    gems: Vec<String>,
+    /// The test folders and files under `test/`, relative to the project.
+    test_paths: Vec<String>,
+    /// The templates in `app/views` that aren't partials or layouts, such as
+    /// `posts/show`.
+    templates: Vec<String>,
+    /// What each generator made, by the name `rails destroy` takes, such as
+    /// `admin/posts` for the controller in `admin/posts_controller.rb`.
+    controllers: Vec<String>,
+    mailers: Vec<String>,
+    jobs: Vec<String>,
+    channels: Vec<String>,
+    migrations: Vec<String>,
+    stimulus_controllers: Vec<String>,
 }
 
 impl ProjectFacts {
+    /// Reads the project at `root`, for a command's dialog, in the background.
+    pub(crate) fn load_root(root: PathBuf, cx: &App) -> Task<Self> {
+        let fs = <dyn Fs>::global(cx);
+        cx.background_spawn(async move {
+            let mut facts = Self::default();
+            facts.read_project(&fs, &root).await;
+            facts.read_commands(&fs, &root).await;
+            facts
+        })
+    }
+
+    /// Loads the facts of the project at `root` into a dialog, which redraws
+    /// once they're read.
+    pub(crate) fn load_root_into<T: 'static>(
+        root: PathBuf,
+        cx: &mut Context<T>,
+        set: impl FnOnce(&mut T, ProjectFacts) + 'static,
+    ) -> Task<()> {
+        let facts = Self::load_root(root, cx);
+        cx.spawn(async move |this, cx| {
+            let facts = facts.await;
+            this.update(cx, |this, cx| {
+                set(this, facts);
+                cx.notify();
+            })
+            .log_err();
+        })
+    }
+
+    /// Reads what only the commands offer: gems, tests and templates.
+    async fn read_commands(&mut self, fs: &Arc<dyn Fs>, root: &Path) {
+        let lockfile = fs
+            .load(&root.join("Gemfile.lock"))
+            .await
+            .ok()
+            .unwrap_or_default();
+        self.gems = crate::command_picker::parse_lockfile_dependencies(&lockfile);
+        let test_files = files(fs, &root.join("test"))
+            .await
+            .into_iter()
+            .map(|(_, relative)| relative)
+            .collect::<Vec<_>>();
+        self.test_paths = test_paths(&test_files);
+        for (_, relative) in files(fs, &root.join("app/views")).await {
+            if let Some(template) = template_name(&relative) {
+                self.templates.push(template);
+            }
+        }
+        let named = |directory: &'static str, suffix: &'static str| {
+            let fs = fs.clone();
+            let directory = root.join(directory);
+            async move {
+                files(&fs, &directory)
+                    .await
+                    .into_iter()
+                    .filter_map(|(_, relative)| generated_name(&relative, suffix))
+                    .collect::<Vec<_>>()
+            }
+        };
+        self.controllers = named("app/controllers", "_controller.rb").await;
+        self.mailers = named("app/mailers", "_mailer.rb").await;
+        self.jobs = named("app/jobs", "_job.rb").await;
+        self.channels = named("app/channels", "_channel.rb").await;
+        self.stimulus_controllers = named("app/javascript/controllers", "_controller.js").await;
+        self.migrations = files(fs, &root.join("db/migrate"))
+            .await
+            .into_iter()
+            .filter_map(|(_, relative)| migration_name(&relative))
+            .collect();
+        for list in [
+            &mut self.gems,
+            &mut self.templates,
+            &mut self.controllers,
+            &mut self.mailers,
+            &mut self.jobs,
+            &mut self.channels,
+            &mut self.migrations,
+            &mut self.stimulus_controllers,
+        ] {
+            list.sort();
+            list.dedup();
+        }
+    }
     /// Reads the project around the file `editor` shows, in the background.
     pub(crate) fn load(editor: &WeakEntity<Editor>, cx: &App) -> Task<Self> {
         let Some(buffer) = editor
@@ -256,6 +372,22 @@ impl ProjectFacts {
             Source::Databases => owned(&self.databases),
             Source::Mailboxes => owned(&self.mailboxes),
             Source::Partials => owned(&self.partials),
+            Source::Gems => owned(&self.gems),
+            Source::TestPaths => owned(&self.test_paths),
+            Source::Templates => owned(&self.templates),
+            Source::Controllers => owned(&self.controllers),
+            Source::ControllerClasses => std::iter::once("ApplicationController".to_string())
+                .chain(
+                    self.controllers
+                        .iter()
+                        .map(|controller| format!("{}Controller", camelize(controller))),
+                )
+                .collect(),
+            Source::Mailers => owned(&self.mailers),
+            Source::Jobs => owned(&self.jobs),
+            Source::Channels => owned(&self.channels),
+            Source::Migrations => owned(&self.migrations),
+            Source::StimulusControllers => owned(&self.stimulus_controllers),
         }
     }
 
@@ -589,6 +721,58 @@ fn partial_name(relative: &str) -> Option<String> {
     (!name.is_empty()).then(|| format!("{directory}/{name}"))
 }
 
+/// `posts/show` for `posts/show.html.erb`; `None` for a partial, a layout or
+/// a file outside a folder, which no controller renders as a page.
+fn template_name(relative: &str) -> Option<String> {
+    let (directory, file) = relative.rsplit_once('/')?;
+    if file.starts_with('_') || directory == "layouts" || directory.starts_with("layouts/") {
+        return None;
+    }
+    let name = file.split('.').next()?;
+    (!name.is_empty()).then(|| format!("{directory}/{name}"))
+}
+
+/// `admin/posts` for `admin/posts_controller.rb` with the suffix
+/// `_controller.rb`; `None` for another file, a concern, or the application's
+/// base class, which no generator made.
+fn generated_name(relative: &str, suffix: &str) -> Option<String> {
+    let name = relative.strip_suffix(suffix)?;
+    let is_base = name == "application" || name.starts_with("application_");
+    let is_shared = name.starts_with("concerns/") || name.starts_with("application_cable/");
+    (!name.is_empty() && !is_base && !is_shared).then(|| name.to_string())
+}
+
+/// `add_email_to_users` for `20240101120000_add_email_to_users.rb`.
+fn migration_name(relative: &str) -> Option<String> {
+    let (version, name) = relative.strip_suffix(".rb")?.split_once('_')?;
+    (!version.is_empty() && version.chars().all(|character| character.is_ascii_digit()))
+        .then(|| name.to_string())
+}
+
+/// The folders and test files among `files`, which are relative to `test/`,
+/// as paths relative to the project. Fixtures and helpers hold no tests.
+fn test_paths(files: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for file in files {
+        if !file.ends_with("_test.rb") || file.starts_with("fixtures/") {
+            continue;
+        }
+        let mut folder = String::from("test");
+        let mut segments = file.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            folder.push('/');
+            folder.push_str(segment);
+            if segments.peek().is_some() {
+                paths.push(folder.clone());
+            }
+        }
+        paths.push(folder);
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// The class Rails infers for an association named `name`.
 pub(crate) fn class_for_association(name: &str, plural: bool) -> String {
     if plural {
@@ -765,6 +949,55 @@ end
         );
         assert!(facts.provides_method("author"));
         assert!(!facts.provides_method("secret"));
+    }
+
+    #[test]
+    fn test_command_paths() {
+        assert_eq!(
+            template_name("posts/show.html.erb").as_deref(),
+            Some("posts/show")
+        );
+        assert_eq!(template_name("posts/_form.html.erb"), None);
+        assert_eq!(template_name("layouts/application.html.erb"), None);
+        assert_eq!(template_name("index.html.erb"), None);
+        assert_eq!(
+            generated_name("admin/posts_controller.rb", "_controller.rb").as_deref(),
+            Some("admin/posts")
+        );
+        assert_eq!(
+            generated_name("application_controller.rb", "_controller.rb"),
+            None
+        );
+        assert_eq!(
+            generated_name("concerns/authentication.rb", "_controller.rb"),
+            None
+        );
+        assert_eq!(
+            generated_name("application_cable/channel.rb", "_channel.rb"),
+            None
+        );
+        assert_eq!(
+            migration_name("20240101120000_add_email_to_users.rb").as_deref(),
+            Some("add_email_to_users")
+        );
+        assert_eq!(migration_name("schema.rb"), None);
+        let files = [
+            "models/user_test.rb",
+            "test_helper.rb",
+            "fixtures/users.yml",
+            "system/admin/posts_test.rb",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            test_paths(&files),
+            vec![
+                "test/models",
+                "test/models/user_test.rb",
+                "test/system",
+                "test/system/admin",
+                "test/system/admin/posts_test.rb",
+            ]
+        );
     }
 
     #[test]

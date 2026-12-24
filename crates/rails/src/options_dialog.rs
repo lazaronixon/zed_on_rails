@@ -1,7 +1,7 @@
 //! A dialog that sets a command's options before it runs, and the commands
 //! that open one.
 
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 use editor::{Editor, SelectionEffects};
 use gpui::{
@@ -16,6 +16,7 @@ use workspace::{ModalView, Workspace};
 
 use crate::{
     combo_box::{combo_box, plain_select, select_box},
+    command_picker::is_path_inside_project,
     project_facts::{self, ProjectFacts, Source},
     run_bundle_command, run_interactive_command, run_kamal_command, run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
@@ -410,9 +411,12 @@ pub(crate) struct OptionsDialog {
 }
 
 impl OptionsDialog {
+    /// A dialog for code to insert in `editor`, or for a command run in the
+    /// project at `project_root`; its fields offer what that project holds.
     fn new(
         workspace: WeakEntity<Workspace>,
         editor: Option<WeakEntity<Editor>>,
+        project_root: Option<PathBuf>,
         documentation: Option<String>,
         spec: OptionsSpec,
         window: &mut Window,
@@ -446,11 +450,16 @@ impl OptionsDialog {
             })
             .collect();
         let picked = vec![Vec::new(); spec.fields.len()];
-        let load_facts = match &editor {
-            Some(editor) => {
+        let load_facts = match (&editor, project_root) {
+            (Some(editor), _) => {
                 ProjectFacts::load_into(editor, cx, |this: &mut Self, facts| this.facts = facts)
             }
-            None => Task::ready(()),
+            (None, Some(project_root)) => {
+                ProjectFacts::load_root_into(project_root, cx, |this: &mut Self, facts| {
+                    this.facts = facts
+                })
+            }
+            (None, None) => Task::ready(()),
         };
         let lists = spec
             .fields
@@ -1181,12 +1190,21 @@ impl Render for OptionsDialog {
 fn open(
     workspace: &mut Workspace,
     spec: OptionsSpec,
+    project_root: PathBuf,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |window, cx| {
-        OptionsDialog::new(workspace_handle, None, None, spec, window, cx)
+        OptionsDialog::new(
+            workspace_handle,
+            None,
+            Some(project_root),
+            None,
+            spec,
+            window,
+            cx,
+        )
     });
 }
 
@@ -1737,6 +1755,7 @@ pub(crate) fn open_insert(
         OptionsDialog::new(
             workspace_handle,
             Some(editor),
+            None,
             Some(documentation),
             spec,
             window,
@@ -1752,9 +1771,14 @@ fn open_in_project(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    with_rails_project_root(workspace, window, cx, move |workspace, _, window, cx| {
-        open(workspace, spec(), window, cx)
-    });
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            open(workspace, spec(), project_root, window, cx)
+        },
+    );
 }
 
 fn split_words(text: &str) -> Vec<String> {
@@ -1785,9 +1809,8 @@ fn server_command(values: &OptionValues) -> Result<DialogCommand, &'static str> 
     )? {
         arguments.push(format!("--port={port}"));
     }
-    let address = values.text("address");
-    if !address.is_empty() {
-        arguments.push(format!("--binding={address}"));
+    if values.choice("binding") == OTHER_DEVICES {
+        arguments.push("--binding=0.0.0.0".to_string());
     }
     // The server runs in its own terminal tab, like Run Project.
     Ok(DialogCommand::RailsInteractive {
@@ -1795,6 +1818,8 @@ fn server_command(values: &OptionValues) -> Result<DialogCommand, &'static str> 
         new_terminal: false,
     })
 }
+
+const OTHER_DEVICES: &str = "This computer and other devices";
 
 fn server_spec() -> OptionsSpec {
     OptionsSpec {
@@ -1804,11 +1829,11 @@ fn server_spec() -> OptionsSpec {
         run_label: "Start",
         fields: vec![
             OptionField::text("port", "Port", "The port to listen on.", "3000"),
-            OptionField::text(
-                "address",
-                "Address",
-                "The address to listen on. 0.0.0.0 accepts connections from other devices.",
-                "0.0.0.0",
+            OptionField::choice(
+                "binding",
+                "Reachable from",
+                "Other devices on the network, such as a phone, need the second.",
+                vec!["This computer".to_string(), OTHER_DEVICES.to_string()],
             ),
         ],
         build: Rc::new(server_command),
@@ -1875,9 +1900,11 @@ fn test_spec() -> OptionsSpec {
             OptionField::text(
                 "paths",
                 "Paths",
-                "Folders or files to run, with a line number to run one test.",
-                "test/models test/models/user_test.rb:12",
-            ),
+                "Folders or files to run. Type a file with :line, such as \
+                 test/models/user_test.rb:12, to run one test. Leave empty for all.",
+                "All tests",
+            )
+            .suggest(Source::TestPaths, true),
             OptionField::text(
                 "name",
                 "Name",
@@ -1950,12 +1977,18 @@ fn notes_spec() -> OptionsSpec {
         title: "Notes".into(),
         description: "Lists the annotated comments in the code, with rails notes.".into(),
         run_label: "List",
-        fields: vec![OptionField::text(
-            "annotations",
-            "Annotations",
-            "Leave it empty for TODO, FIXME and OPTIMIZE.",
-            "HACK REVIEW",
-        )],
+        fields: vec![
+            OptionField::text(
+                "annotations",
+                "Annotations",
+                "The tags to list, or one of your own. Leave empty for TODO, FIXME and OPTIMIZE.",
+                "TODO, FIXME and OPTIMIZE",
+            )
+            .suggest(
+                Source::Fixed(&["TODO", "FIXME", "OPTIMIZE", "HACK", "REVIEW", "NOTE"]),
+                true,
+            ),
+        ],
         build: Rc::new(notes_command),
     }
 }
@@ -2039,9 +2072,10 @@ fn template_dependencies_spec() -> OptionsSpec {
             OptionField::text(
                 "template",
                 "Template",
-                "The template's path in app/views.",
+                "A template in app/views.",
                 "posts/show",
-            ),
+            )
+            .select(Source::Templates, false),
             OptionField::switch(
                 "nested",
                 "Nested",
@@ -2065,7 +2099,13 @@ fn kamal_logs_command(values: &OptionValues) -> Result<DialogCommand, &'static s
     if !search.is_empty() {
         arguments.push(format!("--grep={search}"));
     }
-    let since = values.text("since");
+    let since = match values.choice("since_kind") {
+        "Last 10 minutes" => "10m",
+        "Last hour" => "1h",
+        "Last day" => "24h",
+        "Custom" => values.text("since"),
+        _ => "",
+    };
     if !since.is_empty() {
         arguments.push(format!("--since={since}"));
     }
@@ -2094,12 +2134,27 @@ fn kamal_logs_spec() -> OptionsSpec {
                 "Only the lines that match, such as a request id.",
                 "ERROR",
             ),
+            OptionField::choice(
+                "since_kind",
+                "Since",
+                "Only the lines from this far back.",
+                [
+                    "Any time",
+                    "Last 10 minutes",
+                    "Last hour",
+                    "Last day",
+                    "Custom",
+                ]
+                .map(str::to_string)
+                .to_vec(),
+            ),
             OptionField::text(
                 "since",
-                "Since",
-                "Only the lines since a time, or for a while back such as 42m.",
-                "1h",
-            ),
+                "Custom Since",
+                "A while back, such as 42m or 3h, or a time, such as 2026-01-02T13:00.",
+                "42m",
+            )
+            .shown_when("since_kind", &["Custom"]),
             OptionField::switch(
                 "follow",
                 "Follow",
@@ -2251,9 +2306,10 @@ fn bundle_update_spec() -> OptionsSpec {
             OptionField::text(
                 "gems",
                 "Gems",
-                "The gems to update. Leave it empty to update every gem.",
-                "rails puma",
-            ),
+                "The Gemfile's gems to update. Leave it empty to update every gem.",
+                "Every gem",
+            )
+            .select(Source::Gems, true),
             OptionField::choice(
                 "level",
                 "Up to",
@@ -2318,6 +2374,210 @@ fn bundle_install_spec() -> OptionsSpec {
         ],
         build: Rc::new(bundle_install_command),
     }
+}
+
+fn plugin_new_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
+    let path = values.text("path");
+    if !is_path_inside_project(path) {
+        return Err("Type a path inside the project, such as engines/billing.");
+    }
+    let mut arguments = vec!["plugin".to_string(), "new".to_string(), path.to_string()];
+    match values.choice("kind") {
+        "Full engine" => arguments.push("--full".to_string()),
+        "Mountable engine" => arguments.push("--mountable".to_string()),
+        _ => {}
+    }
+    Ok(DialogCommand::Rails(arguments))
+}
+
+fn plugin_new_spec() -> OptionsSpec {
+    OptionsSpec {
+        id: "rails-plugin-new",
+        title: "New Plugin".into(),
+        description: "Creates a plugin or engine inside the project, with rails plugin new.".into(),
+        run_label: "Create",
+        fields: vec![
+            OptionField::text(
+                "path",
+                "Path",
+                "Where it goes, inside the project.",
+                "engines/billing",
+            ),
+            OptionField::choice(
+                "kind",
+                "Kind",
+                "An engine has its own app folder. A mountable one also keeps its routes, \
+                 models and controllers in its own namespace.",
+                ["Plugin", "Full engine", "Mountable engine"]
+                    .map(str::to_string)
+                    .to_vec(),
+            ),
+        ],
+        build: Rc::new(plugin_new_command),
+    }
+}
+
+/// The `bundle config` settings people set most, offered before one's own.
+const BUNDLE_SETTINGS: &[&str] = &[
+    "path",
+    "jobs",
+    "without",
+    "with",
+    "deployment",
+    "frozen",
+    "retry",
+    "force_ruby_platform",
+    "cache_all",
+    "clean",
+    "auto_install",
+];
+
+fn bundle_config_set_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
+    let setting = values.text("setting");
+    if setting.is_empty() || setting.contains(char::is_whitespace) {
+        return Err("Pick the setting.");
+    }
+    let value = split_words(values.text("value"));
+    if value.is_empty() {
+        return Err("Type the value.");
+    }
+    let mut arguments = vec![
+        "config".to_string(),
+        "set".to_string(),
+        "--local".to_string(),
+        setting.to_string(),
+    ];
+    arguments.extend(value);
+    Ok(DialogCommand::Bundle(arguments))
+}
+
+fn bundle_config_set_spec() -> OptionsSpec {
+    OptionsSpec {
+        id: "bundle-config-set",
+        title: "Set Config".into(),
+        description: "Sets a Bundler setting for this project, with bundle config set --local."
+            .into(),
+        run_label: "Set",
+        fields: vec![
+            OptionField::text(
+                "setting",
+                "Setting",
+                "A common setting, or the name of another.",
+                "jobs",
+            )
+            .suggest(Source::Fixed(BUNDLE_SETTINGS), false),
+            OptionField::text(
+                "value",
+                "Value",
+                "Groups, such as for without, are separated by spaces.",
+                "4",
+            ),
+        ],
+        build: Rc::new(bundle_config_set_command),
+    }
+}
+
+/// The adapters `kamal secrets fetch` takes, by the name it shows and the name
+/// it's given.
+const SECRETS_ADAPTERS: &[(&str, &str)] = &[
+    ("1Password", "1password"),
+    ("Bitwarden", "bitwarden"),
+    ("Bitwarden Secrets Manager", "bitwarden-sm"),
+    ("LastPass", "lastpass"),
+    ("AWS Secrets Manager", "aws_secrets_manager"),
+    ("Doppler", "doppler"),
+    ("Google Cloud Secret Manager", "gcp"),
+    ("Passbolt", "passbolt"),
+    ("Enpass", "enpass"),
+];
+
+fn kamal_secrets_fetch_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
+    let secrets = split_words(values.text("secrets"));
+    if secrets.is_empty() {
+        return Err("Type the secrets to fetch.");
+    }
+    let adapter = SECRETS_ADAPTERS
+        .iter()
+        .find(|(label, _)| *label == values.choice("adapter"))
+        .map_or("1password", |(_, name)| name);
+    let mut arguments = vec![
+        "secrets".to_string(),
+        "fetch".to_string(),
+        format!("--adapter={adapter}"),
+    ];
+    for key in ["account", "from"] {
+        let value = values.text(key);
+        if !value.is_empty() {
+            arguments.push(format!("--{key}={value}"));
+        }
+    }
+    arguments.extend(secrets);
+    Ok(DialogCommand::Kamal(arguments))
+}
+
+fn kamal_secrets_fetch_spec() -> OptionsSpec {
+    OptionsSpec {
+        id: "kamal-secrets-fetch",
+        title: "Fetch Secrets".into(),
+        description: "Fetches secrets from a password manager as JSON, with kamal secrets fetch, \
+                      for .kamal/secrets to extract."
+            .into(),
+        run_label: "Fetch",
+        fields: vec![
+            OptionField::choice(
+                "adapter",
+                "Password Manager",
+                "Where the secrets are kept.",
+                SECRETS_ADAPTERS
+                    .iter()
+                    .map(|(label, _)| label.to_string())
+                    .collect(),
+            ),
+            OptionField::text(
+                "account",
+                "Account",
+                "The account or user name. Leave empty when the password manager needs none.",
+                "my-team",
+            ),
+            OptionField::text(
+                "from",
+                "From",
+                "The vault, folder or item they're in. Leave empty to name them in full.",
+                "Deploy/Production",
+            ),
+            OptionField::text(
+                "secrets",
+                "Secrets",
+                "Their names, separated by spaces.",
+                "REGISTRY_PASSWORD DB_PASSWORD",
+            ),
+        ],
+        build: Rc::new(kamal_secrets_fetch_command),
+    }
+}
+
+pub(crate) fn toggle_plugin_new(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_in_project(workspace, plugin_new_spec, window, cx);
+}
+
+pub(crate) fn toggle_bundle_config_set(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_in_project(workspace, bundle_config_set_spec, window, cx);
+}
+
+pub(crate) fn toggle_kamal_secrets_fetch(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_in_project(workspace, kamal_secrets_fetch_spec, window, cx);
 }
 
 pub(crate) fn toggle_server(
@@ -2400,9 +2660,20 @@ pub(crate) fn toggle_kamal_exec(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    with_rails_project_root(workspace, window, cx, move |workspace, _, window, cx| {
-        open(workspace, kamal_exec_spec(accessory), window, cx)
-    });
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            open(
+                workspace,
+                kamal_exec_spec(accessory),
+                project_root,
+                window,
+                cx,
+            )
+        },
+    );
 }
 
 pub(crate) fn toggle_bundle_outdated(
@@ -2667,14 +2938,93 @@ end
         assert_eq!(
             server_command(&values(&[
                 ("port", text(" 3001 ")),
-                ("address", text("0.0.0.0")),
+                ("binding", choice(OTHER_DEVICES)),
             ])),
             Ok(interactive(
                 &["server", "--port=3001", "--binding=0.0.0.0"],
                 false
             ))
         );
+        assert_eq!(
+            server_command(&values(&[("binding", choice("This computer"))])),
+            Ok(interactive(&["server"], false))
+        );
         assert!(server_command(&values(&[("port", text("abc"))])).is_err());
+    }
+
+    #[test]
+    fn test_command_dialogs() {
+        assert_eq!(
+            plugin_new_command(&values(&[
+                ("path", text("engines/billing")),
+                ("kind", choice("Mountable engine")),
+            ])),
+            Ok(rails(&["plugin", "new", "engines/billing", "--mountable"]))
+        );
+        assert_eq!(
+            plugin_new_command(&values(&[
+                ("path", text("vendor/audit")),
+                ("kind", choice("Plugin")),
+            ])),
+            Ok(rails(&["plugin", "new", "vendor/audit"]))
+        );
+        assert!(plugin_new_command(&values(&[("path", text("../billing"))])).is_err());
+        assert!(plugin_new_command(&OptionValues::default()).is_err());
+
+        assert_eq!(
+            arguments(bundle_config_set_command(&values(&[
+                ("setting", text("without")),
+                ("value", text("development test")),
+            ]))),
+            ["config", "set", "--local", "without", "development", "test"]
+        );
+        assert!(bundle_config_set_command(&values(&[("setting", text("jobs"))])).is_err());
+        assert!(
+            bundle_config_set_command(&values(&[
+                ("setting", text("jobs 4")),
+                ("value", text("4")),
+            ]))
+            .is_err()
+        );
+
+        assert_eq!(
+            arguments(kamal_secrets_fetch_command(&values(&[
+                ("adapter", choice("Bitwarden Secrets Manager")),
+                ("from", text("Deploy/Production")),
+                ("secrets", text("REGISTRY_PASSWORD DB_PASSWORD")),
+            ]))),
+            [
+                "secrets",
+                "fetch",
+                "--adapter=bitwarden-sm",
+                "--from=Deploy/Production",
+                "REGISTRY_PASSWORD",
+                "DB_PASSWORD"
+            ]
+        );
+        assert!(kamal_secrets_fetch_command(&values(&[("adapter", choice("1Password"))])).is_err());
+
+        assert_eq!(
+            arguments(kamal_logs_command(&values(&[(
+                "since_kind",
+                choice("Last hour")
+            )]))),
+            ["app", "logs", "--since=1h"]
+        );
+        assert_eq!(
+            arguments(kamal_logs_command(&values(&[
+                ("since_kind", choice("Custom")),
+                ("since", text("2h30m")),
+            ]))),
+            ["app", "logs", "--since=2h30m"]
+        );
+        assert_eq!(
+            arguments(kamal_logs_command(&values(&[
+                ("since_kind", choice("Any time")),
+                ("since", text("2h")),
+            ]))),
+            ["app", "logs"]
+        );
     }
 
     #[test]
@@ -2759,7 +3109,7 @@ end
             arguments(kamal_logs_command(&values(&[
                 ("lines", text("100")),
                 ("search", text("ERROR")),
-                ("since", text("1h")),
+                ("since_kind", choice("Last hour")),
                 ("follow", OptionValue::Switch(true)),
             ]))),
             [

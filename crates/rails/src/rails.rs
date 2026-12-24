@@ -693,7 +693,7 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
     // terminal the user can answer in.
     register!(AppUpdate, interactive(&["app:update"], true));
     register!(AppTemplate, type_input(RailsInput::AppTemplate));
-    register!(PluginNew, type_input(RailsInput::PluginNew));
+    register!(PluginNew, options_dialog::toggle_plugin_new);
     register!(SolidQueueStart, interactive(&["solid_queue:start"], true));
     register!(SolidQueueCheck, run(&["solid_queue:check"]));
     register!(SolidQueueUpdate, run(&["solid_queue:update"]));
@@ -810,14 +810,24 @@ fn register_bundle_actions(workspace: &mut Workspace) {
     register!(Binstubs, command_picker::toggle_bundle_binstubs_picker);
     register!(Cache, run(&["cache"]));
     register!(Lock, run(&["lock"]));
-    register!(LockAddPlatform, type_input(BundleInput::LockAddPlatform));
+    register!(
+        LockAddPlatform,
+        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            command_picker::toggle_bundle_lock_platform_picker(workspace, true, window, cx)
+        }
+    );
     register!(
         LockRemovePlatform,
-        type_input(BundleInput::LockRemovePlatform)
+        |workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
+            command_picker::toggle_bundle_lock_platform_picker(workspace, false, window, cx)
+        }
     );
     register!(ConfigList, run(&["config", "list"]));
-    register!(ConfigSet, type_input(BundleInput::ConfigSet));
-    register!(ConfigUnset, type_input(BundleInput::ConfigUnset));
+    register!(ConfigSet, options_dialog::toggle_bundle_config_set);
+    register!(
+        ConfigUnset,
+        command_picker::toggle_bundle_config_unset_picker
+    );
     register!(
         Clean,
         run_after_confirmation(
@@ -1053,7 +1063,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
             "Remove",
         )
     );
-    register!(SecretsFetch, type_input(KamalInput::SecretsFetch));
+    register!(SecretsFetch, options_dialog::toggle_kamal_secrets_fetch);
     register!(SecretsExtract, type_input(KamalInput::SecretsExtract));
     register!(
         SecretsPrint,

@@ -1,8 +1,8 @@
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -10,7 +10,9 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::combo_box,
     model_generator_dialog::{FieldList, ModelField},
+    project_facts::{ProjectFacts, Source},
     run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
 };
@@ -216,17 +218,26 @@ pub(crate) struct MigrationGeneratorDialog {
     pretend: bool,
     force: bool,
     error: Option<SharedString>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl MigrationGeneratorDialog {
     pub(crate) fn new(
         workspace: WeakEntity<Workspace>,
+        project_root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let load_facts =
+            ProjectFacts::load_root_into(project_root, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            });
         let defaults = MigrationOptions::default();
         let kind = defaults.kind;
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: load_facts,
             workspace,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -329,18 +340,46 @@ impl MigrationGeneratorDialog {
                 rows.push(settings_layout::row(
                     "First table",
                     Some("For a has_and_belongs_to_many association.".into()),
-                    settings_layout::text_input(&self.table_input),
+                    combo_box(
+                        "join-first-table",
+                        &self.table_input,
+                        self.facts.items(Source::Tables),
+                        false,
+                        window,
+                        cx,
+                    ),
                 ));
                 rows.push(settings_layout::row(
                     "Second table",
                     None,
-                    settings_layout::text_input(&self.other_table_input),
+                    combo_box(
+                        "join-second-table",
+                        &self.other_table_input,
+                        self.facts.items(Source::Tables),
+                        false,
+                        window,
+                        cx,
+                    ),
                 ));
             }
+            MigrationKind::CreateTable => rows.push(settings_layout::row(
+                "Table",
+                Some("The new table's name, in the plural.".into()),
+                settings_layout::text_input(&self.table_input),
+            )),
             _ => rows.push(settings_layout::row(
                 "Table",
-                Some("The table's name, in the plural.".into()),
-                settings_layout::text_input(&self.table_input),
+                Some(
+                    "A table in db/schema.rb, or type one a migration not yet run creates.".into(),
+                ),
+                combo_box(
+                    "migration-table",
+                    &self.table_input,
+                    self.facts.items(Source::Tables),
+                    false,
+                    window,
+                    cx,
+                ),
             )),
         }
         if self.kind == MigrationKind::CreateTable {

@@ -1,8 +1,8 @@
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -10,9 +10,28 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::combo_box,
+    project_facts::{ProjectFacts, Source},
     run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
 };
+
+/// Where the names of what `generator` made come from, for the generators
+/// whose output the project's files tell.
+fn names_source(generator: &str) -> Option<Source> {
+    match generator {
+        "model" | "scaffold" | "resource" | "scaffold_controller" => Some(Source::Models),
+        "controller" => Some(Source::Controllers),
+        "mailer" => Some(Source::Mailers),
+        "job" => Some(Source::Jobs),
+        "channel" => Some(Source::Channels),
+        "migration" => Some(Source::Migrations),
+        "helper" => Some(Source::Helpers),
+        "mailbox" => Some(Source::Mailboxes),
+        "stimulus" => Some(Source::StimulusControllers),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DestroyOptions {
@@ -42,12 +61,15 @@ pub(crate) struct DestroyDialog {
     generators: Vec<String>,
     selected_generator: usize,
     name_input: Entity<InputField>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl DestroyDialog {
     pub(crate) fn new(
         workspace: WeakEntity<Workspace>,
         generators: Vec<String>,
+        project_root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -55,7 +77,13 @@ impl DestroyDialog {
             .iter()
             .position(|generator| generator == DEFAULT_GENERATOR)
             .unwrap_or(0);
+        let load_facts =
+            ProjectFacts::load_root_into(project_root, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            });
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: load_facts,
             workspace,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -110,8 +138,13 @@ impl DestroyDialog {
                 let this = cx.weak_entity();
                 DropdownEntry {
                     label: generator.clone().into(),
-                    on_select: Rc::new(move |_, cx| {
+                    on_select: Rc::new(move |window, cx| {
                         this.update(cx, |this, cx| {
+                            if this.selected_generator != index {
+                                // A name picked for another generator names something else.
+                                let editor = this.name_input.read(cx).editor().clone();
+                                editor.set_text("", window, cx);
+                            }
                             this.selected_generator = index;
                             cx.notify();
                         })
@@ -120,13 +153,25 @@ impl DestroyDialog {
                 }
             })
             .collect();
+        let generator = self.generator();
+        let name = match names_source(&generator) {
+            Some(source) => combo_box(
+                &format!("destroy-name-{generator}"),
+                &self.name_input,
+                self.facts.items(source),
+                false,
+                window,
+                cx,
+            ),
+            None => settings_layout::text_input(&self.name_input).into_any_element(),
+        };
         let rows = vec![
             settings_layout::row(
                 "Generator",
                 Some("The generator that made the code.".into()),
                 settings_layout::dropdown(
                     "destroy-generator",
-                    self.generator(),
+                    generator,
                     generator_entries,
                     window,
                     cx,
@@ -139,7 +184,7 @@ impl DestroyDialog {
                      that takes none, such as authentication."
                         .into(),
                 ),
-                settings_layout::text_input(&self.name_input),
+                name,
             ),
         ];
         settings_layout::group("Destroy", rows, cx)

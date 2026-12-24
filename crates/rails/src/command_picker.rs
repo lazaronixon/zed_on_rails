@@ -119,8 +119,6 @@ enum ChoiceRun {
     OpenKamalAccessoryExec(String),
     /// Opens this address in the browser.
     OpenUrl(String),
-    /// Typed text that can't run; its detail says why.
-    Unavailable,
     /// Opens this gem's installed source in a new window.
     OpenGem(String),
     /// Opens the form for this generator, built from its `--help`.
@@ -1175,7 +1173,7 @@ pub(crate) fn toggle_generate_picker(
         workspace,
         window,
         cx,
-        |workspace, generators, window, cx| {
+        |workspace, generators, _, window, cx| {
             let choices = generators
                 .into_iter()
                 .map(|generator| CommandChoice {
@@ -1200,14 +1198,14 @@ pub(crate) fn toggle_destroy_dialog(
         workspace,
         window,
         cx,
-        |workspace, generators, window, cx| {
+        |workspace, generators, project_root, window, cx| {
             let workspace_handle = cx.weak_entity();
             let generators = generators
                 .into_iter()
                 .map(|generator| generator.name)
                 .collect();
             workspace.toggle_modal(window, cx, |window, cx| {
-                DestroyDialog::new(workspace_handle, generators, window, cx)
+                DestroyDialog::new(workspace_handle, generators, project_root, window, cx)
             });
         },
     );
@@ -1219,14 +1217,20 @@ fn with_generators(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
-    open: impl FnOnce(&mut Workspace, Vec<Generator>, &mut Window, &mut Context<Workspace>) + 'static,
+    open: impl FnOnce(&mut Workspace, Vec<Generator>, PathBuf, &mut Window, &mut Context<Workspace>)
+    + 'static,
 ) {
     with_rails_project_root(
         workspace,
         window,
         cx,
         move |workspace, project_root, window, cx| {
-            let output = rails_output(workspace, project_root, vec!["generate".to_string()], cx);
+            let output = rails_output(
+                workspace,
+                project_root.clone(),
+                vec!["generate".to_string()],
+                cx,
+            );
             cx.spawn_in(window, async move |workspace, cx| {
                 let output = output.await;
                 workspace
@@ -1245,7 +1249,7 @@ fn with_generators(
                             );
                             return;
                         }
-                        open(workspace, generators, window, cx);
+                        open(workspace, generators, project_root, window, cx);
                     })
                     .log_err();
             })
@@ -1262,26 +1266,36 @@ fn toggle_generator_form(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let workspace_handle = cx.weak_entity();
-    match generator.as_str() {
-        "controller" => {
-            workspace.toggle_modal(window, cx, |window, cx| {
-                ControllerGeneratorDialog::new(workspace_handle, window, cx)
-            });
-            return;
-        }
-        "migration" => {
-            workspace.toggle_modal(window, cx, |window, cx| {
-                MigrationGeneratorDialog::new(workspace_handle, window, cx)
-            });
-            return;
-        }
-        _ => {}
-    }
-    if let Some(model_generator) = ModelGenerator::from_name(&generator) {
-        workspace.toggle_modal(window, cx, |window, cx| {
-            ModelGeneratorDialog::new(model_generator, workspace_handle, window, cx)
-        });
+    let model_generator = ModelGenerator::from_name(&generator);
+    if matches!(generator.as_str(), "controller" | "migration") || model_generator.is_some() {
+        with_rails_project_root(
+            workspace,
+            window,
+            cx,
+            move |workspace, project_root, window, cx| {
+                let workspace_handle = cx.weak_entity();
+                match (generator.as_str(), model_generator) {
+                    ("controller", _) => workspace.toggle_modal(window, cx, |window, cx| {
+                        ControllerGeneratorDialog::new(workspace_handle, project_root, window, cx)
+                    }),
+                    ("migration", _) => workspace.toggle_modal(window, cx, |window, cx| {
+                        MigrationGeneratorDialog::new(workspace_handle, project_root, window, cx)
+                    }),
+                    (_, Some(model_generator)) => {
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            ModelGeneratorDialog::new(
+                                model_generator,
+                                workspace_handle,
+                                project_root,
+                                window,
+                                cx,
+                            )
+                        })
+                    }
+                    _ => {}
+                }
+            },
+        );
         return;
     }
     with_rails_project_root(
@@ -1479,24 +1493,18 @@ pub(crate) fn toggle_kamal_accessory_picker(
 pub(crate) enum RailsInput {
     /// The path or URL of a template for `rails app:template`.
     AppTemplate,
-    /// The path and options for `rails plugin new`.
-    PluginNew,
 }
 
 impl RailsInput {
     fn placeholder(&self) -> &'static str {
         match self {
             Self::AppTemplate => "Type the path or URL of the template…",
-            Self::PluginNew => {
-                "Type a path inside the project and options, as in engines/billing --mountable…"
-            }
         }
     }
 
     fn detail(&self) -> String {
         match self {
             Self::AppTemplate => "rails app:template".to_string(),
-            Self::PluginNew => "rails plugin new".to_string(),
         }
     }
 
@@ -1504,36 +1512,7 @@ impl RailsInput {
         let text = text.trim();
         match self {
             Self::AppTemplate => vec!["app:template".to_string(), format!("LOCATION={text}")],
-            Self::PluginNew => {
-                let mut arguments = vec!["plugin".to_string(), "new".to_string()];
-                arguments.extend(
-                    shlex::split(text)
-                        .unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect()),
-                );
-                arguments
-            }
         }
-    }
-
-    /// Why `text` can't run, if it can't.
-    fn rejection(&self, text: &str) -> Option<&'static str> {
-        match self {
-            Self::PluginNew => {
-                let path = self.arguments(text).into_iter().nth(2);
-                match path {
-                    Some(path) if is_path_inside_project(&path) => None,
-                    _ => Some("Type a path inside the project first, as in engines/billing"),
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn choice_run(&self, text: &str) -> ChoiceRun {
-        if self.rejection(text).is_some() {
-            return ChoiceRun::Unavailable;
-        }
-        ChoiceRun::RailsCommand(self.arguments(text))
     }
 }
 
@@ -1552,11 +1531,8 @@ pub(crate) fn toggle_rails_input_picker(
             Vec::new(),
             Some(Box::new(move |text: &str| CommandChoice {
                 label: text.to_string(),
-                detail: input
-                    .rejection(text)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| input.detail()),
-                run: input.choice_run(text),
+                detail: input.detail(),
+                run: ChoiceRun::RailsCommand(input.arguments(text)),
             })),
             workspace_handle,
             window,
@@ -1567,7 +1543,7 @@ pub(crate) fn toggle_rails_input_picker(
 
 /// Whether a relative path stays inside the folder it's relative to, without
 /// being that folder itself.
-fn is_path_inside_project(path: &str) -> bool {
+pub(crate) fn is_path_inside_project(path: &str) -> bool {
     use std::path::Component;
 
     if path.starts_with('-') || path.starts_with('~') {
@@ -1734,8 +1710,6 @@ pub(crate) enum KamalInput {
     ServerExec,
     /// The message for `kamal lock acquire`.
     LockMessage,
-    /// The arguments for `kamal secrets fetch`.
-    SecretsFetch,
     /// The arguments for `kamal secrets extract`.
     SecretsExtract,
 }
@@ -1745,9 +1719,6 @@ impl KamalInput {
         match self {
             Self::ServerExec => "Type a command to run on the servers…",
             Self::LockMessage => "Type why the deploys are locked…",
-            Self::SecretsFetch => {
-                "Type the options and secrets, as in --adapter 1password --account me KEY…"
-            }
             Self::SecretsExtract => "Type the secret's name and the fetched JSON…",
         }
     }
@@ -1756,7 +1727,6 @@ impl KamalInput {
         match self {
             Self::ServerExec => "kamal server exec",
             Self::LockMessage => "kamal lock acquire",
-            Self::SecretsFetch => "kamal secrets fetch",
             Self::SecretsExtract => "kamal secrets extract",
         }
     }
@@ -1772,10 +1742,9 @@ impl KamalInput {
             Self::LockMessage => {
                 vec!["lock".into(), "acquire".into(), format!("--message={text}")]
             }
-            Self::SecretsFetch => vec!["secrets".into(), "fetch".into()],
             Self::SecretsExtract => vec!["secrets".into(), "extract".into()],
         };
-        if matches!(self, Self::SecretsFetch | Self::SecretsExtract) {
+        if self == Self::SecretsExtract {
             arguments.extend(split());
         }
         arguments
@@ -1787,14 +1756,6 @@ impl KamalInput {
 pub(crate) enum BundleInput {
     /// A command for `bundle exec`, run with the bundle's gems.
     Exec,
-    /// A setting's name and value for `bundle config set --local`.
-    ConfigSet,
-    /// A setting's name for `bundle config unset --local`.
-    ConfigUnset,
-    /// A platform for `bundle lock --add-platform`.
-    LockAddPlatform,
-    /// A platform for `bundle lock --remove-platform`.
-    LockRemovePlatform,
     /// A plugin's name and options for `bundle plugin install`.
     PluginInstall,
     /// A plugin's name for `bundle plugin uninstall`.
@@ -1805,10 +1766,6 @@ impl BundleInput {
     fn placeholder(self) -> &'static str {
         match self {
             Self::Exec => "Type a command to run with the bundle, as in rubocop -a…",
-            Self::ConfigSet => "Type the setting and its value, as in jobs 4…",
-            Self::ConfigUnset => "Type the setting to remove, as in jobs…",
-            Self::LockAddPlatform => "Type the platform to add, as in x86_64-linux…",
-            Self::LockRemovePlatform => "Type the platform to remove, as in x86_64-linux…",
             Self::PluginInstall => "Type the plugin's name and options…",
             Self::PluginUninstall => "Type the plugin's name…",
         }
@@ -1817,10 +1774,6 @@ impl BundleInput {
     fn detail(self) -> &'static str {
         match self {
             Self::Exec => "bundle exec",
-            Self::ConfigSet => "bundle config set --local",
-            Self::ConfigUnset => "bundle config unset --local",
-            Self::LockAddPlatform => "bundle lock --add-platform",
-            Self::LockRemovePlatform => "bundle lock --remove-platform",
             Self::PluginInstall => "bundle plugin install",
             Self::PluginUninstall => "bundle plugin uninstall",
         }
@@ -1830,10 +1783,6 @@ impl BundleInput {
         let text = text.trim();
         let mut arguments: Vec<String> = match self {
             Self::Exec => vec!["exec".into()],
-            Self::ConfigSet => vec!["config".into(), "set".into(), "--local".into()],
-            Self::ConfigUnset => vec!["config".into(), "unset".into(), "--local".into()],
-            Self::LockAddPlatform => vec!["lock".into(), "--add-platform".into()],
-            Self::LockRemovePlatform => vec!["lock".into(), "--remove-platform".into()],
             Self::PluginInstall => vec!["plugin".into(), "install".into()],
             Self::PluginUninstall => vec!["plugin".into(), "uninstall".into()],
         };
@@ -1867,6 +1816,190 @@ pub(crate) fn toggle_bundle_input_picker(
             cx,
         )
     });
+}
+
+/// The settings a `.bundle/config` holds, by the name `bundle config` takes,
+/// with their values.
+fn parse_bundle_settings(config: &str) -> Vec<(String, String)> {
+    config
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            let name = key.trim().strip_prefix("BUNDLE_")?;
+            let value = value.trim().trim_matches(['"', '\'']).to_string();
+            Some((name.to_lowercase().replace("__", "."), value))
+        })
+        .collect()
+}
+
+/// The platforms listed under `PLATFORMS` in a `Gemfile.lock`.
+fn parse_lockfile_platforms(lockfile: &str) -> Vec<String> {
+    let mut platforms = Vec::new();
+    let mut in_platforms = false;
+    for line in lockfile.lines() {
+        if !line.starts_with(' ') {
+            in_platforms = line.trim() == "PLATFORMS";
+            continue;
+        }
+        if in_platforms && let Some(platform) = line.split_whitespace().next() {
+            platforms.push(platform.to_string());
+        }
+    }
+    platforms
+}
+
+/// Platforms apps commonly deploy to or develop on, offered to add to the lockfile.
+const COMMON_PLATFORMS: &[&str] = &[
+    "x86_64-linux",
+    "aarch64-linux",
+    "x86_64-linux-musl",
+    "aarch64-linux-musl",
+    "arm64-darwin",
+    "x86_64-darwin",
+    "ruby",
+];
+
+/// Picks one of this project's Bundler settings, or takes a typed name, and
+/// removes it with `bundle config unset --local`.
+pub(crate) fn toggle_bundle_config_unset_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let arguments = |setting: &str| {
+        vec![
+            "config".to_string(),
+            "unset".to_string(),
+            "--local".to_string(),
+            setting.trim().to_string(),
+        ]
+    };
+    with_project_file(
+        workspace,
+        ".bundle/config",
+        window,
+        cx,
+        move |config| {
+            parse_bundle_settings(&config)
+                .into_iter()
+                .map(|(setting, value)| CommandChoice {
+                    run: ChoiceRun::BundleCommand(arguments(&setting)),
+                    label: setting,
+                    detail: value,
+                })
+                .collect()
+        },
+        "Pick a setting to remove, or type its name… (bundle config unset --local)",
+        move |setting| CommandChoice {
+            label: setting.to_string(),
+            detail: "bundle config unset --local".to_string(),
+            run: ChoiceRun::BundleCommand(arguments(setting)),
+        },
+    );
+}
+
+/// Picks a platform, or takes a typed one, and adds it to the lockfile with
+/// `bundle lock --add-platform`, or removes one the lockfile has with
+/// `--remove-platform`.
+pub(crate) fn toggle_bundle_lock_platform_picker(
+    workspace: &mut Workspace,
+    add: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let flag = if add {
+        "--add-platform"
+    } else {
+        "--remove-platform"
+    };
+    let arguments = move |platform: &str| {
+        vec![
+            "lock".to_string(),
+            flag.to_string(),
+            platform.trim().to_string(),
+        ]
+    };
+    let placeholder = if add {
+        "Pick a platform to add, or type one… (bundle lock --add-platform)"
+    } else {
+        "Pick a platform to remove… (bundle lock --remove-platform)"
+    };
+    with_project_file(
+        workspace,
+        "Gemfile.lock",
+        window,
+        cx,
+        move |lockfile| {
+            let listed = parse_lockfile_platforms(&lockfile);
+            let platforms = if add {
+                COMMON_PLATFORMS
+                    .iter()
+                    .map(|platform| platform.to_string())
+                    .filter(|platform| !listed.contains(platform))
+                    .collect()
+            } else {
+                listed
+            };
+            platforms
+                .into_iter()
+                .map(|platform| CommandChoice {
+                    run: ChoiceRun::BundleCommand(arguments(&platform)),
+                    label: platform,
+                    detail: format!("bundle lock {flag}"),
+                })
+                .collect()
+        },
+        placeholder,
+        move |platform| CommandChoice {
+            label: platform.to_string(),
+            detail: format!("bundle lock {flag}"),
+            run: ChoiceRun::BundleCommand(arguments(platform)),
+        },
+    );
+}
+
+/// Reads `relative_path` in the project, empty when it's missing, and opens a
+/// picker over the choices `choices` makes of it that also takes typed text.
+fn with_project_file(
+    workspace: &mut Workspace,
+    relative_path: &'static str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    choices: impl FnOnce(String) -> Vec<CommandChoice> + 'static,
+    placeholder: &'static str,
+    typed: impl Fn(&str) -> CommandChoice + 'static,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let text = fs
+                    .load(&project_root.join(relative_path))
+                    .await
+                    .unwrap_or_default();
+                let choices = choices(text);
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let workspace_handle = cx.weak_entity();
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            CommandPicker::new(
+                                placeholder,
+                                choices,
+                                Some(Box::new(typed)),
+                                workspace_handle,
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
 }
 
 /// Picks a gem in the bundle and prints where it is installed.
@@ -2386,7 +2519,6 @@ impl PickerDelegate for CommandPickerDelegate {
                         .log_err();
                 });
             }
-            ChoiceRun::Unavailable => {}
             ChoiceRun::OpenUrl(url) => {
                 let url = url.clone();
                 self.dismissed(window, cx);
@@ -2534,34 +2666,20 @@ DEPENDENCIES
             RailsInput::AppTemplate.arguments("template.rb"),
             vec!["app:template", "LOCATION=template.rb"]
         );
-        assert_eq!(
-            RailsInput::PluginNew.arguments("engines/billing --mountable"),
-            vec!["plugin", "new", "engines/billing", "--mountable"]
-        );
-        assert_eq!(
-            RailsInput::PluginNew.rejection("engines/billing --mountable"),
-            None
-        );
-        assert_eq!(
-            RailsInput::PluginNew.rejection("./engines/../billing"),
-            None
-        );
+        assert!(is_path_inside_project("engines/billing"));
+        assert!(is_path_inside_project("./engines/../billing"));
         for outside in [
             "../billing",
             "/tmp/billing",
             "~/billing",
             "engines/../../billing",
             ".",
-            "--mountable engines/billing",
+            "--mountable",
         ] {
             assert!(
-                RailsInput::PluginNew.rejection(outside).is_some(),
+                !is_path_inside_project(outside),
                 "{outside} should be refused"
             );
-            assert!(matches!(
-                RailsInput::PluginNew.choice_run(outside),
-                ChoiceRun::Unavailable
-            ));
         }
         assert!(is_encrypted_file("config/payments.yml.enc"));
         assert!(!is_encrypted_file("config/credentials.yml.enc"));
@@ -2576,20 +2694,30 @@ DEPENDENCIES
             vec!["exec", "rubocop", "-a"]
         );
         assert_eq!(
-            BundleInput::ConfigSet.arguments("jobs 4"),
-            vec!["config", "set", "--local", "jobs", "4"]
-        );
-        assert_eq!(
-            BundleInput::LockAddPlatform.arguments("x86_64-linux"),
-            vec!["lock", "--add-platform", "x86_64-linux"]
-        );
-        assert_eq!(
-            BundleInput::ConfigUnset.arguments("jobs"),
-            vec!["config", "unset", "--local", "jobs"]
-        );
-        assert_eq!(
             BundleInput::PluginUninstall.arguments("bundler-graph"),
             vec!["plugin", "uninstall", "bundler-graph"]
+        );
+    }
+
+    #[test]
+    fn test_bundle_settings_and_platforms() {
+        assert_eq!(
+            parse_bundle_settings(
+                "---\nBUNDLE_JOBS: \"4\"\nBUNDLE_WITHOUT: \"development:test\"\nBUNDLE_BUILD__PG: \"--with-pg-config=/opt/pg\"\n"
+            ),
+            vec![
+                ("jobs".to_string(), "4".to_string()),
+                ("without".to_string(), "development:test".to_string()),
+                (
+                    "build.pg".to_string(),
+                    "--with-pg-config=/opt/pg".to_string()
+                ),
+            ]
+        );
+        let lockfile = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.0)\n\nPLATFORMS\n  arm64-darwin-24\n  x86_64-linux\n\nDEPENDENCIES\n  rake\n";
+        assert_eq!(
+            parse_lockfile_platforms(lockfile),
+            vec!["arm64-darwin-24", "x86_64-linux"]
         );
     }
 
@@ -2604,16 +2732,8 @@ DEPENDENCIES
             vec!["lock", "acquire", "--message=Database migration"]
         );
         assert_eq!(
-            KamalInput::SecretsFetch.arguments("--adapter 1password --from \"My Vault\" KEY"),
-            vec![
-                "secrets",
-                "fetch",
-                "--adapter",
-                "1password",
-                "--from",
-                "My Vault",
-                "KEY"
-            ]
+            KamalInput::SecretsExtract.arguments("KEY '{\"KEY\": \"value\"}'"),
+            vec!["secrets", "extract", "KEY", "{\"KEY\": \"value\"}"]
         );
     }
 

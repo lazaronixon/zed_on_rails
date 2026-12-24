@@ -1,6 +1,8 @@
+use std::path::PathBuf;
+
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -8,6 +10,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::combo_box,
+    project_facts::{ProjectFacts, RESOURCE_ACTIONS, Source},
     run_rails_command,
     settings_layout::{self, ScrollingContent},
 };
@@ -92,18 +96,27 @@ pub(crate) struct ControllerGeneratorDialog {
     pretend: bool,
     force: bool,
     error: Option<SharedString>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl ControllerGeneratorDialog {
     pub(crate) fn new(
         workspace: WeakEntity<Workspace>,
+        project_root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let load_facts =
+            ProjectFacts::load_root_into(project_root, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            });
         let mut input =
             |placeholder: &str| cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0));
         let defaults = ControllerGeneratorOptions::default();
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: load_facts,
             workspace,
             name_input: input("admin/dashboard"),
             actions_input: input("index show"),
@@ -160,7 +173,11 @@ impl ControllerGeneratorDialog {
             .log_err();
     }
 
-    fn render_controller_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn render_controller_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let rows = vec![
             settings_layout::row(
                 "Name",
@@ -169,13 +186,27 @@ impl ControllerGeneratorDialog {
             ),
             settings_layout::row(
                 "Actions",
-                Some("Each action gets a method, a view and a route.".into()),
-                settings_layout::text_input(&self.actions_input),
+                Some("Each action gets a method, a view and a route. Type one of your own to add it.".into()),
+                combo_box(
+                    "controller-actions",
+                    &self.actions_input,
+                    RESOURCE_ACTIONS.iter().map(|action| action.to_string()).collect(),
+                    true,
+                    window,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Parent class",
-                Some("The class the controller inherits from.".into()),
-                settings_layout::text_input(&self.parent_input),
+                Some("The class the controller inherits from. Leave empty for ApplicationController.".into()),
+                combo_box(
+                    "controller-parent",
+                    &self.parent_input,
+                    self.facts.items(Source::ControllerClasses),
+                    false,
+                    window,
+                    cx,
+                ),
             ),
         ];
         settings_layout::group("Controller", rows, cx)
@@ -249,9 +280,9 @@ impl Focusable for ControllerGeneratorDialog {
 }
 
 impl Render for ControllerGeneratorDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error = self.error.clone();
-        let mut items = self.render_controller_section(cx);
+        let mut items = self.render_controller_section(window, cx);
         items.extend(self.render_generate_section(cx));
         items.extend(self.render_run_section(cx));
         let items = self.content.render(items, cx);
