@@ -25,6 +25,7 @@ mod options_dialog;
 mod project_facts;
 mod rich_text_dialog;
 mod routes_dialog;
+mod routes_editor;
 mod scope_dialog;
 mod secure_password_dialog;
 mod secure_token_dialog;
@@ -61,8 +62,8 @@ use routes_dialog::RoutesDialog;
 pub use routes_dialog::RoutesOptions;
 
 /// What the Rails project in the active window has installed, so the Run menu
-/// leaves out the commands it can't run. `None` outside a Rails project and
-/// before one is read, when every command shows.
+/// disables the commands it can't run. `None` outside a Rails project and
+/// before one is read, when every command is enabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectTools(Option<InstalledTools>);
 
@@ -134,9 +135,9 @@ fn required_gem(action: &str) -> Option<&'static str> {
     Some(gem)
 }
 
-/// Leaves out of `menus` the Rails and Kamal commands the active project
-/// can't run, then the submenus and separators that leaves empty.
-pub fn hide_unavailable_commands(menus: &mut [Menu], cx: &App) {
+/// Disables in `menus` the Rails and Kamal commands the active project can't
+/// run, and the submenus with none it can.
+pub fn disable_unavailable_commands(menus: &mut [Menu], cx: &App) {
     let Some(tools) = cx
         .try_global::<ProjectTools>()
         .and_then(|tools| tools.0.as_ref())
@@ -144,37 +145,35 @@ pub fn hide_unavailable_commands(menus: &mut [Menu], cx: &App) {
         return;
     };
     for menu in menus {
-        hide_unavailable_items(&mut menu.items, tools);
+        disable_unavailable_items(&mut menu.items, tools);
     }
 }
 
-fn hide_unavailable_items(items: &mut Vec<MenuItem>, tools: &InstalledTools) {
-    let count = items.len();
-    items.retain_mut(|item| match item {
-        MenuItem::Action { action, .. } => tools.allows(action.name()),
-        MenuItem::Submenu(menu) => {
-            hide_unavailable_items(&mut menu.items, tools);
-            menu.items
-                .iter()
-                .any(|item| !matches!(item, MenuItem::Separator))
+/// Disables the items of `items` that can't run, and returns whether any
+/// item still can.
+fn disable_unavailable_items(items: &mut [MenuItem], tools: &InstalledTools) -> bool {
+    let mut any_enabled = false;
+    for item in items {
+        match item {
+            MenuItem::Action {
+                action, disabled, ..
+            } => {
+                if !tools.allows(action.name()) {
+                    *disabled = true;
+                }
+                any_enabled |= !*disabled;
+            }
+            MenuItem::Submenu(menu) => {
+                if !disable_unavailable_items(&mut menu.items, tools) {
+                    menu.disabled = true;
+                }
+                any_enabled |= !menu.disabled;
+            }
+            MenuItem::SystemMenu(_) => any_enabled = true,
+            MenuItem::Separator => {}
         }
-        _ => true,
-    });
-    if items.len() == count {
-        return;
     }
-    let mut follows_separator = true;
-    items.retain(|item| {
-        let is_separator = matches!(item, MenuItem::Separator);
-        let keep = !(is_separator && follows_separator);
-        if keep {
-            follows_separator = is_separator;
-        }
-        keep
-    });
-    if matches!(items.last(), Some(MenuItem::Separator)) {
-        items.pop();
-    }
+    any_enabled
 }
 
 /// Keeps `ProjectTools` on the project in the active window: read when the
@@ -786,6 +785,7 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
     }
 
     register!(Destroy, command_picker::toggle_destroy_dialog);
+    register!(RoutesEditor, routes_editor::open);
     register!(TestAll, run(&["test:all"]));
     register!(TestSystem, run(&["test:system"]));
     register!(TestDatabase, run(&["test:db"]));
@@ -1686,7 +1686,13 @@ mod tests {
             .iter()
             .map(|item| match item {
                 MenuItem::Separator => "-".to_string(),
+                MenuItem::Action {
+                    name,
+                    disabled: true,
+                    ..
+                } => format!("{name} (disabled)"),
                 MenuItem::Action { name, .. } => name.to_string(),
+                MenuItem::Submenu(menu) if menu.disabled => format!("{} > (disabled)", menu.name),
                 MenuItem::Submenu(menu) => format!("{} >", menu.name),
                 MenuItem::SystemMenu(_) => "system".to_string(),
             })
@@ -1728,7 +1734,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hide_unavailable_items() {
+    fn test_disable_unavailable_items() {
         let tools = InstalledTools {
             gems: ["rails", "tailwindcss-rails"]
                 .map(str::to_string)
@@ -1755,15 +1761,27 @@ mod tests {
             MenuItem::separator(),
             MenuItem::action("Bundle Install", zed_actions::bundle::Install),
         ];
-        hide_unavailable_items(&mut items, &tools);
+        disable_unavailable_items(&mut items, &tools);
         assert_eq!(
             action_names(&items),
-            ["Migrate", "-", "Tailwind >", "-", "Bundle Install"]
+            [
+                "Migrate",
+                "-",
+                "Solid Queue > (disabled)",
+                "-",
+                "Tailwind >",
+                "Kamal > (disabled)",
+                "-",
+                "Bundle Install"
+            ]
         );
-        let MenuItem::Submenu(tailwind) = &items[2] else {
+        let MenuItem::Submenu(tailwind) = &items[4] else {
             panic!("expected the Tailwind submenu");
         };
-        assert_eq!(action_names(&tailwind.items), ["Build"]);
+        assert_eq!(
+            action_names(&tailwind.items),
+            ["Build", "-", "Dart Sass (disabled)"]
+        );
 
         let with_kamal = InstalledTools {
             gems: BTreeSet::new(),

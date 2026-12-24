@@ -56,6 +56,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action("Diagnostics", diagnostics::Deploy),
         MenuItem::separator(),
+        MenuItem::action("Routes Editor", zed_actions::rails::RoutesEditor),
+        MenuItem::separator(),
     ]);
 
     if ReleaseChannel::try_global(cx) == Some(ReleaseChannel::Dev) {
@@ -818,6 +820,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             ],
         },
     ];
-    rails::hide_unavailable_commands(&mut menus, cx);
+    rails::disable_unavailable_commands(&mut menus, cx);
     menus
 }

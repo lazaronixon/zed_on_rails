@@ -220,7 +220,7 @@ fn buffer_has_class(
     has_class
 }
 
-fn ruby_lsp_server(
+pub(crate) fn ruby_lsp_server(
     project: &Entity<Project>,
     buffer: &Entity<Buffer>,
     cx: &mut App,

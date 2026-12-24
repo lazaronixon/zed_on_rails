@@ -33,6 +33,9 @@ pub(crate) struct OptionField {
     /// For a text field drawn as a select: where its items come from, whether
     /// it holds several of them, and the kind of select.
     suggestions: Option<(Source, bool, SelectKind)>,
+    /// The value the field starts with, such as the one a route being edited
+    /// already has.
+    initial: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +109,7 @@ impl OptionField {
             kind,
             shown_when: None,
             suggestions: None,
+            initial: None,
         }
     }
 
@@ -219,6 +223,13 @@ impl OptionField {
             description,
             choices,
         })
+    }
+
+    /// Starts this field with `value`: the text of a text field, the choice
+    /// of a choice field, or the items of a picks field, separated by spaces.
+    pub(crate) fn initial(mut self, value: impl Into<String>) -> Self {
+        self.initial = Some(value.into());
+        self
     }
 
     /// Shows this field only while the choice field `key` has one of
@@ -384,6 +395,10 @@ pub(crate) enum DialogCommand {
 
 type BuildCommand = Rc<dyn Fn(&OptionValues) -> Result<DialogCommand, &'static str>>;
 
+/// Takes the code a dialog builds, for a dialog that writes it somewhere other
+/// than an editor's cursor.
+pub(crate) type InsertHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
 pub(crate) struct OptionsSpec {
     pub(crate) id: &'static str,
     pub(crate) title: SharedString,
@@ -396,6 +411,8 @@ pub(crate) struct OptionsSpec {
 pub(crate) struct OptionsDialog {
     workspace: WeakEntity<Workspace>,
     editor: Option<WeakEntity<Editor>>,
+    /// Where the code goes instead of `editor`'s cursor.
+    insert_with: Option<InsertHandler>,
     documentation: Option<String>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
@@ -430,7 +447,11 @@ impl OptionsDialog {
             .iter()
             .map(|field| match &field.kind {
                 FieldKind::Text { placeholder, .. } => {
-                    Some(cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0)))
+                    let input = cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0));
+                    if let Some(initial) = &field.initial {
+                        input.update(cx, |input, cx| input.set_text(initial, window, cx));
+                    }
+                    Some(input)
                 }
                 FieldKind::Duration { placeholder, .. } => {
                     let (number, _) = duration_placeholder(placeholder);
@@ -447,12 +468,25 @@ impl OptionsDialog {
         let selections = spec
             .fields
             .iter()
-            .map(|field| match &field.kind {
-                FieldKind::Duration { placeholder, .. } => duration_placeholder(placeholder).1,
+            .map(|field| match (&field.kind, &field.initial) {
+                (FieldKind::Duration { placeholder, .. }, _) => duration_placeholder(placeholder).1,
+                (FieldKind::Choice { choices, .. }, Some(initial)) => choices
+                    .iter()
+                    .position(|choice| choice == initial)
+                    .unwrap_or(0),
                 _ => 0,
             })
             .collect();
-        let picked = vec![Vec::new(); spec.fields.len()];
+        let picked = spec
+            .fields
+            .iter()
+            .map(|field| match (&field.kind, &field.initial) {
+                (FieldKind::Picks { .. }, Some(initial)) => {
+                    initial.split_whitespace().map(str::to_string).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
         let load_facts = match (&editor, project_root.clone()) {
             (Some(editor), _) => {
                 ProjectFacts::load_into(editor, cx, |this: &mut Self, facts| this.facts = facts)
@@ -491,6 +525,7 @@ impl OptionsDialog {
         Self {
             workspace,
             editor,
+            insert_with: None,
             documentation,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -832,7 +867,9 @@ impl OptionsDialog {
         };
         cx.emit(DismissEvent);
         if let DialogCommand::Insert(code) = command {
-            if let Some(editor) = &self.editor {
+            if let Some(insert) = &self.insert_with {
+                insert(code, window, cx);
+            } else if let Some(editor) = &self.editor {
                 insert_code(editor, &code, Some(&self.facts), window, cx);
             }
             return;
@@ -951,7 +988,7 @@ impl OptionsDialog {
         command: &Result<DialogCommand, &'static str>,
         cx: &App,
     ) -> Vec<AnyElement> {
-        if self.editor.is_some() {
+        if self.editor.is_some() || self.insert_with.is_some() {
             return match command {
                 Ok(DialogCommand::Insert(code)) => {
                     settings_layout::with_code_preview(items, Ok::<_, &str>(code.clone()), cx)
@@ -1788,6 +1825,40 @@ pub(crate) fn open_insert(
             window,
             cx,
         )
+    });
+}
+
+/// Opens the dialog `spec` builds for code that `insert` writes, or hands the
+/// code over right away when the dialog has nothing to ask.
+pub(crate) fn open_insert_with(
+    workspace: &mut Workspace,
+    spec: OptionsSpec,
+    documentation: String,
+    insert: InsertHandler,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if spec.fields.is_empty() {
+        match (spec.build)(&OptionValues::default()) {
+            Ok(DialogCommand::Insert(code)) => insert(code, window, cx),
+            Ok(_) => {}
+            Err(error) => workspace.show_error(error.to_string(), cx),
+        }
+        return;
+    }
+    let workspace_handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        let mut dialog = OptionsDialog::new(
+            workspace_handle,
+            None,
+            None,
+            Some(documentation),
+            spec,
+            window,
+            cx,
+        );
+        dialog.insert_with = Some(insert);
+        dialog
     });
 }
 
