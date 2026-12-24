@@ -57,6 +57,7 @@
   {
     "context": "Editor",
     "bindings": {
+      "ctrl-alt-n": "rails::InsertCode",
       "escape": "editor::Cancel",
       "shift-backspace": "editor::Backspace",
       "backspace": "editor::Backspace",
@@ -635,6 +636,8 @@
   {
     "context": "Workspace",
     "bindings": {
+      "ctrl-f5": "rails::Server",
+      "ctrl-f9": "rails::RunAllTests",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's

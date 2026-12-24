@@ -139,8 +139,8 @@ Suppose you're working with Ruby. The default configuration is:
   "languages": {
     "Ruby": {
       "language_servers": [
-        "solargraph",
-        "!ruby-lsp",
+        "ruby-lsp",
+        "!solargraph",
         "!rubocop",
         "!sorbet",
         "!steep",

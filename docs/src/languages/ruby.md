@@ -67,37 +67,35 @@ You can skip step 1 and force using the system executable by setting `use_bundle
 }
 ```
 
-### Using `solargraph`
-
-`solargraph` is enabled by default in the Ruby extension.
-
 ### Using `ruby-lsp`
 
-Configure language servers in Settings ({#kb zed::OpenSettings}) under Languages > Ruby, or add to your settings file:
+`ruby-lsp` is enabled by default for Ruby files, and alongside `herb` for `*.html.erb`, `*.js.erb` and `*.yaml.erb` files. `solargraph` and `rubocop` are disabled.
+
+### Using `solargraph`
+
+To use `solargraph` instead of `ruby-lsp`, configure language servers in Settings ({#kb zed::OpenSettings}) under Languages > Ruby, or add to your settings file:
 
 ```json [settings]
 {
   "languages": {
     "Ruby": {
-      "language_servers": ["ruby-lsp", "!solargraph", "!rubocop", "..."]
+      "language_servers": ["solargraph", "!ruby-lsp", "!rubocop", "..."]
     },
-    // Enable herb and ruby-lsp for *.html.erb files
+    // Disable ruby-lsp for *.html.erb files
     "HTML+ERB": {
-      "language_servers": ["herb", "ruby-lsp", "..."]
+      "language_servers": ["herb", "!ruby-lsp", "..."]
     },
-    // Enable ruby-lsp for *.js.erb files
+    // Disable ruby-lsp for *.js.erb files
     "JS+ERB": {
-      "language_servers": ["ruby-lsp", "..."]
+      "language_servers": ["!ruby-lsp", "..."]
     },
-    // Enable ruby-lsp for *.yaml.erb files
+    // Disable ruby-lsp for *.yaml.erb files
     "YAML+ERB": {
-      "language_servers": ["ruby-lsp", "..."]
+      "language_servers": ["!ruby-lsp", "..."]
     }
   }
 }
 ```
-
-That disables `solargraph` and `rubocop` and uses `ruby-lsp`.
 
 ### Using `rubocop`
 

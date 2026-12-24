@@ -1,0 +1,931 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use fs::Fs;
+use gpui::{
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    PathPromptOptions, Render, Task, TaskExt as _, WeakEntity, Window,
+};
+use settings::{DefaultOpenBehavior, Settings as _};
+use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
+use ui_input::InputField;
+use util::ResultExt as _;
+use workspace::{ModalView, OpenMode, Workspace, WorkspaceSettings};
+
+use crate::{
+    parse_extra_arguments, run_in_terminal,
+    settings_layout::{self, DropdownEntry, ScrollingContent},
+};
+
+/// Names that `rails new` refuses to generate an application for.
+const RESERVED_APP_NAMES: &[&str] = &["application", "destroy", "plugin", "runner", "test"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Database {
+    #[default]
+    Sqlite3,
+    Postgresql,
+    Mysql,
+    Trilogy,
+}
+
+impl Database {
+    pub const ALL: [Self; 4] = [Self::Sqlite3, Self::Postgresql, Self::Mysql, Self::Trilogy];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sqlite3 => "SQLite",
+            Self::Postgresql => "PostgreSQL",
+            Self::Mysql => "MySQL",
+            Self::Trilogy => "Trilogy",
+        }
+    }
+
+    pub(crate) fn flag_value(self) -> &'static str {
+        match self {
+            Self::Sqlite3 => "sqlite3",
+            Self::Postgresql => "postgresql",
+            Self::Mysql => "mysql",
+            Self::Trilogy => "trilogy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JavaScriptBundler {
+    #[default]
+    Importmap,
+    Bun,
+    Esbuild,
+    Rollup,
+    Webpack,
+    None,
+}
+
+impl JavaScriptBundler {
+    pub const ALL: [Self; 6] = [
+        Self::Importmap,
+        Self::Bun,
+        Self::Esbuild,
+        Self::Rollup,
+        Self::Webpack,
+        Self::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Importmap => "Importmap",
+            Self::Bun => "Bun",
+            Self::Esbuild => "esbuild",
+            Self::Rollup => "Rollup",
+            Self::Webpack => "Webpack",
+            Self::None => "None",
+        }
+    }
+
+    fn flag(self) -> Option<String> {
+        match self {
+            Self::Importmap => None,
+            Self::None => Some("--skip-javascript".to_string()),
+            Self::Bun => Some("--javascript=bun".to_string()),
+            Self::Esbuild => Some("--javascript=esbuild".to_string()),
+            Self::Rollup => Some("--javascript=rollup".to_string()),
+            Self::Webpack => Some("--javascript=webpack".to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CssFramework {
+    #[default]
+    None,
+    Tailwind,
+    Bootstrap,
+    Bulma,
+    Postcss,
+    Sass,
+}
+
+impl CssFramework {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Tailwind,
+        Self::Bootstrap,
+        Self::Bulma,
+        Self::Postcss,
+        Self::Sass,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Tailwind => "Tailwind",
+            Self::Bootstrap => "Bootstrap",
+            Self::Bulma => "Bulma",
+            Self::Postcss => "PostCSS",
+            Self::Sass => "Sass",
+        }
+    }
+
+    fn flag_value(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Tailwind => Some("tailwind"),
+            Self::Bootstrap => Some("bootstrap"),
+            Self::Bulma => Some("bulma"),
+            Self::Postcss => Some("postcss"),
+            Self::Sass => Some("sass"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipOption {
+    Git,
+    Docker,
+    Kamal,
+    Thruster,
+    Ci,
+    Rubocop,
+    Brakeman,
+    Bundle,
+    Test,
+    SystemTest,
+    Solid,
+    ActionMailbox,
+    ActionText,
+    ActiveStorage,
+    ActionCable,
+    Jbuilder,
+}
+
+impl SkipOption {
+    pub const TOOLING: [Self; 8] = [
+        Self::Git,
+        Self::Docker,
+        Self::Kamal,
+        Self::Thruster,
+        Self::Ci,
+        Self::Rubocop,
+        Self::Brakeman,
+        Self::Bundle,
+    ];
+
+    pub const FRAMEWORKS: [Self; 8] = [
+        Self::Test,
+        Self::SystemTest,
+        Self::Solid,
+        Self::ActionMailbox,
+        Self::ActionText,
+        Self::ActiveStorage,
+        Self::ActionCable,
+        Self::Jbuilder,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Git => "Skip Git",
+            Self::Docker => "Skip Dockerfile",
+            Self::Kamal => "Skip Kamal",
+            Self::Thruster => "Skip Thruster",
+            Self::Ci => "Skip CI",
+            Self::Rubocop => "Skip RuboCop",
+            Self::Brakeman => "Skip Brakeman",
+            Self::Bundle => "Skip bundle install",
+            Self::Test => "Skip tests",
+            Self::SystemTest => "Skip system tests",
+            Self::Solid => "Skip Solid Cache/Queue/Cable",
+            Self::ActionMailbox => "Skip Action Mailbox",
+            Self::ActionText => "Skip Action Text",
+            Self::ActiveStorage => "Skip Active Storage",
+            Self::ActionCable => "Skip Action Cable",
+            Self::Jbuilder => "Skip Jbuilder",
+        }
+    }
+
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Git => "--skip-git",
+            Self::Docker => "--skip-docker",
+            Self::Kamal => "--skip-kamal",
+            Self::Thruster => "--skip-thruster",
+            Self::Ci => "--skip-ci",
+            Self::Rubocop => "--skip-rubocop",
+            Self::Brakeman => "--skip-brakeman",
+            Self::Bundle => "--skip-bundle",
+            Self::Test => "--skip-test",
+            Self::SystemTest => "--skip-system-test",
+            Self::Solid => "--skip-solid",
+            Self::ActionMailbox => "--skip-action-mailbox",
+            Self::ActionText => "--skip-action-text",
+            Self::ActiveStorage => "--skip-active-storage",
+            Self::ActionCable => "--skip-action-cable",
+            Self::Jbuilder => "--skip-jbuilder",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RailsNewOptions {
+    pub database: Database,
+    pub javascript: JavaScriptBundler,
+    pub css: CssFramework,
+    pub api_only: bool,
+    pub skipped: BTreeSet<SkipOption>,
+}
+
+impl RailsNewOptions {
+    /// Arguments to pass to the `rails` executable, unquoted.
+    ///
+    /// Defaults are left out so that the generated command also works with
+    /// older Rails versions that do not know about newer flags.
+    pub fn arguments(&self, app_name: &str, extra_arguments: &[String]) -> Vec<String> {
+        let mut arguments = vec!["new".to_string(), app_name.to_string()];
+
+        if self.database != Database::default() {
+            arguments.push(format!("--database={}", self.database.flag_value()));
+        }
+
+        if self.api_only {
+            arguments.push("--api".to_string());
+        } else {
+            arguments.extend(self.javascript.flag());
+            if let Some(css) = self.css.flag_value() {
+                arguments.push(format!("--css={css}"));
+            }
+        }
+
+        arguments.extend(self.skipped.iter().map(|option| option.flag().to_string()));
+        arguments.extend(extra_arguments.iter().cloned());
+        arguments
+    }
+
+    fn set_skipped(&mut self, option: SkipOption, skipped: bool) {
+        if skipped {
+            self.skipped.insert(option);
+        } else {
+            self.skipped.remove(&option);
+        }
+    }
+}
+
+pub fn validate_app_name(name: &str) -> Result<(), &'static str> {
+    let Some(first_character) = name.chars().next() else {
+        return Err("Enter a name for the application.");
+    };
+    if !first_character.is_ascii_alphabetic() {
+        return Err("The application name must start with a letter.");
+    }
+    if !name
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+        return Err("Use only letters, numbers, underscores and dashes.");
+    }
+    if RESERVED_APP_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+        return Err("This name is reserved by Rails.");
+    }
+    Ok(())
+}
+
+fn parse_location(text: &str, home_directory: &Path) -> Result<PathBuf, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Choose where to create the project.");
+    }
+    let path = if text == "~" {
+        home_directory.to_path_buf()
+    } else if let Some(relative) = text.strip_prefix("~/") {
+        home_directory.join(relative)
+    } else {
+        PathBuf::from(text)
+    };
+    if !path.is_absolute() {
+        return Err("The location must be an absolute path.");
+    }
+    Ok(path)
+}
+
+struct Destination {
+    app_name: String,
+    parent_directory: PathBuf,
+}
+
+impl Destination {
+    fn project_path(&self) -> PathBuf {
+        self.parent_directory.join(&self.app_name)
+    }
+}
+
+async fn check_destination(fs: &dyn Fs, destination: &Destination) -> Result<()> {
+    if !fs.is_dir(&destination.parent_directory).await {
+        bail!(
+            "{} is not an existing directory.",
+            destination.parent_directory.display()
+        );
+    }
+    let project_path = destination.project_path();
+    if fs.metadata(&project_path).await?.is_some() {
+        bail!("{} already exists.", project_path.display());
+    }
+    Ok(())
+}
+
+pub(crate) struct NewProjectDialog {
+    workspace: WeakEntity<Workspace>,
+    fs: Arc<dyn Fs>,
+    focus_handle: FocusHandle,
+    name_input: Entity<InputField>,
+    location_input: Entity<InputField>,
+    extra_arguments_input: Entity<InputField>,
+    options: RailsNewOptions,
+    error: Option<SharedString>,
+    pending_validation: Option<Task<()>>,
+    content: ScrollingContent,
+}
+
+impl NewProjectDialog {
+    pub(crate) fn toggle(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        if !workspace.project().read(cx).is_local() {
+            workspace.show_error(
+                "New projects can only be created in a local window.".to_string(),
+                cx,
+            );
+            return;
+        }
+        let workspace_handle = workspace.weak_handle();
+        let fs = workspace.app_state().fs.clone();
+        workspace.toggle_modal(window, cx, |window, cx| {
+            Self::new(workspace_handle, fs, window, cx)
+        });
+    }
+
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        fs: Arc<dyn Fs>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name_input = cx.new(|cx| {
+            InputField::new(window, cx, "my_app")
+                .label("Application name")
+                .tab_index(0)
+        });
+        let location_input = cx.new(|cx| {
+            let input = InputField::new(window, cx, "~/Projects")
+                .label("Location")
+                .tab_index(0);
+            input.set_text(&util::paths::home_dir().to_string_lossy(), window, cx);
+            input
+        });
+        let extra_arguments_input = cx.new(|cx| {
+            InputField::new(window, cx, "--template=https://example.com/template.rb")
+                .label("Additional arguments")
+                .tab_index(0)
+        });
+
+        Self {
+            workspace,
+            fs,
+            focus_handle: cx.focus_handle(),
+            name_input,
+            location_input,
+            extra_arguments_input,
+            options: RailsNewOptions::default(),
+            error: None,
+            pending_validation: None,
+            content: ScrollingContent::new(cx),
+        }
+    }
+
+    fn destination(&self, cx: &App) -> Result<Destination, &'static str> {
+        let app_name = self.name_input.read(cx).text(cx).trim().to_string();
+        validate_app_name(&app_name)?;
+        let parent_directory = parse_location(
+            &self.location_input.read(cx).text(cx),
+            util::paths::home_dir(),
+        )?;
+        Ok(Destination {
+            app_name,
+            parent_directory,
+        })
+    }
+
+    fn set_error(&mut self, error: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.error = Some(error.into());
+        cx.notify();
+    }
+
+    fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        self.create(window, cx);
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    /// Checks the destination on disk before continuing, because the dialog
+    /// may stay open while the file system changes underneath it.
+    fn validate_then(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_valid: impl FnOnce(&mut Self, Destination, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let destination = match self.destination(cx) {
+            Ok(destination) => destination,
+            Err(error) => {
+                self.set_error(error, cx);
+                return;
+            }
+        };
+
+        let fs = self.fs.clone();
+        self.pending_validation = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = check_destination(fs.as_ref(), &destination).await;
+            this.update_in(cx, |this, window, cx| {
+                this.pending_validation = None;
+                match result {
+                    Ok(()) => on_valid(this, destination, window, cx),
+                    Err(error) => this.set_error(error.to_string(), cx),
+                }
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_validation.is_some() {
+            return;
+        }
+        let extra_arguments =
+            match parse_extra_arguments(&self.extra_arguments_input.read(cx).text(cx)) {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    self.set_error(error, cx);
+                    return;
+                }
+            };
+
+        let options = self.options.clone();
+        let workspace = self.workspace.clone();
+        self.validate_then(window, cx, move |this, destination, window, cx| {
+            let arguments = options.arguments(&destination.app_name, &extra_arguments);
+            match run_rails_new(workspace, destination, arguments, window, cx) {
+                Ok(()) => cx.emit(DismissEvent),
+                Err(error) => this.set_error(error.to_string(), cx),
+            }
+        });
+    }
+
+    fn browse_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Location".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(mut paths) = prompt
+                .await
+                .ok()
+                .and_then(|result| result.log_err().flatten())
+            else {
+                return;
+            };
+            let Some(path) = paths.pop() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.location_input.update(cx, |input, cx| {
+                    input.set_text(&path.to_string_lossy(), window, cx);
+                });
+                this.error = None;
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_choice_row<T, const COLS: usize>(
+        &self,
+        title: &'static str,
+        description: &'static str,
+        choices: [T; COLS],
+        selected: T,
+        label: fn(T) -> &'static str,
+        apply: fn(&mut RailsNewOptions, T),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement
+    where
+        T: Copy + PartialEq + 'static,
+    {
+        let this = cx.weak_entity();
+        let entries = choices
+            .into_iter()
+            .map(|choice| {
+                let this = this.clone();
+                DropdownEntry {
+                    label: label(choice).into(),
+                    on_select: Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            apply(&mut this.options, choice);
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                }
+            })
+            .collect();
+        let dropdown = settings_layout::dropdown(
+            &format!("rails-new-{title}"),
+            label(selected),
+            entries,
+            window,
+            cx,
+        );
+        settings_layout::row(title, Some(description.into()), dropdown)
+    }
+
+    fn render_skip_option(&self, option: SkipOption, cx: &Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        settings_layout::row(
+            option.label(),
+            None,
+            Switch::new(option.flag(), self.options.skipped.contains(&option).into())
+                .tab_index(0isize)
+                .on_click(move |state, _, cx| {
+                    let skipped = *state == ToggleState::Selected;
+                    this.update(cx, |this, cx| {
+                        this.options.set_skipped(option, skipped);
+                        cx.notify();
+                    })
+                    .log_err();
+                }),
+        )
+    }
+
+    fn render_project_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let destination_hint = match self.destination(cx) {
+            Ok(destination) => format!(
+                "The project will be created in {}",
+                destination.project_path().display()
+            ),
+            Err(_) => "The project folder is named after the application.".to_string(),
+        };
+
+        vec![
+            settings_layout::section_header("Project", cx).into_any_element(),
+            self.name_input.clone().into_any_element(),
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .items_end()
+                        .child(div().flex_1().child(self.location_input.clone()))
+                        .child(
+                            Button::new("browse-location", "Browse…")
+                                .style(ButtonStyle::Outlined)
+                                .tab_index(0isize)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_location(window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    Label::new(destination_hint)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .into_any_element(),
+        ]
+    }
+
+    fn render_stack_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let this = cx.weak_entity();
+        let mut rows = vec![settings_layout::row(
+            "API only",
+            Some("A slimmed-down app for API backends, without views or assets.".into()),
+            Switch::new("api-only", self.options.api_only.into())
+                .tab_index(0isize)
+                .on_click(move |state, _, cx| {
+                    let api_only = *state == ToggleState::Selected;
+                    this.update(cx, |this, cx| {
+                        this.options.api_only = api_only;
+                        cx.notify();
+                    })
+                    .log_err();
+                }),
+        )];
+        rows.push(self.render_choice_row(
+            "Database",
+            "The database the app is configured for.",
+            Database::ALL,
+            self.options.database,
+            Database::label,
+            |options, database| options.database = database,
+            window,
+            cx,
+        ));
+        if !self.options.api_only {
+            rows.push(self.render_choice_row(
+                "JavaScript",
+                "How JavaScript is bundled.",
+                JavaScriptBundler::ALL,
+                self.options.javascript,
+                JavaScriptBundler::label,
+                |options, javascript| options.javascript = javascript,
+                window,
+                cx,
+            ));
+            rows.push(self.render_choice_row(
+                "CSS",
+                "The CSS framework or processor.",
+                CssFramework::ALL,
+                self.options.css,
+                CssFramework::label,
+                |options, css| options.css = css,
+                window,
+                cx,
+            ));
+        }
+        settings_layout::group("Stack", rows, cx)
+    }
+
+    fn render_options_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let skip_rows = |options: [SkipOption; 8]| {
+            options
+                .into_iter()
+                .map(|option| self.render_skip_option(option, cx))
+                .collect::<Vec<_>>()
+        };
+        let mut items = settings_layout::group("Tooling", skip_rows(SkipOption::TOOLING), cx);
+        items.extend(settings_layout::group(
+            "Frameworks",
+            skip_rows(SkipOption::FRAMEWORKS),
+            cx,
+        ));
+        items.push(settings_layout::section_header("Advanced", cx).into_any_element());
+        items.push(self.extra_arguments_input.clone().into_any_element());
+        items
+    }
+
+    /// The footer shows any error, so it stays in view wherever the dialog is scrolled.
+    fn render_footer(&self, cx: &Context<Self>) -> ModalFooter {
+        ModalFooter::new()
+            .start_slot::<Label>(
+                self.error
+                    .clone()
+                    .map(|error| Label::new(error).size(LabelSize::Small).color(Color::Error)),
+            )
+            .end_slot(
+                Button::new("create", "Create")
+                    .style(ButtonStyle::Subtle)
+                    .disabled(self.pending_validation.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
+            )
+    }
+}
+
+fn run_rails_new(
+    workspace: WeakEntity<Workspace>,
+    destination: Destination,
+    arguments: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let command = run_in_terminal(
+        &workspace,
+        "rails",
+        &arguments,
+        destination.parent_directory.clone(),
+        format!("rails new {}", destination.app_name),
+        window,
+        cx,
+    )?;
+
+    window
+        .spawn(cx, async move |cx| {
+            let result = command.await;
+            workspace
+                .update_in(cx, |workspace, window, cx| match result {
+                    Ok(()) => {
+                        let has_worktrees = workspace
+                            .project()
+                            .read(cx)
+                            .visible_worktrees(cx)
+                            .next()
+                            .is_some();
+                        let open_mode = if !has_worktrees {
+                            OpenMode::Activate
+                        } else {
+                            match WorkspaceSettings::get_global(cx).default_open_behavior {
+                                DefaultOpenBehavior::ExistingWindow => OpenMode::Activate,
+                                DefaultOpenBehavior::NewWindow => OpenMode::NewWindow,
+                            }
+                        };
+                        workspace
+                            .open_workspace_for_paths(
+                                open_mode,
+                                vec![destination.project_path()],
+                                window,
+                                cx,
+                            )
+                            .detach_and_log_err(cx);
+                    }
+                    Err(error) => workspace.show_error(format!("{error:#}"), cx),
+                })
+                .log_err();
+        })
+        .detach();
+
+    Ok(())
+}
+
+impl EventEmitter<DismissEvent> for NewProjectDialog {}
+
+impl ModalView for NewProjectDialog {}
+
+impl Focusable for NewProjectDialog {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.name_input.read(cx).focus_handle(cx)
+    }
+}
+
+impl Render for NewProjectDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut items = self.render_project_section(cx);
+        items.extend(self.render_stack_section(window, cx));
+        items.extend(self.render_options_section(cx));
+        let items = self.content.render(items, cx);
+        v_flex()
+            .key_context("RailsNewProjectDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
+                window.focus_next(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                    window.focus_next(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
+                window.focus_prev(cx);
+                if !this.focus_handle.contains_focused(window, cx) {
+                    this.content.end_focus_handle().focus(window, cx);
+                    window.focus_prev(cx);
+                }
+                this.content.reveal_focused(window, cx);
+            }))
+            .elevation_3(cx)
+            .w(rems(40.))
+            .max_h(rems(44.))
+            .child(
+                Modal::new("rails-new-project", Some(self.content.scroll_handle()))
+                    .header(
+                        ModalHeader::new()
+                            .headline("New Project")
+                            .description("Creates a Rails application with rails new.")
+                            .show_dismiss_button(true),
+                    )
+                    .children(items)
+                    .footer(self.render_footer(cx)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_preview;
+
+    fn arguments(options: &RailsNewOptions) -> Vec<String> {
+        options.arguments("blog", &[])
+    }
+
+    #[test]
+    fn test_default_options_produce_minimal_command() {
+        assert_eq!(arguments(&RailsNewOptions::default()), ["new", "blog"]);
+    }
+
+    #[test]
+    fn test_stack_choices_become_flags() {
+        let options = RailsNewOptions {
+            database: Database::Postgresql,
+            javascript: JavaScriptBundler::Esbuild,
+            css: CssFramework::Tailwind,
+            ..Default::default()
+        };
+        assert_eq!(
+            arguments(&options),
+            [
+                "new",
+                "blog",
+                "--database=postgresql",
+                "--javascript=esbuild",
+                "--css=tailwind"
+            ]
+        );
+
+        let options = RailsNewOptions {
+            javascript: JavaScriptBundler::None,
+            ..Default::default()
+        };
+        assert_eq!(arguments(&options), ["new", "blog", "--skip-javascript"]);
+    }
+
+    #[test]
+    fn test_api_only_ignores_frontend_choices() {
+        let options = RailsNewOptions {
+            api_only: true,
+            javascript: JavaScriptBundler::Bun,
+            css: CssFramework::Bootstrap,
+            ..Default::default()
+        };
+        assert_eq!(arguments(&options), ["new", "blog", "--api"]);
+    }
+
+    #[test]
+    fn test_skips_and_extra_arguments_are_appended() {
+        let mut options = RailsNewOptions::default();
+        options.set_skipped(SkipOption::Test, true);
+        options.set_skipped(SkipOption::Git, true);
+        options.set_skipped(SkipOption::Docker, true);
+        options.set_skipped(SkipOption::Docker, false);
+        let extra = parse_extra_arguments("--template='my template.rb' -T").unwrap();
+        assert_eq!(
+            options.arguments("blog", &extra),
+            [
+                "new",
+                "blog",
+                "--skip-git",
+                "--skip-test",
+                "--template=my template.rb",
+                "-T"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_command_preview_quotes_arguments() {
+        let arguments = vec![
+            "new".to_string(),
+            "blog".to_string(),
+            "--template=my template.rb".to_string(),
+        ];
+        assert_eq!(
+            command_preview("rails", &arguments),
+            "rails new blog '--template=my template.rb'"
+        );
+    }
+
+    #[test]
+    fn test_parse_extra_arguments_rejects_unbalanced_quotes() {
+        assert!(parse_extra_arguments("--template='oops").is_err());
+        assert_eq!(parse_extra_arguments("").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_validate_app_name() {
+        assert!(validate_app_name("blog").is_ok());
+        assert!(validate_app_name("my_app-2").is_ok());
+        assert!(validate_app_name("").is_err());
+        assert!(validate_app_name("2fast").is_err());
+        assert!(validate_app_name("my app").is_err());
+        assert!(validate_app_name("../escape").is_err());
+        assert!(validate_app_name("Test").is_err());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_parse_location() {
+        let home = Path::new("/home/rubyist");
+        assert_eq!(parse_location("~", home).unwrap(), home);
+        assert_eq!(
+            parse_location(" ~/code ", home).unwrap(),
+            Path::new("/home/rubyist/code")
+        );
+        assert_eq!(
+            parse_location("/srv/apps", home).unwrap(),
+            Path::new("/srv/apps")
+        );
+        assert!(parse_location("relative/path", home).is_err());
+        assert!(parse_location("   ", home).is_err());
+    }
+}

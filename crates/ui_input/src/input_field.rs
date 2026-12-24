@@ -117,6 +117,10 @@ impl InputField {
         self.editor().text(cx).trim().is_empty()
     }
 
+    pub fn placeholder(&self) -> &SharedString {
+        &self.placeholder
+    }
+
     pub fn editor(&self) -> &Arc<dyn ErasedEditor> {
         &self.editor
     }

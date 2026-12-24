@@ -1729,7 +1729,7 @@
   // spaces.
   "hard_tabs": false,
   // How many columns a tab should occupy.
-  "tab_size": 4,
+  "tab_size": 2,
   // Number of lines to search for modelines at the beginning and end of files.
   // Modelines contain editor directives (e.g., vim/emacs settings) that configure
   // the editor behavior for specific files.
@@ -2568,7 +2568,7 @@
       },
     },
     "HTML+ERB": {
-      "language_servers": ["herb", "!ruby-lsp", "..."],
+      "language_servers": ["herb", "ruby-lsp", "..."],
     },
     "Java": {
       "prettier": {
@@ -2593,7 +2593,7 @@
       },
     },
     "JS+ERB": {
-      "language_servers": ["!ruby-lsp", "..."],
+      "language_servers": ["ruby-lsp", "..."],
     },
     "Kotlin": {
       "format_on_save": "on",
@@ -2651,8 +2651,8 @@
     },
     "Ruby": {
       "language_servers": [
-        "solargraph",
-        "!ruby-lsp",
+        "ruby-lsp",
+        "!solargraph",
         "!rubocop",
         "!sorbet",
         "!steep",
@@ -2723,7 +2723,7 @@
       },
     },
     "YAML+ERB": {
-      "language_servers": ["!ruby-lsp", "..."],
+      "language_servers": ["ruby-lsp", "..."],
     },
     "Zig": {
       "format_on_save": "on",

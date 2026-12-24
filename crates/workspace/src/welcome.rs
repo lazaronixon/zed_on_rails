@@ -8,7 +8,7 @@ use agent_settings::AgentSettings;
 use git::Clone as GitClone;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    ParentElement, Render, Styled, Task, TaskExt, Window, actions,
+    ParentElement, Render, Styled, Subscription, Task, TaskExt, Window, actions,
 };
 use gpui::{WeakEntity, linear_color_stop, linear_gradient};
 use menu::{SelectNext, SelectPrevious};
@@ -20,6 +20,7 @@ use ui::{ButtonLike, Divider, DividerColor, KeyBinding, Vector, VectorName, prel
 use util::ResultExt;
 use zed_actions::{
     Extensions, OpenKeymap, OpenOnboarding, OpenSettings, assistant::ToggleFocus, command_palette,
+    rails::NewProject as NewRailsProject,
 };
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
@@ -132,12 +133,14 @@ impl RenderOnce for SectionButton {
 
 enum SectionVisibility {
     Always,
+    InsideProject,
 }
 
 impl SectionVisibility {
-    fn is_visible(&self) -> bool {
+    fn is_visible(&self, has_project: bool) -> bool {
         match self {
             SectionVisibility::Always => true,
+            SectionVisibility::InsideProject => has_project,
         }
     }
 }
@@ -150,8 +153,13 @@ struct SectionEntry {
 }
 
 impl SectionEntry {
-    fn render(&self, button_index: usize, focus: &FocusHandle) -> Option<impl IntoElement> {
-        self.visibility_guard.is_visible().then(|| {
+    fn render(
+        &self,
+        button_index: usize,
+        focus: &FocusHandle,
+        has_project: bool,
+    ) -> Option<impl IntoElement> {
+        self.visibility_guard.is_visible(has_project).then(|| {
             SectionButton::new(
                 self.title,
                 self.icon,
@@ -163,15 +171,21 @@ impl SectionEntry {
     }
 }
 
-const CONTENT: (Section<4>, Section<3>) = (
+const CONTENT: (Section<5>, Section<3>) = (
     Section {
         title: "Get Started",
         entries: [
             SectionEntry {
+                icon: IconName::SquarePlus,
+                title: "New Project",
+                action: &NewRailsProject,
+                visibility_guard: SectionVisibility::Always,
+            },
+            SectionEntry {
                 icon: IconName::Plus,
                 title: "New File",
                 action: &NewFile,
-                visibility_guard: SectionVisibility::Always,
+                visibility_guard: SectionVisibility::InsideProject,
             },
             SectionEntry {
                 icon: IconName::FolderOpen,
@@ -227,7 +241,12 @@ struct Section<const COLS: usize> {
 }
 
 impl<const COLS: usize> Section<COLS> {
-    fn render(self, index_offset: usize, focus: &FocusHandle) -> impl IntoElement {
+    fn render(
+        self,
+        index_offset: usize,
+        focus: &FocusHandle,
+        has_project: bool,
+    ) -> impl IntoElement {
         v_flex()
             .min_w_full()
             .child(SectionHeader::new(self.title))
@@ -235,7 +254,9 @@ impl<const COLS: usize> Section<COLS> {
                 self.entries
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, entry)| entry.render(index_offset + index, focus)),
+                    .filter_map(|(index, entry)| {
+                        entry.render(index_offset + index, focus, has_project)
+                    }),
             )
     }
 }
@@ -245,6 +266,7 @@ pub struct WelcomePage {
     focus_handle: FocusHandle,
     fallback_to_recent_projects: bool,
     recent_workspaces: Option<Vec<RecentWorkspace>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl WelcomePage {
@@ -280,11 +302,27 @@ impl WelcomePage {
             .detach();
         }
 
+        let mut subscriptions = Vec::new();
+        if let Some(project) = workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project().clone())
+        {
+            subscriptions.push(cx.subscribe(&project, |_, _, event, cx| {
+                if matches!(
+                    event,
+                    project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_)
+                ) {
+                    cx.notify();
+                }
+            }));
+        }
+
         WelcomePage {
             workspace,
             focus_handle,
             fallback_to_recent_projects,
             recent_workspaces: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -421,6 +459,15 @@ impl Render for WelcomePage {
         let mut next_tab_index = first_section_entries + second_section.entries.len();
 
         let ai_enabled = AgentSettings::get_global(cx).enabled(cx);
+        let has_project = self.workspace.upgrade().is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .is_some()
+        });
 
         let recent_projects = self
             .recent_workspaces
@@ -446,14 +493,14 @@ impl Render for WelcomePage {
                 .into_any_element()
         } else {
             second_section
-                .render(first_section_entries, &self.focus_handle)
+                .render(first_section_entries, &self.focus_handle, has_project)
                 .into_any_element()
         };
 
         let welcome_label = if self.fallback_to_recent_projects {
-            "Welcome back to Zed"
+            "Welcome back to Zed on Rails"
         } else {
-            "Welcome to Zed"
+            "Welcome to Zed on Rails"
         };
 
         h_flex()
@@ -490,7 +537,11 @@ impl Render for WelcomePage {
                                 ),
                             ),
                     )
-                    .child(first_section.render(Default::default(), &self.focus_handle))
+                    .child(first_section.render(
+                        Default::default(),
+                        &self.focus_handle,
+                        has_project,
+                    ))
                     .child(second_section)
                     .when(ai_enabled && !showing_recent_projects, |this| {
                         let agent_tab_index = next_tab_index;
