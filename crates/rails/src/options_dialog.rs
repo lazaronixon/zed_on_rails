@@ -413,6 +413,10 @@ pub(crate) struct OptionsDialog {
     editor: Option<WeakEntity<Editor>>,
     /// Where the code goes instead of `editor`'s cursor.
     insert_with: Option<InsertHandler>,
+    /// Whether the code it builds shows under the options. A dialog that
+    /// builds values for its handler rather than code shows only why it
+    /// can't save yet.
+    show_preview: bool,
     documentation: Option<String>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
@@ -526,6 +530,7 @@ impl OptionsDialog {
             workspace,
             editor,
             insert_with: None,
+            show_preview: true,
             documentation,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -988,6 +993,22 @@ impl OptionsDialog {
         command: &Result<DialogCommand, &'static str>,
         cx: &App,
     ) -> Vec<AnyElement> {
+        if !self.show_preview {
+            let mut items = items;
+            if let Err(error) = command {
+                items.push(
+                    div()
+                        .py_1()
+                        .child(
+                            Label::new(*error)
+                                .size(LabelSize::Small)
+                                .color(Color::Error),
+                        )
+                        .into_any_element(),
+                );
+            }
+            return items;
+        }
         if self.editor.is_some() || self.insert_with.is_some() {
             return match command {
                 Ok(DialogCommand::Insert(code)) => {
@@ -1838,6 +1859,31 @@ pub(crate) fn open_insert_with(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    open_handled(workspace, spec, documentation, insert, true, window, cx);
+}
+
+/// Opens the dialog `spec` builds for values that `insert` writes, without
+/// showing what it builds, which isn't code to read.
+pub(crate) fn open_without_preview(
+    workspace: &mut Workspace,
+    spec: OptionsSpec,
+    documentation: String,
+    insert: InsertHandler,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_handled(workspace, spec, documentation, insert, false, window, cx);
+}
+
+fn open_handled(
+    workspace: &mut Workspace,
+    spec: OptionsSpec,
+    documentation: String,
+    insert: InsertHandler,
+    show_preview: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     if spec.fields.is_empty() {
         match (spec.build)(&OptionValues::default()) {
             Ok(DialogCommand::Insert(code)) => insert(code, window, cx),
@@ -1858,6 +1904,7 @@ pub(crate) fn open_insert_with(
             cx,
         );
         dialog.insert_with = Some(insert);
+        dialog.show_preview = show_preview;
         dialog
     });
 }

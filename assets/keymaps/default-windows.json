@@ -1772,4 +1772,13 @@
       "delete": "database_editor::DeleteConnection",
     },
   },
+  {
+    "context": "RailsConfigEditor && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "config_editor::EditSetting",
+      "backspace": "config_editor::DeleteSetting",
+      "delete": "config_editor::DeleteSetting",
+    },
+  },
 ]
