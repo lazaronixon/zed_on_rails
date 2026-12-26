@@ -886,7 +886,7 @@ impl DatabaseEditor {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| {
-                    options_dialog::open_insert_with(
+                    options_dialog::open_without_preview(
                         workspace,
                         spec,
                         DATABASE_GUIDE.to_string(),
