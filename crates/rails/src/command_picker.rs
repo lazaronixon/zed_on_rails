@@ -48,6 +48,7 @@ use crate::{
     options_dialog,
     rich_text_dialog::RichTextDialog,
     run_bundle_command, run_kamal_command, run_mise_command, run_rails_command,
+    run_rails_command_after_confirmation,
     scope_dialog::ScopeDialog,
     secure_password_dialog::SecurePasswordDialog,
     secure_token_dialog::SecureTokenDialog,
@@ -75,8 +76,8 @@ impl MigrationDirection {
 
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Up => "Choose a migration to run (db:migrate:up)…",
-            Self::Down => "Choose a migration to revert (db:migrate:down)…",
+            Self::Up => "Pick a migration to run… (db:migrate:up)",
+            Self::Down => "Pick a migration to revert… (db:migrate:down)",
         }
     }
 }
@@ -111,6 +112,13 @@ struct CommandChoice {
 enum ChoiceRun {
     /// Runs `bin/rails` with these arguments.
     RailsCommand(Vec<String>),
+    /// Runs `bin/rails` with these arguments once the user confirms, with
+    /// this question and the detail under it, since it deletes data.
+    ConfirmedRailsCommand {
+        arguments: Vec<String>,
+        message: String,
+        detail: String,
+    },
     /// Runs `bundle` with these arguments.
     BundleCommand(Vec<String>),
     /// Runs `bin/kamal` with these arguments.
@@ -652,13 +660,27 @@ pub(crate) fn toggle_migration_picker(
                                 == wants_applied
                         })
                     })
-                    .map(|migration| CommandChoice {
-                        run: ChoiceRun::RailsCommand(vec![
+                    .map(|migration| {
+                        let arguments = vec![
                             direction.task().to_string(),
                             format!("VERSION={}", migration.version),
-                        ]),
-                        detail: migration_detail(&migration.version),
-                        label: migration.name,
+                        ];
+                        let run = match direction {
+                            MigrationDirection::Up => ChoiceRun::RailsCommand(arguments),
+                            MigrationDirection::Down => ChoiceRun::ConfirmedRailsCommand {
+                                arguments,
+                                message: format!("Revert {}?", migration.name),
+                                detail: "This runs `bin/rails db:migrate:down`, which undoes \
+                                         the migration, so the columns or tables it added and \
+                                         their data are lost."
+                                    .to_string(),
+                            },
+                        };
+                        CommandChoice {
+                            run,
+                            detail: migration_detail(&migration.version),
+                            label: migration.name,
+                        }
                     })
                     .collect::<Vec<_>>();
 
@@ -724,10 +746,15 @@ pub(crate) fn toggle_rollback_picker(
                     .map(|(index, migration)| {
                         let step = index + 1;
                         CommandChoice {
-                            run: ChoiceRun::RailsCommand(vec![
-                                "db:rollback".to_string(),
-                                format!("STEP={step}"),
-                            ]),
+                            run: ChoiceRun::ConfirmedRailsCommand {
+                                arguments: vec!["db:rollback".to_string(), format!("STEP={step}")],
+                                message: format!("Roll back through {}?", migration.name),
+                                detail: format!(
+                                    "This runs `bin/rails db:rollback STEP={step}`, which undoes \
+                                     the last {step} migrations, so the columns or tables they \
+                                     added and their data are lost."
+                                ),
+                            },
                             label: migration.name,
                             detail: format!(
                                 "STEP={step} · {}",
@@ -748,7 +775,7 @@ pub(crate) fn toggle_rollback_picker(
                         }
                         toggle_command_picker(
                             workspace,
-                            "Roll back through migration… (db:rollback STEP=n)",
+                            "Pick the migration to roll back through… (db:rollback STEP=n)",
                             choices,
                             window,
                             cx,
@@ -884,7 +911,7 @@ pub(crate) fn toggle_database_system_picker(
         .collect();
     toggle_command_picker(
         workspace,
-        "Change the database system to… (db:system:change)",
+        "Pick the database system to change to… (db:system:change)",
         choices,
         window,
         cx,
@@ -1217,7 +1244,7 @@ pub(crate) fn toggle_run_script_picker(
                         }
                         toggle_command_picker(
                             workspace,
-                            "Choose a script to run… (rails runner)",
+                            "Pick a script to run… (rails runner)",
                             choices,
                             window,
                             cx,
@@ -1280,10 +1307,16 @@ pub(crate) fn toggle_generate_picker(
                 .map(|generator| CommandChoice {
                     run: ChoiceRun::OpenGeneratorForm(generator.name.clone()),
                     label: generator.name,
-                    detail: String::new(),
+                    detail: generator.group,
                 })
                 .collect();
-            toggle_command_picker(workspace, "Generate…", choices, window, cx);
+            toggle_command_picker(
+                workspace,
+                "Pick a generator… (rails generate)",
+                choices,
+                window,
+                cx,
+            );
         },
     );
 }
@@ -1361,7 +1394,7 @@ fn with_generators(
 
 /// Opens the dialog made for a generator, or else a form built from what its
 /// `--help` says it takes.
-fn toggle_generator_form(
+pub(crate) fn toggle_generator_form(
     workspace: &mut Workspace,
     generator: String,
     window: &mut Window,
@@ -1569,7 +1602,7 @@ pub(crate) fn toggle_kamal_accessory_picker(
                         let workspace_handle = cx.weak_entity();
                         workspace.toggle_modal(window, cx, |window, cx| {
                             CommandPicker::new(
-                                "Pick an accessory or type its name…",
+                                "Pick an accessory or type its name… (kamal accessory)",
                                 choices,
                                 Some(Box::new(move |name: &str| CommandChoice {
                                     label: name.to_string(),
@@ -1720,7 +1753,7 @@ pub(crate) fn toggle_log_file_picker(
                     .update_in(cx, |workspace, window, cx| {
                         toggle_command_picker(
                             workspace,
-                            "Pick the log to clear…",
+                            "Pick the log to clear… (rails log:clear)",
                             choices,
                             window,
                             cx,
@@ -1796,7 +1829,7 @@ pub(crate) fn toggle_encrypted_file_picker(
                         let workspace_handle = cx.weak_entity();
                         workspace.toggle_modal(window, cx, |window, cx| {
                             CommandPicker::new(
-                                "Pick an encrypted file or type its path…",
+                                "Pick an encrypted file or type its path… (rails encrypted)",
                                 choices,
                                 Some(Box::new(move |file: &str| CommandChoice {
                                     label: file.to_string(),
@@ -2646,7 +2679,7 @@ pub(crate) fn toggle_bundle_help_picker(
         .collect();
     toggle_command_picker(
         workspace,
-        "Pick a command to read its manual…",
+        "Pick a command to read its manual… (bundle help)",
         choices,
         window,
         cx,
@@ -2716,7 +2749,7 @@ pub(crate) fn toggle_kamal_docs_picker(
     );
     toggle_command_picker(
         workspace,
-        "Pick a section of the configuration reference…",
+        "Pick a section of the configuration reference… (kamal docs)",
         choices,
         window,
         cx,
@@ -2773,7 +2806,7 @@ pub(crate) fn toggle_kamal_rollback_picker(
                         let workspace_handle = cx.weak_entity();
                         workspace.toggle_modal(window, cx, |window, cx| {
                             CommandPicker::new(
-                                "Pick a commit or type a version to roll back to…",
+                                "Pick a commit or type a version to roll back to… (kamal rollback)",
                                 choices,
                                 Some(Box::new(|version: &str| CommandChoice {
                                     label: version.to_string(),
@@ -3055,6 +3088,23 @@ impl PickerDelegate for CommandPickerDelegate {
                 self.workspace
                     .update(cx, |workspace, cx| {
                         run_rails_command(workspace, arguments, window, cx)
+                    })
+                    .log_err();
+            }
+            ChoiceRun::ConfirmedRailsCommand {
+                arguments,
+                message,
+                detail,
+            } => {
+                let arguments = arguments.clone();
+                let message = message.clone();
+                let detail = detail.clone();
+                self.dismissed(window, cx);
+                self.workspace
+                    .update(cx, |_, cx| {
+                        run_rails_command_after_confirmation(
+                            arguments, &message, &detail, "Revert", window, cx,
+                        )
                     })
                     .log_err();
             }

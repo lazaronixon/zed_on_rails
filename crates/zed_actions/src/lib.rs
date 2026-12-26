@@ -436,10 +436,11 @@ pub mod rails {
             TmpCreate,
             /// Generates a random secret key with `rails secret`.
             Secret,
-            /// Opens the credentials in `$EDITOR`, in a new terminal tab, with
-            /// `rails credentials:edit`.
+            /// Opens a dialog that picks the credentials' environment, then opens them in a Zed tab
+            /// with `rails credentials:edit`; closing the tab encrypts them again.
             CredentialsEdit,
-            /// Prints the decrypted credentials with `rails credentials:show`.
+            /// Opens a dialog that picks the credentials' environment, then prints them with
+            /// `rails credentials:show`.
             CredentialsShow,
             /// Removes all compiled assets with `rails assets:clobber`.
             AssetsClobber,
@@ -467,12 +468,13 @@ pub mod rails {
             DatabaseMigrateUp,
             /// Picks a migration and runs `rails db:migrate:down` for it in the current Rails project.
             DatabaseMigrateDown,
-            /// Runs `rails db:rollback` in the current Rails project.
+            /// Runs `rails db:rollback` in the current Rails project, after asking for confirmation.
             DatabaseRollback,
             /// Asks how far back to go and runs `rails db:rollback STEP=n` in the
             /// current Rails project.
             DatabaseRollbackSteps,
-            /// Runs `rails db:migrate:redo` in the current Rails project.
+            /// Runs `rails db:migrate:redo` in the current Rails project, after asking for
+            /// confirmation.
             DatabaseMigrateRedo,
             /// Runs `rails db:migrate:status` in the current Rails project.
             DatabaseMigrateStatus,
@@ -490,10 +492,24 @@ pub mod rails {
             DatabaseEncryptionInit,
             /// Opens a dialog that removes the code a generator made, with `rails destroy`.
             Destroy,
-            /// Runs every test, system tests included, with `rails test:all`.
+            /// Runs every test, system tests included, with `rails test:all`, or `rspec` in RSpec
+            /// projects.
             TestAll,
-            /// Runs the system tests with `rails test:system`.
+            /// Runs the system tests with `rails test:system`, or `rspec spec/system` in RSpec
+            /// projects.
             TestSystem,
+            /// Runs the tests of the file open in the editor, with `rails test` or `rspec`.
+            RunTestFile,
+            /// Runs the test at the editor's cursor, with `rails test` or `rspec`.
+            RunTestAtCursor,
+            /// Opens the dialog that generates a model, with `rails generate model`.
+            GenerateModel,
+            /// Opens the dialog that generates a migration, with `rails generate migration`.
+            GenerateMigration,
+            /// Opens the dialog that generates a controller, with `rails generate controller`.
+            GenerateController,
+            /// Opens the dialog that generates a scaffold, with `rails generate scaffold`.
+            GenerateScaffold,
             /// Resets the test database and runs the tests with `rails test:db`.
             TestDatabase,
             /// Creates the database if it is missing, or migrates it, with `rails db:prepare`.

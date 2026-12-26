@@ -274,16 +274,29 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Run Project", zed_actions::rails::Server),
                 MenuItem::action("Run Tests", zed_actions::rails::RunAllTests),
+                MenuItem::action("Run Test File", zed_actions::rails::RunTestFile),
+                MenuItem::action("Run Test at Cursor", zed_actions::rails::RunTestAtCursor),
+                MenuItem::separator(),
+                MenuItem::action("Generate…", zed_actions::rails::Generate),
+                MenuItem::action("Migrate", zed_actions::rails::DatabaseMigrate),
+                MenuItem::action("Console", zed_actions::rails::Console),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Rails").items([
-                    MenuItem::action("Generate…", zed_actions::rails::Generate),
+                    MenuItem::submenu(Menu::new("Generate").items([
+                        MenuItem::action("Generate…", zed_actions::rails::Generate),
+                        MenuItem::separator(),
+                        MenuItem::action("Model…", zed_actions::rails::GenerateModel),
+                        MenuItem::action("Migration…", zed_actions::rails::GenerateMigration),
+                        MenuItem::action("Controller…", zed_actions::rails::GenerateController),
+                        MenuItem::action("Scaffold…", zed_actions::rails::GenerateScaffold),
+                    ])),
                     MenuItem::action("Destroy…", zed_actions::rails::Destroy),
                     MenuItem::separator(),
                     MenuItem::submenu(Menu::new("Server").items([
                         MenuItem::action("Start", zed_actions::rails::Server),
                         MenuItem::action("Start…", zed_actions::rails::ServerWithOptions),
                         MenuItem::separator(),
-                        MenuItem::action("Restart", zed_actions::rails::Restart),
+                        MenuItem::action("Restart Running Server", zed_actions::rails::Restart),
                     ])),
                     MenuItem::submenu(Menu::new("Interact").items([
                         MenuItem::action("Console", zed_actions::rails::Console),
@@ -302,7 +315,13 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     MenuItem::submenu(Menu::new("Test").items([
                         MenuItem::action("Run Tests", zed_actions::rails::RunAllTests),
                         MenuItem::action("Run Tests…", zed_actions::rails::TestWithOptions),
-                        MenuItem::action("Run All Tests", zed_actions::rails::TestAll),
+                        MenuItem::action("Run Test File", zed_actions::rails::RunTestFile),
+                        MenuItem::action("Run Test at Cursor", zed_actions::rails::RunTestAtCursor),
+                        MenuItem::separator(),
+                        MenuItem::action(
+                            "Run Tests (Including System)",
+                            zed_actions::rails::TestAll,
+                        ),
                         MenuItem::action("Run System Tests", zed_actions::rails::TestSystem),
                         MenuItem::separator(),
                         MenuItem::action(
@@ -311,7 +330,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         ),
                     ])),
                     MenuItem::submenu(Menu::new("Database").items([
-                        MenuItem::submenu(Menu::new("Setup").items([
+                        MenuItem::submenu(Menu::new("Create and Seed").items([
                             MenuItem::action("Create", zed_actions::rails::DatabaseCreate),
                             MenuItem::action("Drop", zed_actions::rails::DatabaseDrop),
                             MenuItem::separator(),
@@ -380,7 +399,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                                 zed_actions::rails::DatabaseSystemChange,
                             ),
                             MenuItem::action(
-                                "Encryption Init",
+                                "Generate Encryption Keys",
                                 zed_actions::rails::DatabaseEncryptionInit,
                             ),
                         ])),
@@ -394,8 +413,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         MenuItem::action("Reveal Full Paths", zed_actions::rails::AssetsRevealFull),
                     ])),
                     MenuItem::submenu(Menu::new("Credentials").items([
-                        MenuItem::action("Edit", zed_actions::rails::CredentialsEdit),
-                        MenuItem::action("Show", zed_actions::rails::CredentialsShow),
+                        MenuItem::action("Edit…", zed_actions::rails::CredentialsEdit),
+                        MenuItem::action("Show…", zed_actions::rails::CredentialsShow),
                         MenuItem::action("Fetch…", zed_actions::rails::CredentialsFetch),
                         MenuItem::separator(),
                         MenuItem::action("Edit Encrypted File…", zed_actions::rails::EncryptedEdit),

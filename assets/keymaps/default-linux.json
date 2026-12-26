@@ -638,6 +638,11 @@
     "bindings": {
       "ctrl-f5": "rails::Server",
       "ctrl-f9": "rails::RunAllTests",
+      "ctrl-shift-f9": "rails::RunTestFile",
+      "alt-shift-f9": "rails::RunTestAtCursor",
+      "ctrl-f7": "rails::Generate",
+      "ctrl-f10": "rails::DatabaseMigrate",
+      "alt-shift-f5": "rails::Console",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's

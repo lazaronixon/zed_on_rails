@@ -1,14 +1,19 @@
+use std::path::PathBuf;
+
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
-    WeakEntity, Window,
+    Task, WeakEntity, Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    command_preview, run_rails_command,
+    combo_box::combo_box,
+    command_preview,
+    project_facts::{ProjectFacts, Source},
+    run_rails_command,
     settings_layout::{self, ScrollingContent},
 };
 
@@ -50,20 +55,29 @@ pub(crate) struct RoutesDialog {
     search_input: Entity<InputField>,
     expanded: bool,
     unused: bool,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl RoutesDialog {
     pub(crate) fn new(
         workspace: WeakEntity<Workspace>,
+        project_root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let load_facts =
+            ProjectFacts::load_root_into(project_root, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            });
         let controller_input = cx.new(|cx| InputField::new(window, cx, "admin/users").tab_index(0));
         let search_input = cx.new(|cx| InputField::new(window, cx, "users#edit").tab_index(0));
         let subscriptions =
             settings_layout::redraw_on_edit([&controller_input, &search_input], window, cx);
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: load_facts,
             _subscriptions: subscriptions,
             workspace,
             focus_handle: cx.focus_handle(),
@@ -102,33 +116,41 @@ impl RoutesDialog {
             .log_err();
     }
 
-    fn render_section(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let this = cx.weak_entity();
-        let input = |input: &Entity<InputField>| div().w(rems(20.)).child(input.clone());
+    fn render_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let rows = vec![
             settings_layout::row(
                 "Controller",
-                Some("Only the routes this controller handles.".into()),
-                input(&self.controller_input),
+                Some(
+                    "Only the routes this controller handles. Leave empty for every controller."
+                        .into(),
+                ),
+                combo_box(
+                    "routes-controller",
+                    &self.controller_input,
+                    self.facts.items(Source::Controllers),
+                    false,
+                    window,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Search",
-                Some("Routes whose name, path or controller#action match.".into()),
-                input(&self.search_input),
+                Some(
+                    "Routes whose name, path or controller#action match. Leave empty for every \
+                     route."
+                        .into(),
+                ),
+                settings_layout::text_input(&self.search_input),
             ),
             settings_layout::row(
                 "Expanded",
                 Some("Show one block per route instead of a table.".into()),
-                Switch::new("expanded", self.expanded.into())
-                    .tab_index(0isize)
-                    .on_click(move |state, _, cx| {
-                        let expanded = *state == ToggleState::Selected;
-                        this.update(cx, |this, cx| {
-                            this.expanded = expanded;
-                            cx.notify();
-                        })
-                        .log_err();
-                    }),
+                settings_layout::switch(
+                    "expanded",
+                    self.expanded,
+                    cx.weak_entity(),
+                    |this: &mut Self, expanded| this.expanded = expanded,
+                ),
             ),
             settings_layout::row(
                 "Unused",
@@ -153,8 +175,8 @@ impl Focusable for RoutesDialog {
 }
 
 impl Render for RoutesDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = self.render_section(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let items = self.render_section(window, cx);
         let items = settings_layout::with_command_preview(
             items,
             Ok::<_, SharedString>(command_preview("bin/rails", &self.options(cx).arguments())),
@@ -167,36 +189,28 @@ impl Render for RoutesDialog {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(40.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(
                 Modal::new("rails-routes", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
-                            .headline("Routes")
-                            .description("Leave the filters empty to list every route.")
+                            .headline("List Routes")
+                            .description("Lists the app's routes, with bin/rails routes.")
                             .show_dismiss_button(true),
                     )
                     .children(items)
                     .footer(
                         ModalFooter::new().end_slot(
-                            Button::new("run", "Run")
+                            Button::new("run", "List")
                                 .style(ButtonStyle::Subtle)
                                 .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
                         ),
