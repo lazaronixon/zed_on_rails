@@ -474,7 +474,7 @@ impl NewProjectDialog {
             error: None,
             show_error: false,
             pending_validation: None,
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             _subscriptions: subscriptions,
         }
     }

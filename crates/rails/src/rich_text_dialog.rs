@@ -87,7 +87,7 @@ impl RichTextDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             name_input: cx.new(|cx| InputField::new(window, cx, "content").tab_index(0)),
             encrypted: defaults.encrypted,
             strict_loading: defaults.strict_loading,

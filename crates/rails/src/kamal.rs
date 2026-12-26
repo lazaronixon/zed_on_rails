@@ -406,7 +406,7 @@ impl KamalTargetDialog {
             destinations,
             servers,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             hosts_input,
             roles_input,
             destination: target.destination,

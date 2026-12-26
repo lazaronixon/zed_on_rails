@@ -110,7 +110,7 @@ impl DestroyDialog {
             _subscriptions: subscriptions,
             workspace,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             generators,
             generator_input,
             name_generator: String::new(),

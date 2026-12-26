@@ -81,7 +81,7 @@ impl RoutesDialog {
             _subscriptions: subscriptions,
             workspace,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             controller_input,
             search_input,
             expanded: false,

@@ -744,7 +744,7 @@ impl ValidationDialog {
             _load_facts: load_facts,
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             active_model,
             kind: defaults.kind,
             also: defaults.also,

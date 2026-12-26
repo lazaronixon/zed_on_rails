@@ -424,7 +424,7 @@ impl GeneratorForm {
         Self {
             workspace,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             generator,
             help,
             argument_inputs,

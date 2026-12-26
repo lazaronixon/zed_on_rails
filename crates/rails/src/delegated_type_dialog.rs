@@ -136,7 +136,7 @@ impl DelegatedTypeDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             role_input: cx.new(|cx| InputField::new(window, cx, "entryable").tab_index(0)),
             types_input: cx.new(|cx| InputField::new(window, cx, "Message Comment").tab_index(0)),
             dependent: Dependent::default(),

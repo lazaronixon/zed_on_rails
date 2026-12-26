@@ -231,7 +231,7 @@ impl BundleAddDialog {
             branch_input,
             require_file_input,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             group: defaults.group,
             source: defaults.source,
             require_at_boot: defaults.require_at_boot,

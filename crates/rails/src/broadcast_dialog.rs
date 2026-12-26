@@ -162,7 +162,7 @@ impl BroadcastDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             stream_input: input("board", window, cx),
             target_input: input("board_messages", window, cx),
             partial_input: input("messages/message", window, cx),

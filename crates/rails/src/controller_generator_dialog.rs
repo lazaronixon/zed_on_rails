@@ -141,7 +141,7 @@ impl ControllerGeneratorDialog {
             actions_input,
             parent_input,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             routes: defaults.routes,
             helper: defaults.helper,
             views: defaults.views,

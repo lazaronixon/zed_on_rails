@@ -131,7 +131,7 @@ impl ComposedOfDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             name_input: input("address", window, cx),
             class_name_input: input("Address", window, cx),
             mapping_input: input("address_street:street address_city:city", window, cx),

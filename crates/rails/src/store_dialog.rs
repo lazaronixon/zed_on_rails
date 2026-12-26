@@ -178,7 +178,7 @@ impl StoreDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             column_input: input("settings", window, cx),
             accessors_input: input("theme locale", window, cx),
             prefix_input: input("settings", window, cx),

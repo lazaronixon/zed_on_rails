@@ -109,7 +109,7 @@ impl NestedAttributesDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             associations_input: cx.new(|cx| InputField::new(window, cx, "comments").tab_index(0)),
             reject_if_input: cx.new(|cx| InputField::new(window, cx, "all_blank").tab_index(0)),
             limit_input: cx.new(|cx| InputField::new(window, cx, "10").tab_index(0)),

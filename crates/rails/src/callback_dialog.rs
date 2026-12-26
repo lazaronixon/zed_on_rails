@@ -266,7 +266,7 @@ impl CallbackDialog {
             _load_facts: load_facts,
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             event: defaults.event,
             method_name_input: cx
                 .new(|cx| InputField::new(window, cx, "normalize_email").tab_index(0)),

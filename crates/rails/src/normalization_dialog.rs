@@ -119,7 +119,7 @@ impl NormalizationDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             attributes_input: cx.new(|cx| InputField::new(window, cx, "email").tab_index(0)),
             expression_input: cx
                 .new(|cx| InputField::new(window, cx, "email.strip.downcase").tab_index(0)),

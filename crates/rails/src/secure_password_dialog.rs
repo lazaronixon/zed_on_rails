@@ -93,7 +93,7 @@ impl SecurePasswordDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             attribute_input: cx.new(|cx| InputField::new(window, cx, "password").tab_index(0)),
             expires_in_input: cx.new(|cx| InputField::new(window, cx, "15.minutes").tab_index(0)),
             validations: defaults.validations,

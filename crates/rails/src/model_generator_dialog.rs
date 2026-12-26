@@ -683,7 +683,7 @@ impl ModelGeneratorDialog {
             model_name_input,
             actions_input,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             fields,
             api: defaults.api,
             system_tests: defaults.system_tests,

@@ -81,26 +81,18 @@ pub(crate) fn with_command_preview(
 pub(crate) struct ScrollingContent {
     scroll_handle: ScrollHandle,
     focus_handles: Vec<FocusHandle>,
-    end_focus_handle: FocusHandle,
 }
 
 impl ScrollingContent {
-    pub(crate) fn new(cx: &mut App) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             scroll_handle: ScrollHandle::new(),
             focus_handles: Vec::new(),
-            end_focus_handle: cx.focus_handle(),
         }
     }
 
     pub(crate) fn scroll_handle(&self) -> ScrollHandle {
         self.scroll_handle.clone()
-    }
-
-    /// Tracked after the last item, so that `focus_prev` from it reaches the
-    /// content's last tab stop.
-    pub(crate) fn end_focus_handle(&self) -> &FocusHandle {
-        &self.end_focus_handle
     }
 
     /// The items to give the `Modal`, padded like a `Section`.
@@ -120,9 +112,6 @@ impl ScrollingContent {
                     .px(DynamicSpacing::Base06.rems(cx) + DynamicSpacing::Base06.rems(cx))
                     .when(index == last_index, |this| this.pb_2())
                     .child(item)
-                    .when(index == last_index, |this| {
-                        this.child(div().track_focus(&self.end_focus_handle))
-                    })
                     .into_any_element()
             })
             .collect()

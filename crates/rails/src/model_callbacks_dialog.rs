@@ -108,7 +108,7 @@ impl ModelCallbacksDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             events_input: cx.new(|cx| InputField::new(window, cx, "create update").tab_index(0)),
             before: defaults.before,
             around: defaults.around,

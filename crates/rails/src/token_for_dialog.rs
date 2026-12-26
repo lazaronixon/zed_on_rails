@@ -75,7 +75,7 @@ impl TokenForDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             purpose_input: cx
                 .new(|cx| InputField::new(window, cx, "email_confirmation").tab_index(0)),
             expires_in_input: cx.new(|cx| InputField::new(window, cx, "1.day").tab_index(0)),

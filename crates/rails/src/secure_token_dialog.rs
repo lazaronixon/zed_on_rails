@@ -121,7 +121,7 @@ impl SecureTokenDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             attribute_input: cx.new(|cx| InputField::new(window, cx, "token").tab_index(0)),
             length_input: cx.new(|cx| InputField::new(window, cx, "24").tab_index(0)),
             generate_on: GenerateOn::default(),

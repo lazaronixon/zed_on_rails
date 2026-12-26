@@ -96,7 +96,7 @@ impl AttributeDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             name_input: cx.new(|cx| InputField::new(window, cx, "locale").tab_index(0)),
             default_input: cx.new(|cx| InputField::new(window, cx, "\"en\"").tab_index(0)),
             attribute_type: AttributeOptions::default().attribute_type,

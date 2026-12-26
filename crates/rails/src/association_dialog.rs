@@ -523,7 +523,7 @@ impl AssociationDialog {
             _load_facts: load_facts,
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             kind: defaults.kind,
             name_input: input(defaults.kind.name_placeholder(), window, cx),
             scope_input: input("order created_at: :desc", window, cx),

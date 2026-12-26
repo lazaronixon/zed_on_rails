@@ -99,7 +99,7 @@ impl ScopeDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             name_input: cx.new(|cx| InputField::new(window, cx, "published_since").tab_index(0)),
             arguments_input: cx.new(|cx| InputField::new(window, cx, "time").tab_index(0)),
             body_input: cx

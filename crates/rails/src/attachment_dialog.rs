@@ -207,7 +207,7 @@ impl AttachmentDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             name_input: input("avatar", window, cx),
             service_input: input("amazon", window, cx),
             variants: Vec::new(),

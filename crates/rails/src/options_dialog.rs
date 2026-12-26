@@ -605,7 +605,7 @@ impl OptionsDialog {
             show_preview: true,
             documentation,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             spec,
             inputs,
             switches,

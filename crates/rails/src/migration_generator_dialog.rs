@@ -262,7 +262,7 @@ impl MigrationGeneratorDialog {
             _subscriptions: subscriptions,
             workspace,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             kind,
             name_input,
             table_input,

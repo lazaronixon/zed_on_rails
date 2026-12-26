@@ -219,7 +219,7 @@ impl EnumDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             name_input: cx.new(|cx| InputField::new(window, cx, "status").tab_index(0)),
             values_input: cx
                 .new(|cx| InputField::new(window, cx, "draft published archived").tab_index(0)),

@@ -188,7 +188,7 @@ impl SerializeDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             attribute_input: input("preferences", window, cx),
             coder_class_input: input("AddressCoder", window, cx),
             type_input: input("Billing::Address", window, cx),
