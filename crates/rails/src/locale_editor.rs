@@ -4,7 +4,7 @@
 //! text Rails shows without a translation is the placeholder. Translations
 //! are changed, added and removed touching only their own lines.
 
-use std::{ops::Range, rc::Rc, sync::LazyLock};
+use std::{ops::Range, rc::Rc};
 
 use anyhow::Result;
 use gpui::{
@@ -25,7 +25,6 @@ use workspace::{
 
 use crate::database_editor::{YamlEntry, display_value, parse_yaml, yaml_scalar};
 use crate::options_dialog::{self, DialogCommand, InsertHandler, OptionField, OptionsSpec};
-use crate::project_facts::Source;
 
 actions!(
     locale_editor,
@@ -220,36 +219,6 @@ const RAILS_KEYS: &[(&str, &str)] = &[
     ("time.formats.short", "%d %b %H:%M"),
     ("time.pm", "pm"),
 ];
-/// The starts of Active Record's keys for one model or attribute. The Key
-/// field offers these rather than a key for every table and column, which
-/// would bury Rails' own keys.
-const ACTIVE_RECORD_PREFIXES: &[&str] = &[
-    "activerecord.models.",
-    "activerecord.attributes.",
-    "activerecord.errors.models.",
-];
-
-/// What the Add Key dialog suggests: Rails' own keys, the Active Record
-/// versions of its validation messages, which apply only to models, and the
-/// starts of the keys for one model or attribute.
-static KEY_SUGGESTION_STORAGE: LazyLock<Vec<String>> = LazyLock::new(|| {
-    let rails_keys = RAILS_KEYS.iter().map(|(key, _)| key.to_string());
-    let active_record_messages = RAILS_KEYS.iter().filter_map(|(key, _)| {
-        key.strip_prefix("errors.messages.")
-            .map(|message| format!("activerecord.errors.messages.{message}"))
-    });
-    let mut suggestions = ACTIVE_RECORD_PREFIXES
-        .iter()
-        .map(|prefix| prefix.to_string())
-        .chain(rails_keys)
-        .chain(active_record_messages)
-        .collect::<Vec<_>>();
-    suggestions.sort();
-    suggestions.dedup();
-    suggestions
-});
-static KEY_SUGGESTIONS: LazyLock<Vec<&'static str>> =
-    LazyLock::new(|| KEY_SUGGESTION_STORAGE.iter().map(String::as_str).collect());
 
 /// What Rails says for `key` when no locale file has it: the English text
 /// of one of its own keys, or the name it makes of a model or attribute,
@@ -903,10 +872,9 @@ impl LocaleEditor {
                 OptionField::text(
                     "key",
                     "Key",
-                    "Words joined by dots, as t(\"…\") looks it up, such as users.index.title, or one of Rails' own. For a model or attribute, pick activerecord.models. or activerecord.attributes. and add its name, such as user.email.",
+                    "Words joined by dots, as t(\"…\") looks it up, such as users.index.title or activerecord.attributes.user.email.",
                     "users.index.title",
-                )
-                .suggest(Source::Fixed(&KEY_SUGGESTIONS), false),
+                ),
                 OptionField::text(
                     "translation",
                     "Translation",
