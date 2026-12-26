@@ -1772,6 +1772,9 @@
       "enter": "yaml_file_editor::EditRow",
       "backspace": "yaml_file_editor::DeleteRow",
       "delete": "yaml_file_editor::DeleteRow",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
@@ -1782,10 +1785,19 @@
       "left": "fixtures_editor::SelectPreviousCell",
       "backspace": "fixtures_editor::DeleteFixture",
       "delete": "fixtures_editor::DeleteFixture",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
     "context": "RailsSchemaView",
+    "bindings": {
+      "ctrl-f": "schema_editor::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsSchemaView && not_editing",
     "bindings": {
       "enter": "schema_editor::ShowTableInCode",
     },
@@ -1798,6 +1810,9 @@
       "alt-down": "dockerfile_editor::MoveInstructionDown",
       "backspace": "dockerfile_editor::DeleteInstruction",
       "delete": "dockerfile_editor::DeleteInstruction",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
@@ -1806,6 +1821,9 @@
       "enter": "ruby_calls_editor::EditCall",
       "backspace": "ruby_calls_editor::DeleteCall",
       "delete": "ruby_calls_editor::DeleteCall",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
@@ -1814,6 +1832,9 @@
       "enter": "puma_editor::EditPumaSetting",
       "backspace": "puma_editor::DeletePumaSetting",
       "delete": "puma_editor::DeletePumaSetting",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {

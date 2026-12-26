@@ -12,7 +12,7 @@ use gpui::{
 };
 use language::{Buffer, BufferEvent, HighlightedText, Point};
 use project::Project;
-use ui::{ContextMenu, Tooltip, WithScrollbar as _, prelude::*};
+use ui::{ContextMenu, ScrollAxes, Scrollbars, Tooltip, WithScrollbar as _, prelude::*};
 use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
 use visual_editor::VisualEditorProvider;
@@ -76,9 +76,11 @@ fn fixture_location(path: &str) -> Option<(&str, String)> {
 /// name, as `customer`, in place of its `customer_id` and `customer_type`,
 /// then any the fixtures set that the schema lacks.
 fn fixture_columns(table: Option<&Table>, entries: &[YamlEntry]) -> Vec<String> {
-    let used = fixtures(entries)
-        .into_iter()
-        .flat_map(|(_, entry)| entry.children.iter().map(|child| child.key.clone()))
+    // What `DEFAULTS` sets counts, as the fixtures that merge it in show it.
+    let used = entries
+        .iter()
+        .filter(|entry| entry.key != "_fixture")
+        .flat_map(|entry| entry.children.iter().map(|child| child.key.clone()))
         .filter(|key| key != "<<")
         .collect::<Vec<_>>();
     let mut columns: Vec<String> = Vec::new();
@@ -118,14 +120,53 @@ fn fixture_columns(table: Option<&Table>, entries: &[YamlEntry]) -> Vec<String> 
     columns
 }
 
+/// The top-level keys that aren't fixtures: `_fixture` configures the file,
+/// and Rails skips `DEFAULTS`, which fixtures merge in with `<<: *DEFAULTS`.
+const NOT_FIXTURES: &[&str] = &["_fixture", "DEFAULTS"];
+
 /// The fixtures of the file: its top-level mappings, with where each is
 /// among them.
 fn fixtures(entries: &[YamlEntry]) -> Vec<(usize, &YamlEntry)> {
     entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.key != "_fixture" && entry.value.is_empty() && !entry.multiline)
+        .filter(|(_, entry)| {
+            !NOT_FIXTURES.contains(&entry.key.as_str())
+                && (entry.value.is_empty() || entry.value == EMPTY_FIXTURE)
+                && !entry.multiline
+        })
         .collect()
+}
+
+const LABEL_FORMAT_MESSAGE: &str = "Label takes letters, digits and underscores, such as one.";
+
+/// The value of a fixture with no attributes, which Rails reads as an empty
+/// row, where a bare `label:` would be nil.
+const EMPTY_FIXTURE: &str = "{}";
+
+/// The edit that sets `key` of the fixture `entry` to `value`; a fixture
+/// written as `label: {}` becomes a mapping.
+fn set_attribute(
+    text: &str,
+    entry: &YamlEntry,
+    key: &str,
+    value: &str,
+) -> Option<(Range<usize>, String)> {
+    if entry.value != EMPTY_FIXTURE {
+        return set_key(text, entry, key, value, None);
+    }
+    if value.is_empty() {
+        return None;
+    }
+    let start = if text.get(..entry.value_range.start)?.ends_with(' ') {
+        entry.value_range.start - 1
+    } else {
+        entry.value_range.start
+    };
+    Some((
+        start..entry.value_range.end,
+        format!("\n  {key}: {}", yaml_scalar(value, None)),
+    ))
 }
 
 fn is_label(label: &str) -> bool {
@@ -144,13 +185,17 @@ fn rename_edit(text: &str, entry: &YamlEntry, label: &str) -> Option<(Range<usiz
 /// The code of a new fixture `label` with `values`, each an attribute and
 /// what it's set to.
 fn fixture_code(label: &str, values: &[(String, String)]) -> String {
-    let mut code = format!("{label}:\n");
+    let mut attributes = String::new();
     for (key, value) in values {
         if !value.trim().is_empty() {
-            code.push_str(&format!("  {key}: {}\n", yaml_scalar(value, None)));
+            attributes.push_str(&format!("  {key}: {}\n", yaml_scalar(value, None)));
         }
     }
-    code
+    if attributes.is_empty() {
+        format!("{label}: {EMPTY_FIXTURE}\n")
+    } else {
+        format!("{label}:\n{attributes}")
+    }
 }
 
 // Opening the editor
@@ -208,6 +253,7 @@ pub(crate) struct FixturesEditor {
     buffer: Entity<Buffer>,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    horizontal_scroll_handle: ScrollHandle,
     /// The table the fixtures fill, from `db/schema.rb`, once read.
     table: Option<Table>,
     entries: Option<Vec<YamlEntry>>,
@@ -242,6 +288,7 @@ impl FixturesEditor {
             buffer,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
+            horizontal_scroll_handle: ScrollHandle::new(),
             table: None,
             entries: None,
             columns: Vec::new(),
@@ -429,11 +476,11 @@ impl FixturesEditor {
                     return;
                 }
                 if !is_label(&typed) {
-                    self.show_error("Name the fixture with letters, digits and underscores.", cx);
+                    self.show_error(LABEL_FORMAT_MESSAGE, cx);
                     return;
                 }
                 if self.rows.iter().any(|other| other.label == typed) {
-                    self.show_error(format!("There's a fixture named {typed} already."), cx);
+                    self.show_error(format!("The file has a fixture named {typed} already."), cx);
                     return;
                 }
                 rename_edit(&text, entry, &typed)
@@ -446,7 +493,7 @@ impl FixturesEditor {
                 let Some(key) = self.columns.get(column) else {
                     return;
                 };
-                set_key(&text, entry, key, &typed, None)
+                set_attribute(&text, entry, key, &typed)
             }
         };
         if let Some(edit) = edit {
@@ -478,79 +525,47 @@ impl FixturesEditor {
 
     fn add_fixture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let table = self.table_name(cx).unwrap_or_default();
-        let column_types = self
-            .table
-            .as_ref()
-            .map(|table| {
-                table
-                    .columns
-                    .iter()
-                    .map(|column| (column.name.clone(), column.column_type.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut fields = vec![OptionField::text(
-            "label",
-            "Label",
-            "Its name in tests, as customers(:label).",
-            "one",
-        )];
-        // Field keys are static, so the attributes go by their position.
-        let keys: &'static [&'static str] = &[
-            "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13",
-            "a14", "a15", "a16", "a17", "a18", "a19", "a20", "a21", "a22", "a23",
-        ];
-        let columns = self.columns.clone();
-        for (column, key) in columns.iter().zip(keys) {
-            let column_type = column_types
-                .iter()
-                .find(|(name, _)| name == column)
-                .map(|(_, column_type)| column_type.clone());
-            let is_reference = column_type.is_none()
-                && column_types
-                    .iter()
-                    .any(|(name, _)| *name == format!("{column}_id"));
-            let description = match (&column_type, is_reference) {
-                (Some(column_type), _) => format!("A {column_type}."),
-                (None, true) => "The label of the fixture it references.".to_string(),
-                (None, false) => String::new(),
-            };
-            fields.push(OptionField::text(key, column.clone(), description, ""));
-        }
         let labels = self
             .rows
             .iter()
             .map(|row| row.label.clone())
             .collect::<Vec<_>>();
+        let example_label = if labels.iter().any(|label| label == "one") {
+            "two"
+        } else {
+            "one"
+        };
+        let usage = if table.is_empty() {
+            "Its name in tests.".to_string()
+        } else {
+            format!("Its name in tests, as {table}(:{example_label}).")
+        };
+        // The attributes are typed in the table once it's added, which saves
+        // a dialog with a field for every column.
         let spec = OptionsSpec {
             id: "rails-fixtures-add",
-            title: if table.is_empty() {
-                "Add Fixture".into()
-            } else {
-                format!("Add Fixture to {table}").into()
-            },
-            description: "Attributes left empty stay unset.".into(),
+            title: "Add Fixture".into(),
+            description: "Adds the fixture to the table, where its attributes are filled in."
+                .into(),
             run_label: "Add",
-            fields,
+            fields: vec![OptionField::text("label", "Label", usage, example_label)],
             build: Rc::new(move |values| {
                 let label = values.text("label");
+                if label.is_empty() {
+                    return Err("Enter the label.");
+                }
                 if !is_label(label) {
-                    return Err("Name the fixture with letters, digits and underscores.");
+                    return Err(LABEL_FORMAT_MESSAGE);
                 }
                 if labels.iter().any(|existing| existing == label) {
-                    return Err("There's a fixture with that label already.");
+                    return Err("The file has that fixture already. Edit it instead.");
                 }
-                let attributes = columns
-                    .iter()
-                    .zip(keys)
-                    .map(|(column, key)| (column.clone(), values.text(key).to_string()))
-                    .collect::<Vec<_>>();
-                Ok(DialogCommand::Insert(fixture_code(label, &attributes)))
+                Ok(DialogCommand::Insert(label.to_string()))
             }),
         };
         let version = self.buffer.read(cx).version();
         let this = cx.weak_entity();
-        let insert: options_dialog::InsertHandler = Rc::new(move |code, _, cx| {
+        let insert: options_dialog::InsertHandler = Rc::new(move |label, window, cx| {
             this.update(cx, |this, cx| {
                 if this.buffer.read(cx).version() != version {
                     this.show_error(
@@ -560,9 +575,22 @@ impl FixturesEditor {
                     return;
                 }
                 let text = this.buffer.read(cx).text();
-                let edit = append_to_file(&text, code.clone());
+                let edit = append_to_file(&text, fixture_code(&label, &[]));
                 this.buffer
                     .update(cx, |buffer, cx| buffer.edit([edit], None, cx));
+                this.reparse(cx);
+                let Some(row) = this.rows.iter().position(|row| row.label == label) else {
+                    return;
+                };
+                let column = (!this.columns.is_empty()).then_some(0);
+                this.selected = Some((row, column));
+                // The dialog gives focus back as it closes, so typing starts
+                // once it has.
+                let this = cx.weak_entity();
+                window.defer(cx, move |window, cx| {
+                    this.update(cx, |this, cx| this.start_editing(window, cx))
+                        .log_err();
+                });
             })
             .log_err();
         });
@@ -610,7 +638,7 @@ impl FixturesEditor {
                 .separator()
                 .action("Show in Code", ShowFixtureInCode.boxed_clone())
                 .separator()
-                .action("Delete Fixture", DeleteFixture.boxed_clone())
+                .action("Delete", DeleteFixture.boxed_clone())
         });
         window.focus(&menu.focus_handle(cx), cx);
         let subscription =
@@ -933,33 +961,61 @@ impl Render for FixturesEditor {
                     this.show_in_code(window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.undo(cx));
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.redo(cx));
+            }))
             .child(self.render_toolbar(cx))
-            // The scrollbar goes on a wrapper rather than on the list: on the
-            // list it would scroll with the rows and count toward their height.
+            // The table scrolls sideways as a whole, header included, and its
+            // rows scroll up and down under the header, which stays. Each
+            // scrollbar goes on a wrapper rather than on what it scrolls: there
+            // it would scroll with the content.
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .child(
-                        v_flex()
-                            .id("fixtures")
+                        div()
+                            .id("fixtures-sideways")
                             .size_full()
-                            .pb_2()
-                            .overflow_scroll()
-                            .track_scroll(&self.scroll_handle)
-                            .when(!self.rows.is_empty(), |list| {
-                                list.child(self.render_header(cx))
-                            })
-                            .children(rendered)
-                            .when_some(message, |list, message| {
-                                list.child(
-                                    div().p_2().child(
-                                        Label::new(message)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
+                            .overflow_x_scroll()
+                            .track_scroll(&self.horizontal_scroll_handle)
+                            .child(
+                                v_flex()
+                                    .h_full()
+                                    .min_w_full()
+                                    .w(self.table_width())
+                                    .when(!self.rows.is_empty(), |table| {
+                                        table.child(self.render_header(cx))
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .id("fixtures")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .pb_2()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.scroll_handle)
+                                            .children(rendered)
+                                            .when_some(message, |list, message| {
+                                                list.child(
+                                                    div().p_2().child(
+                                                        Label::new(message)
+                                                            .size(LabelSize::Small)
+                                                            .color(Color::Muted),
+                                                    ),
+                                                )
+                                            }),
                                     ),
-                                )
-                            }),
+                            )
+                            .custom_scrollbars(
+                                Scrollbars::new(ScrollAxes::Horizontal)
+                                    .tracked_scroll_handle(&self.horizontal_scroll_handle),
+                                window,
+                                cx,
+                            ),
                     )
                     .vertical_scrollbar_for(&self.scroll_handle, window, cx),
             )
@@ -1032,13 +1088,13 @@ two:
             .iter()
             .map(|(_, entry)| entry.key.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(labels, vec!["DEFAULTS", "one", "two"]);
-        let one = found[1].1;
+        assert_eq!(labels, vec!["one", "two"]);
+        let one = found[0].1;
         let profession = lookup(FIXTURES, &entries, one, "profession").expect("it inherits");
         assert_eq!(profession.text, "Engineer");
         assert!(profession.inherited);
 
-        let (range, label) = rename_edit(FIXTURES, found[2].1, "three").expect("it renames");
+        let (range, label) = rename_edit(FIXTURES, found[1].1, "three").expect("it renames");
         let mut edited = FIXTURES.to_string();
         edited.replace_range(range, &label);
         assert!(edited.contains("\nthree:\n  name: Bo\n"));
@@ -1053,5 +1109,23 @@ two:
             ),
             "three:\n  name: Cy\n"
         );
+    }
+
+    #[test]
+    fn test_new_fixture_gets_its_first_attribute() {
+        let text = format!("{FIXTURES}\n{}", fixture_code("three", &[]));
+        assert!(text.ends_with("\nthree: {}\n"));
+        let entries = parse_yaml(&text).expect("it parses");
+        let found = fixtures(&entries);
+        let three = found
+            .iter()
+            .find(|(_, entry)| entry.key == "three")
+            .expect("the new fixture shows")
+            .1;
+        assert!(set_attribute(&text, three, "name", "").is_none());
+        let (range, code) = set_attribute(&text, three, "name", "Cy").expect("it sets the name");
+        let mut edited = text;
+        edited.replace_range(range, &code);
+        assert!(edited.ends_with("\nthree:\n  name: Cy\n"));
     }
 }

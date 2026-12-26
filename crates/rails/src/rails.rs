@@ -1617,7 +1617,7 @@ fn run_mise_command(
 
 /// Runs `program` in the Rails project's directory in a new terminal tab,
 /// labelled with `display_name` and the arguments.
-fn run_project_command(
+pub(crate) fn run_project_command(
     workspace: &mut Workspace,
     program: &'static str,
     display_name: &'static str,

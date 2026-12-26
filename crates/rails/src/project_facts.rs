@@ -854,7 +854,7 @@ fn pluralize(word: &str) -> String {
     format!("{word}s")
 }
 
-fn singularize(word: &str) -> String {
+pub(crate) fn singularize(word: &str) -> String {
     for (singular, plural) in [("person", "people"), ("child", "children"), ("man", "men")] {
         if let Some(stem) = word.strip_suffix(plural) {
             return format!("{stem}{singular}");

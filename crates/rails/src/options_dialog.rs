@@ -2027,6 +2027,34 @@ pub(crate) fn open_without_preview(
     open_handled(workspace, spec, documentation, insert, false, window, cx);
 }
 
+/// Like [`open_without_preview`], with fields that offer what the project at
+/// `project_root` holds, such as its jobs or databases.
+pub(crate) fn open_without_preview_in_project(
+    workspace: &mut Workspace,
+    spec: OptionsSpec,
+    documentation: String,
+    insert: InsertHandler,
+    project_root: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let workspace_handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        let mut dialog = OptionsDialog::new(
+            workspace_handle,
+            None,
+            Some(project_root),
+            Some(documentation),
+            spec,
+            window,
+            cx,
+        );
+        dialog.insert_with = Some(insert);
+        dialog.show_preview = false;
+        dialog
+    });
+}
+
 fn open_handled(
     workspace: &mut Workspace,
     spec: OptionsSpec,

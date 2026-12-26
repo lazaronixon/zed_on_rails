@@ -3,25 +3,40 @@
 //! indexes and foreign keys. The schema changes through migrations, so the
 //! view only shows it.
 
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
 use gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Font, FontWeight,
-    Pixels, Render, ScrollHandle, Subscription, Task, WeakEntity, Window, actions, px,
+    Action as _, Anchor, App, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, Font, FontWeight, KeyContext, MouseButton, MouseDownEvent, Pixels, Render,
+    ScrollHandle, Subscription, Task, WeakEntity, Window, actions, anchored, deferred, px,
 };
 use language::{Buffer, BufferEvent, HighlightedText, Point};
 use project::Project;
-use ui::{WithScrollbar as _, prelude::*};
+use ui::{ContextMenu, Tooltip, WithScrollbar as _, prelude::*};
+use ui_input::{ErasedEditorEvent, InputField};
+use util::ResultExt as _;
 use visual_editor::VisualEditorProvider;
 use workspace::{
-    ItemHandle, ToolbarItemLocation, Workspace,
+    ItemHandle, OpenOptions, ToolbarItemLocation, Workspace,
     item::{Item, ItemEvent, SaveOptions},
 };
+
+use crate::migration_generator_dialog::MigrationGeneratorDialog;
+use crate::project_facts::singularize;
 
 actions!(
     schema_editor,
     [
         /// Shows the code, with the cursor on the selected table.
         ShowTableInCode,
+        /// Opens the migration generator, on a migration that changes the
+        /// selected table.
+        NewMigration,
+        /// Opens the model of the selected table.
+        OpenModel,
+        /// Puts the cursor in the search field.
+        FocusSearch,
     ]
 );
 
@@ -49,8 +64,53 @@ pub(crate) struct Table {
     pub(crate) columns: Vec<Column>,
     pub(crate) indexes: Vec<Index>,
     pub(crate) foreign_keys: Vec<ForeignKey>,
+    /// Its check, unique and exclusion constraints, as written after `t.`,
+    /// such as `check_constraint "price > 0", name: "positive_price"`.
+    pub(crate) constraints: Vec<String>,
     /// Where its `create_table` starts.
     pub(crate) start: usize,
+}
+
+/// The table methods of a schema that add a constraint, not a column.
+const CONSTRAINT_METHODS: &[&str] = &[
+    "check_constraint",
+    "unique_constraint",
+    "exclusion_constraint",
+];
+
+impl Table {
+    /// The primary key `create_table` adds without a line of its own: its
+    /// name and type, unless the table has `id: false`.
+    pub(crate) fn implicit_primary_key(&self) -> Option<(String, String)> {
+        let (id, options) = take_option(self.options.clone(), "id");
+        let column_type = match id.as_deref() {
+            Some("false") => return None,
+            Some(id) => id.trim_start_matches(':').trim_matches('"').to_string(),
+            None => "bigint".to_string(),
+        };
+        let (primary_key, _) = take_option(options, "primary_key");
+        let name = match primary_key {
+            // A composite key's columns are among the table's own lines.
+            Some(primary_key) if primary_key.starts_with('[') => return None,
+            Some(primary_key) => unquote(&primary_key).unwrap_or(primary_key),
+            None => "id".to_string(),
+        };
+        if self.columns.iter().any(|column| column.name == name) {
+            return None;
+        }
+        Some((name, column_type))
+    }
+
+    /// Whether the search `query`, in lowercase, finds the table: by its
+    /// name or a column's.
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.name.to_lowercase().contains(query)
+            || self
+                .columns
+                .iter()
+                .any(|column| column.name.to_lowercase().contains(query))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +234,10 @@ pub(crate) fn parse_schema(text: &str) -> Schema {
                 continue;
             };
             let (method, arguments) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            if CONSTRAINT_METHODS.contains(&method) {
+                table.constraints.push(rest.to_string());
+                continue;
+            }
             let arguments = split_options(arguments);
             let Some((first, options)) = arguments.split_first() else {
                 continue;
@@ -247,6 +311,16 @@ pub(crate) fn parse_schema(text: &str) -> Schema {
                     });
                 }
             }
+            "add_check_constraint" => {
+                if let Some((table, rest)) = arguments.split_once(',')
+                    && let Some(table) = unquote(table)
+                    && let Some(found) = schema.tables.iter_mut().find(|found| found.name == table)
+                {
+                    found
+                        .constraints
+                        .push(format!("check_constraint {}", rest.trim()));
+                }
+            }
             "enable_extension" => schema.extensions.extend(unquote(arguments)),
             "create_enum" => {
                 let arguments = split_options(arguments);
@@ -307,6 +381,29 @@ pub(crate) fn is_schema_path(path: &str) -> bool {
     in_db && (file_name == "schema.rb" || file_name.ends_with("_schema.rb"))
 }
 
+/// Where the model of `table` may be, from the app's root: as
+/// `app/models/line_item.rb` for `line_items`, or in a module's folder, as
+/// `app/models/admin/user.rb` for `admin_users`.
+fn model_paths(table: &str) -> Vec<String> {
+    let mut paths = vec![format!("app/models/{}.rb", singularize(table))];
+    for (index, _) in table.match_indices('_') {
+        let (namespace, rest) = (&table[..index], &table[index + 1..]);
+        if !rest.is_empty() {
+            paths.push(format!(
+                "app/models/{}/{}.rb",
+                namespace.replace('_', "/"),
+                singularize(rest)
+            ));
+        }
+    }
+    paths
+}
+
+/// The app's root, from the path of a schema in its `db` folder.
+fn project_root(schema_path: &Path) -> Option<PathBuf> {
+    Some(schema_path.parent()?.parent()?.to_path_buf())
+}
+
 // The view
 
 pub(crate) struct SchemaView {
@@ -315,9 +412,11 @@ pub(crate) struct SchemaView {
     buffer: Entity<Buffer>,
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
+    search: Entity<InputField>,
     schema: Schema,
     /// The selected table, by index.
     selected: Option<usize>,
+    context_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -326,7 +425,7 @@ impl SchemaView {
         workspace: WeakEntity<Workspace>,
         project: Entity<Project>,
         buffer: Entity<Buffer>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.subscribe(&buffer, |this, _, event: &BufferEvent, cx| match event {
@@ -336,18 +435,224 @@ impl SchemaView {
             }
             _ => {}
         });
+        let search = cx.new(|cx| InputField::new(window, cx, "Search tables and columns…"));
+        let search_subscription = {
+            let this = cx.weak_entity();
+            let editor = search.read(cx).editor().clone();
+            editor.subscribe(
+                Box::new(move |event, _, cx| {
+                    if event == ErasedEditorEvent::BufferEdited {
+                        this.update(cx, |this, cx| this.search_changed(cx))
+                            .log_err();
+                    }
+                }),
+                window,
+                cx,
+            )
+        };
         let mut this = Self {
             workspace,
             project,
             buffer,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
+            search,
             schema: Schema::default(),
             selected: None,
-            _subscriptions: vec![subscription],
+            context_menu: None,
+            _subscriptions: vec![subscription, search_subscription],
         };
         this.reparse(cx);
         this
+    }
+
+    /// The tables the search shows, by index.
+    fn shown_tables(&self, cx: &App) -> Vec<usize> {
+        let query = self.search.read(cx).text(cx).trim().to_lowercase();
+        self.schema
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(_, table)| table.matches(&query))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown_tables(cx);
+        if self
+            .selected
+            .is_some_and(|selected| !shown.contains(&selected))
+        {
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.search.read(cx).editor().clone();
+        window.focus(&editor.focus_handle(cx), cx);
+        editor.select_all(window, cx);
+    }
+
+    /// Clears the search and gives the focus back to the tables, or else
+    /// lets Escape do what it does around the view.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let search_focused = self.search.focus_handle(cx).contains_focused(window, cx);
+        if self.search.read(cx).is_empty(cx) && !search_focused {
+            cx.propagate();
+            return;
+        }
+        let editor = self.search.read(cx).editor().clone();
+        editor.set_text("", window, cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn schema_path(&self, cx: &App) -> Option<PathBuf> {
+        let file = self.buffer.read(cx).file()?.as_local()?;
+        Some(file.abs_path(cx))
+    }
+
+    fn new_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_root) = self.schema_path(cx).as_deref().and_then(project_root) else {
+            self.show_error("Migrations can only be generated in a local project.", cx);
+            return;
+        };
+        let table = self
+            .selected
+            .and_then(|selected| self.schema.tables.get(selected))
+            .map(|table| table.name.clone());
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    let workspace_handle = cx.weak_entity();
+                    workspace.toggle_modal(window, cx, |window, cx| {
+                        let mut dialog = MigrationGeneratorDialog::new(
+                            workspace_handle,
+                            project_root,
+                            window,
+                            cx,
+                        );
+                        if let Some(table) = table {
+                            dialog.set_table(&table, window, cx);
+                        }
+                        dialog
+                    })
+                })
+                .log_err();
+        });
+    }
+
+    fn open_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = self
+            .selected
+            .and_then(|selected| self.schema.tables.get(selected))
+        else {
+            return;
+        };
+        let Some(project_root) = self.schema_path(cx).as_deref().and_then(project_root) else {
+            return;
+        };
+        let table_name = table.name.clone();
+        let candidates = model_paths(&table_name)
+            .into_iter()
+            .map(|path| project_root.join(path))
+            .collect::<Vec<_>>();
+        let fs = self.project.read(cx).fs().clone();
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut found = None;
+            for candidate in candidates {
+                if fs.is_file(&candidate).await {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            let Some(model_path) = found else {
+                this.update(cx, |this, cx| {
+                    this.show_error(
+                        format!("The app has no model for {table_name} in app/models."),
+                        cx,
+                    )
+                })?;
+                return anyhow::Ok(());
+            };
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(
+                        model_path,
+                        OpenOptions {
+                            focus: Some(true),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn show_error(&self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let message = message.into();
+        self.workspace
+            .update(cx, |workspace, cx| workspace.show_error(message, cx))
+            .log_err();
+    }
+
+    fn deploy_context_menu(
+        &mut self,
+        index: usize,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some(index);
+        let focus_handle = self.focus_handle.clone();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            menu.context(focus_handle)
+                .action("New Migration…", NewMigration.boxed_clone())
+                .separator()
+                .action("Show in Code", ShowTableInCode.boxed_clone())
+                .action("Open Model", OpenModel.boxed_clone())
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let subscription =
+            cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+                if this
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|(menu, _, _)| menu.focus_handle(cx).contains_focused(window, cx))
+                {
+                    window.focus(&this.focus_handle, cx);
+                }
+                this.context_menu = None;
+                cx.notify();
+            });
+        self.context_menu = Some((menu, position, subscription));
+        cx.notify();
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(div().flex_1().min_w_0().child(self.search.clone()))
+            .child(
+                Button::new("new-migration", "New Migration…")
+                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                    .tooltip(Tooltip::text(
+                        "Generates a migration, such as one that adds columns to the selected table.",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_migration(window, cx))),
+            )
     }
 
     fn reparse(&mut self, cx: &mut Context<Self>) {
@@ -362,15 +667,19 @@ impl SchemaView {
     }
 
     fn select_offset(&mut self, offset: isize, cx: &mut Context<Self>) {
-        let count = self.schema.tables.len();
-        if count == 0 {
+        let shown = self.shown_tables(cx);
+        let Some(last) = shown.len().checked_sub(1) else {
             return;
-        }
-        self.selected = Some(match self.selected {
-            Some(current) => current.saturating_add_signed(offset).min(count - 1),
-            None if offset < 0 => count - 1,
+        };
+        let position = match self
+            .selected
+            .and_then(|selected| shown.iter().position(|index| *index == selected))
+        {
+            Some(current) => current.saturating_add_signed(offset).min(last),
+            None if offset < 0 => last,
             None => 0,
-        });
+        };
+        self.selected = shown.get(position).copied();
         cx.notify();
     }
 
@@ -425,9 +734,6 @@ impl SchemaView {
                     Self::muted(format!("enum {name}: {}", values.join(", ")))
                 }),
             )
-            .child(Self::muted(
-                "Generated from the migrations. Change the schema with a migration.",
-            ))
             .into_any_element()
     }
 
@@ -454,6 +760,13 @@ impl SchemaView {
             .when(!table.options.is_empty(), |row| {
                 row.child(Self::muted(table.options.join(", ")))
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.deploy_context_menu(index, event.position, window, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.focus_handle, cx);
                 this.selected = Some(index);
@@ -462,6 +775,29 @@ impl SchemaView {
                     this.show_in_code(window, cx);
                 }
             }));
+        let primary_key = table.implicit_primary_key().map(|(name, column_type)| {
+            h_flex()
+                .w_full()
+                .py_0p5()
+                .child(Self::cell(
+                    Some(NAME_COLUMN_WIDTH),
+                    Label::new(name)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .buffer_font(cx)
+                        .truncate(),
+                ))
+                .child(Self::cell(
+                    Some(TYPE_COLUMN_WIDTH),
+                    Label::new(column_type)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .buffer_font(cx),
+                ))
+                .child(Self::cell(Some(NULL_COLUMN_WIDTH), Self::muted("not null")))
+                .child(Self::cell(Some(DEFAULT_COLUMN_WIDTH), Self::muted("")))
+                .child(Self::cell(None, Self::muted("primary key")))
+        });
         let column_header = h_flex()
             .w_full()
             .child(Self::cell(Some(NAME_COLUMN_WIDTH), Self::muted("Column")))
@@ -531,6 +867,12 @@ impl SchemaView {
                 .py_0p5()
                 .child(Self::cell(None, Self::muted(text).truncate()))
         });
+        let constraints = table.constraints.iter().map(|constraint| {
+            h_flex()
+                .w_full()
+                .py_0p5()
+                .child(Self::cell(None, Self::muted(constraint.clone()).truncate()))
+        });
         v_flex()
             .flex_none()
             .w_full()
@@ -539,9 +881,11 @@ impl SchemaView {
             .border_color(colors.border_variant)
             .child(heading)
             .child(column_header)
+            .children(primary_key)
             .children(columns)
             .children(indexes)
             .children(foreign_keys)
+            .children(constraints)
             .into_any_element()
     }
 }
@@ -605,27 +949,49 @@ impl Item for SchemaView {
 impl Render for SchemaView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors().clone();
-        let tables = self.schema.tables.clone();
-        let rows = tables
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
+        key_context.add("RailsSchemaView");
+        // Enter shows the selected table only while nothing is being typed.
+        if !self.search.focus_handle(cx).contains_focused(window, cx) {
+            key_context.add("not_editing");
+        }
+        let shown = self.shown_tables(cx);
+        let rows = shown
             .iter()
-            .enumerate()
-            .map(|(index, table)| self.render_table(index, table, cx))
+            .filter_map(|index| Some((*index, self.schema.tables.get(*index)?.clone())))
+            .map(|(index, table)| self.render_table(index, &table, cx))
             .collect::<Vec<_>>();
+        let message = if self.schema.tables.is_empty() {
+            Some("The schema has no tables yet.")
+        } else if shown.is_empty() {
+            Some("No tables match the search.")
+        } else {
+            None
+        };
         v_flex()
             .size_full()
             // The pane puts its toolbar above the item, so the item has to
             // shrink to fit under it rather than keep its content's height.
             .min_h_0()
-            .key_context("RailsSchemaView")
+            .key_context(key_context)
             .track_focus(&self.focus_handle)
             .bg(colors.editor_background)
             .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| this.select_offset(1, cx)))
             .on_action(
                 cx.listener(|this, _: &menu::SelectPrevious, _, cx| this.select_offset(-1, cx)),
             )
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.cancel(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ShowTableInCode, window, cx| this.show_in_code(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &NewMigration, window, cx| this.new_migration(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OpenModel, window, cx| this.open_model(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)),
+            )
+            .child(self.render_toolbar(cx))
             .child(self.render_summary(cx))
             // The scrollbar goes on a wrapper rather than on the list: on the
             // list it would scroll with the rows and count toward their height.
@@ -641,16 +1007,21 @@ impl Render for SchemaView {
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
                             .children(rows)
-                            .when(tables.is_empty(), |list| {
-                                list.child(
-                                    div()
-                                        .p_2()
-                                        .child(Self::muted("The schema has no tables yet.")),
-                                )
+                            .when_some(message, |list, message| {
+                                list.child(div().p_2().child(Self::muted(message)))
                             }),
                     )
                     .vertical_scrollbar_for(&self.scroll_handle, window, cx),
             )
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(Anchor::TopLeft)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }))
     }
 }
 
@@ -727,6 +1098,76 @@ end
             vec!["on_delete: :cascade"]
         );
         assert_eq!(&SCHEMA[taggings.start..taggings.start + 12], "create_table");
+    }
+
+    #[test]
+    fn test_constraints_and_primary_keys() {
+        let schema = parse_schema(
+            r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "products", id: :uuid, force: :cascade do |t|
+    t.decimal "price"
+    t.check_constraint "price > 0", name: "positive_price"
+  end
+
+  create_table "orders", primary_key: "number", force: :cascade do |t|
+    t.string "state"
+  end
+
+  create_table "taggings", id: false, force: :cascade do |t|
+    t.bigint "tag_id"
+  end
+
+  create_table "visits", force: :cascade do |t|
+  end
+
+  add_check_constraint "orders", "state <> ''", name: "state_present"
+end
+"#,
+        );
+        let products = &schema.tables[0];
+        assert_eq!(products.columns.len(), 1);
+        assert_eq!(
+            products.constraints,
+            vec!["check_constraint \"price > 0\", name: \"positive_price\""]
+        );
+        assert_eq!(
+            products.implicit_primary_key(),
+            Some(("id".to_string(), "uuid".to_string()))
+        );
+        let orders = &schema.tables[1];
+        assert_eq!(
+            orders.implicit_primary_key(),
+            Some(("number".to_string(), "bigint".to_string()))
+        );
+        assert_eq!(
+            orders.constraints,
+            vec!["check_constraint \"state <> ''\", name: \"state_present\""]
+        );
+        assert_eq!(schema.tables[2].implicit_primary_key(), None);
+        assert_eq!(
+            schema.tables[3].implicit_primary_key(),
+            Some(("id".to_string(), "bigint".to_string()))
+        );
+        assert!(products.matches("price"));
+        assert!(products.matches("prod"));
+        assert!(!products.matches("state"));
+    }
+
+    #[test]
+    fn test_model_paths() {
+        assert_eq!(
+            model_paths("admin_line_items"),
+            vec![
+                "app/models/admin_line_item.rb",
+                "app/models/admin/line_item.rb",
+                "app/models/admin/line/item.rb",
+            ]
+        );
+        assert_eq!(model_paths("people"), vec!["app/models/person.rb"]);
+        assert_eq!(
+            project_root(Path::new("/apps/blog/db/schema.rb")),
+            Some(PathBuf::from("/apps/blog"))
+        );
     }
 
     #[test]
