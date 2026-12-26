@@ -325,6 +325,15 @@ fn parse_puma(text: &str) -> Vec<Statement> {
     statements
 }
 
+/// The statements the editor shows: the settings, without the variables they
+/// use.
+fn parse_settings(text: &str) -> Vec<Statement> {
+    parse_puma(text)
+        .into_iter()
+        .filter(|statement| statement.kind == StatementKind::Call)
+        .collect()
+}
+
 /// The condition of the `if` or `unless` block `code` opens, as written.
 fn block_opener(code: &str) -> Option<String> {
     let first_word = code.split_whitespace().next()?;
@@ -535,7 +544,7 @@ impl PumaEditor {
     }
 
     fn reparse(&mut self, cx: &mut Context<Self>) {
-        self.statements = parse_puma(&self.buffer.read(cx).text());
+        self.statements = parse_settings(&self.buffer.read(cx).text());
         if self
             .selected
             .is_some_and(|selected| selected >= self.statements.len())
@@ -638,10 +647,7 @@ impl PumaEditor {
             );
             return;
         }
-        let directive = match statement.kind {
-            StatementKind::Assignment => None,
-            StatementKind::Call => known_directive(&statement.name),
-        };
+        let directive = known_directive(&statement.name);
         // A switch is only offered for a value that is `true` or `false`, so
         // other Ruby there stays editable as Ruby.
         let value_kind = match directive.map(Directive::kind) {
@@ -654,15 +660,9 @@ impl PumaEditor {
         let mut fields = Vec::new();
         match value_kind {
             DirectiveKind::Text => {
-                let (description, placeholder) = match (statement.kind, directive) {
-                    (StatementKind::Assignment, _) => (
-                        "The Ruby it's set to.",
-                        "ENV.fetch(\"RAILS_MAX_THREADS\", 3)",
-                    ),
-                    (StatementKind::Call, Some(directive)) => {
-                        (directive.description, directive.example)
-                    }
-                    (StatementKind::Call, None) => ("What it's given, as Ruby.", ""),
+                let (description, placeholder) = match directive {
+                    Some(directive) => (directive.description, directive.example),
+                    None => ("What it's given, as Ruby.", ""),
                 };
                 fields.push(
                     OptionField::text("value", "Value", description, placeholder)
@@ -723,7 +723,7 @@ impl PumaEditor {
         let index = self.selected;
         let insert = self.edit_handler(cx, move |text, built| {
             let (value, condition) = built.split_once('\n').unwrap_or((built, ""));
-            let statement = parse_puma(text).into_iter().nth(index?)?;
+            let statement = parse_settings(text).into_iter().nth(index?)?;
             let code = statement_code(statement.kind, &statement.name, value, condition);
             (text.get(statement.code.clone())? != code).then(|| (statement.code.clone(), code))
         });
@@ -734,7 +734,6 @@ impl PumaEditor {
         let existing = self
             .statements
             .iter()
-            .filter(|statement| statement.kind == StatementKind::Call)
             .map(|statement| statement.name.clone())
             .collect::<Vec<_>>();
         let mut choices = DIRECTIVES
@@ -963,10 +962,7 @@ impl PumaEditor {
                 .truncate()
                 .into_any_element()
         };
-        let name = match statement.kind {
-            StatementKind::Assignment => format!("{} =", statement.name),
-            StatementKind::Call => statement.name.clone(),
-        };
+        let name = statement.name.clone();
         let value = if statement.multiline {
             format!("{} …", statement.value)
         } else {
@@ -978,13 +974,9 @@ impl PumaEditor {
             (None, Some(block)) => format!("inside {block}"),
             (None, None) => String::new(),
         };
-        let name_color = match statement.kind {
-            StatementKind::Assignment => Color::Muted,
-            StatementKind::Call => Color::Accent,
-        };
         let description = known_directive(&statement.name).map(|directive| directive.description);
         Self::columns([
-            label(name, name_color, cx),
+            label(name, Color::Accent, cx),
             label(value, Color::Default, cx),
             label(condition, Color::Muted, cx),
         ])
@@ -1173,6 +1165,24 @@ plugin :solid_queue if ENV["SOLID_QUEUE_IN_PUMA"]
 # In other environments, only set the PID file if requested.
 pidfile ENV["PIDFILE"] if ENV["PIDFILE"]
 "#;
+
+    #[test]
+    fn test_parse_settings_leaves_out_variables() {
+        let text = "threads_count = ENV.fetch(\"RAILS_MAX_THREADS\", [\n  3\n].first)\nthreads threads_count, threads_count\nport 3000\n";
+        let settings = parse_settings(text);
+        assert_eq!(
+            settings
+                .iter()
+                .map(|statement| statement.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["threads", "port"]
+        );
+        // The variable's own lines don't become part of the setting before it.
+        assert_eq!(
+            text.get(settings[0].lines.clone()),
+            Some("threads threads_count, threads_count\n")
+        );
+    }
 
     #[test]
     fn test_parse_puma() {
