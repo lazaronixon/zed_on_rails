@@ -342,7 +342,7 @@ pub(crate) fn parse_gemfile(text: &str) -> Gemfile {
         let description = comment
             .take()
             .filter(|(_, lines)| !lines.iter().all(String::is_empty))
-            .map(|(start, lines)| (start, lines.join("\n")));
+            .map(|(start, lines)| (start, lines.join(" ")));
         if code == "end" {
             if let Some(Some(block)) = open_blocks.pop()
                 && let Some(block) = gemfile.blocks.get_mut(block)
@@ -451,12 +451,11 @@ fn gem_code(name: &str, requirements: &[String], options: &[GemOption]) -> Strin
 
 /// The edit that makes `gem` read `code`, described by `description`: only
 /// its statement changes while the description stays the same, so a comment
-/// after the statement stays as written; a new one goes on the lines above,
-/// as the Gemfiles Rails writes have it.
+/// over several lines or after the statement stays as written; a new one
+/// goes on the line above, as the Gemfiles Rails writes have it.
 fn gem_edit(text: &str, gem: &GemEntry, code: &str, description: &str) -> (Range<usize>, String) {
-    if comment_line(description, "")
-        == comment_line(gem.description.as_deref().unwrap_or_default(), "")
-    {
+    let description = description.trim();
+    if description == gem.description.as_deref().unwrap_or_default() {
         return (gem.statement.clone(), code.to_string());
     }
     let line_start = text
@@ -477,37 +476,22 @@ fn gem_edit(text: &str, gem: &GemEntry, code: &str, description: &str) -> (Range
 }
 
 fn description_field() -> OptionField {
-    OptionField::text_area(
+    OptionField::text(
         "description",
         "Description",
-        "What the gem is for. It's written as comment lines above the gem.",
+        "What the gem is for. It's written as a comment above the gem.",
         "Use Active Storage variants",
     )
 }
 
-/// `description` as comment lines, each ending in a newline, or nothing for
-/// none.
+/// `description` as a comment line, newline included, or nothing for none.
 fn comment_line(description: &str, indent: &str) -> String {
-    let lines = description.lines().map(str::trim).collect::<Vec<_>>();
-    let Some(first) = lines.iter().position(|line| !line.is_empty()) else {
-        return String::new();
-    };
-    let last = lines
-        .iter()
-        .rposition(|line| !line.is_empty())
-        .unwrap_or(first);
-    lines
-        .get(first..=last)
-        .unwrap_or_default()
-        .iter()
-        .map(|line| {
-            if line.is_empty() {
-                format!("{indent}#\n")
-            } else {
-                format!("{indent}# {line}\n")
-            }
-        })
-        .collect()
+    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if description.is_empty() {
+        String::new()
+    } else {
+        format!("{indent}# {description}\n")
+    }
 }
 
 fn requirements_from(text: &str) -> Vec<String> {
@@ -1441,8 +1425,8 @@ impl GemfileEditor {
         let insert = self.edit_handler(cx, move |text, gemfile, built| {
             let (label, code) = built.split_once('\n')?;
             let name = parse_gemfile(code).gems.first()?.name.clone();
-            // `insertion_edit` indents the first line; the comment's other
-            // lines and the gem's take the same indentation.
+            // `insertion_edit` indents the first line, the comment; the gem's
+            // line takes the same indentation.
             let code = code.replace('\n', &format!("\n{}", section_indent(gemfile, label)));
             Some((vec![insertion_edit(text, gemfile, label, &code)], name))
         });
@@ -1728,16 +1712,11 @@ impl GemfileEditor {
             (Some(_), None) => cell("not installed".to_string(), Color::Warning, cx),
             (None, None) => cell(String::new(), Color::Muted, cx),
         };
-        let description = Label::new(
-            gem.description
-                .as_deref()
-                .unwrap_or_default()
-                .replace('\n', " "),
-        )
-        .size(LabelSize::Small)
-        .color(Color::Muted)
-        .truncate()
-        .into_any_element();
+        let description = Label::new(gem.description.clone().unwrap_or_default())
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .truncate()
+            .into_any_element();
         Self::columns([
             cell(gem.name.clone(), Color::Accent, cx),
             version,
@@ -2277,21 +2256,12 @@ end
         assert!(edited.contains(
             "  # See https://guides.rubyonrails.org/debugging_rails_applications.html\n  gem \"debug\", require: false\n"
         ));
-        // A new one of several lines replaces the comment above.
+        // A new one replaces the comment above.
         let edited = apply(
             RAILS_GEMFILE,
-            vec![gem_edit(
-                RAILS_GEMFILE,
-                debug,
-                code,
-                "Debugger\n\nfor tests\n",
-            )],
+            vec![gem_edit(RAILS_GEMFILE, debug, code, "Debugger")],
         );
-        assert!(
-            edited.contains(
-                "do\n  # Debugger\n  #\n  # for tests\n  gem \"debug\", require: false\n"
-            )
-        );
+        assert!(edited.contains("do\n  # Debugger\n  gem \"debug\", require: false\n"));
         // None takes the comment away.
         let edited = apply(
             RAILS_GEMFILE,
@@ -2304,12 +2274,6 @@ end
         assert_eq!(
             apply(text, vec![gem_edit(text, gem, "gem \"a\"", "new")]),
             "# new\ngem \"a\"\n"
-        );
-        // A comment of several lines reads back with its lines.
-        let text = "# one\n# two\ngem \"a\"\n";
-        assert_eq!(
-            parse_gemfile(text).gems[0].description.as_deref(),
-            Some("one\ntwo")
         );
     }
 

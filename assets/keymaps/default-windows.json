@@ -1763,11 +1763,4 @@
       "delete": "gemfile_editor::DeleteGem",
     },
   },
-  {
-    "context": "RailsOptionsDialog > Editor && mode == auto_height",
-    "use_key_equivalents": true,
-    "bindings": {
-      "enter": "editor::Newline",
-    },
-  },
 ]

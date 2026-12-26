@@ -2,11 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use editor::Editor;
-use gpui::{
-    AnyElement, App, Entity, FocusHandle, Focusable as _, ScrollHandle, Subscription, WeakEntity,
-    Window,
-};
+use gpui::{AnyElement, App, Entity, FocusHandle, ScrollHandle, Subscription, WeakEntity, Window};
 use ui::{
     ContextMenu, Divider, DividerColor, DropdownMenu, DropdownStyle, IconPosition, Switch,
     ToggleState, prelude::*,
@@ -241,29 +237,6 @@ pub(crate) fn group(
 /// A text input at the width the dialogs' rows give their controls.
 pub(crate) fn text_input(input: &Entity<InputField>) -> impl IntoElement {
     div().w(rems(20.)).child(input.clone())
-}
-
-/// A text input of several lines, as wide as [`text_input`] and drawn like
-/// one.
-pub(crate) fn text_area(text_area: &Entity<Editor>, window: &Window, cx: &App) -> AnyElement {
-    let colors = cx.theme().colors();
-    let focus_handle = text_area.focus_handle(cx);
-    let focused = focus_handle.contains_focused(window, cx);
-    div()
-        .track_focus(&focus_handle.tab_index(0).tab_stop(true))
-        .w(rems(20.))
-        .px_2()
-        .py_1p5()
-        .rounded_md()
-        .bg(colors.editor_background)
-        .border_1()
-        .border_color(if focused {
-            colors.border_focused
-        } else {
-            colors.border_variant
-        })
-        .child(text_area.clone())
-        .into_any_element()
 }
 
 /// A switch that stores its new value in `this` with `set`.
