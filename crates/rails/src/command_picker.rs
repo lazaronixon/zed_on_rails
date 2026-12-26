@@ -47,7 +47,7 @@ use crate::{
     normalization_dialog::NormalizationDialog,
     options_dialog,
     rich_text_dialog::RichTextDialog,
-    run_bundle_command, run_kamal_command, run_rails_command,
+    run_bundle_command, run_kamal_command, run_mise_command, run_rails_command,
     scope_dialog::ScopeDialog,
     secure_password_dialog::SecurePasswordDialog,
     secure_token_dialog::SecureTokenDialog,
@@ -115,6 +115,8 @@ enum ChoiceRun {
     BundleCommand(Vec<String>),
     /// Runs `bin/kamal` with these arguments.
     KamalCommand(Vec<String>),
+    /// Runs `mise` with these arguments.
+    MiseCommand(Vec<String>),
     /// Opens the dialog that runs a command in this accessory's container.
     OpenKamalAccessoryExec(String),
     /// Opens this address in the browser.
@@ -2062,6 +2064,196 @@ pub(crate) fn toggle_bundle_input_picker(
     });
 }
 
+/// Tools Rails apps commonly ask mise for.
+const MISE_TOOLS: &[(&str, &str)] = &[
+    ("ruby", "The Ruby the app runs on"),
+    ("node", "For jsbundling-rails and cssbundling-rails"),
+    ("bun", "For jsbundling-rails with Bun"),
+    ("yarn", "For jsbundling-rails with Yarn"),
+    ("pnpm", "For jsbundling-rails with pnpm"),
+];
+
+/// Picks a common tool, or takes a typed `tool@version`, and adds it to the
+/// project's mise.toml with `mise use`.
+pub(crate) fn toggle_mise_use_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let arguments = |tool: &str| {
+        let mut arguments = vec!["use".to_string()];
+        arguments.extend(split_command_line(tool.trim()));
+        arguments
+    };
+    let choices = MISE_TOOLS
+        .iter()
+        .map(|(tool, detail)| CommandChoice {
+            run: ChoiceRun::MiseCommand(arguments(tool)),
+            label: tool.to_string(),
+            detail: format!("mise use · {detail}"),
+        })
+        .collect();
+    let workspace_handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        CommandPicker::new(
+            "Pick a tool, or type one with its version, as in ruby@3.4… (mise use)",
+            choices,
+            Some(Box::new(move |tool: &str| CommandChoice {
+                label: tool.to_string(),
+                detail: "mise use".to_string(),
+                run: ChoiceRun::MiseCommand(arguments(tool)),
+            })),
+            workspace_handle,
+            window,
+            cx,
+        )
+    });
+}
+
+/// The tools `mise ls --local --no-header` prints: each line starts with the
+/// tool's name.
+fn parse_mise_tools(output: &str) -> Vec<String> {
+    let mut tools = Vec::new();
+    for line in output.lines() {
+        if let Some(tool) = line.split_whitespace().next()
+            && !tools.iter().any(|known| known == tool)
+        {
+            tools.push(tool.to_string());
+        }
+    }
+    tools
+}
+
+/// The tasks `mise tasks ls --no-header` prints, with their descriptions.
+fn parse_mise_tasks(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (name, description) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            (!name.is_empty()).then(|| (name.to_string(), description.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Lists what `mise` prints for `list_arguments` in a picker of choices, and
+/// takes typed text too.
+fn toggle_mise_output_picker(
+    workspace: &mut Workspace,
+    list_arguments: &'static [&'static str],
+    placeholder: &'static str,
+    detail: &'static str,
+    choices_from_output: fn(&str) -> Vec<(String, String)>,
+    arguments: fn(&str) -> Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let output = project_output(
+                workspace,
+                PathBuf::from("mise"),
+                "mise",
+                project_root,
+                list_arguments
+                    .iter()
+                    .map(|argument| argument.to_string())
+                    .collect(),
+                false,
+                cx,
+            );
+            cx.spawn_in(window, async move |workspace, cx| {
+                let choices = choices_from_output(&output.await.log_err().unwrap_or_default())
+                    .into_iter()
+                    .map(|(name, description)| CommandChoice {
+                        run: ChoiceRun::MiseCommand(arguments(&name)),
+                        label: name,
+                        detail: if description.is_empty() {
+                            detail.to_string()
+                        } else {
+                            format!("{detail} · {description}")
+                        },
+                    })
+                    .collect();
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let workspace_handle = cx.weak_entity();
+                        workspace.toggle_modal(window, cx, |window, cx| {
+                            CommandPicker::new(
+                                placeholder,
+                                choices,
+                                Some(Box::new(move |text: &str| CommandChoice {
+                                    label: text.to_string(),
+                                    detail: detail.to_string(),
+                                    run: ChoiceRun::MiseCommand(arguments(text)),
+                                })),
+                                workspace_handle,
+                                window,
+                                cx,
+                            )
+                        });
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
+/// Picks one of the tools the project's mise config asks for, or takes a typed
+/// name, and removes it from that config with `mise unuse`.
+pub(crate) fn toggle_mise_unuse_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    toggle_mise_output_picker(
+        workspace,
+        &["ls", "--local", "--no-header"],
+        "Pick a tool, or type its name… (mise unuse)",
+        "mise unuse",
+        |output| {
+            parse_mise_tools(output)
+                .into_iter()
+                .map(|tool| (tool, String::new()))
+                .collect()
+        },
+        |tool| {
+            let mut arguments = vec!["unuse".to_string()];
+            arguments.extend(split_command_line(tool.trim()));
+            arguments
+        },
+        window,
+        cx,
+    );
+}
+
+/// Picks one of the project's mise tasks, or takes a typed name with its
+/// arguments, and runs it with `mise run`.
+pub(crate) fn toggle_mise_run_picker(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    toggle_mise_output_picker(
+        workspace,
+        &["tasks", "ls", "--no-header"],
+        "Pick a task, or type one with its arguments… (mise run)",
+        "mise run",
+        parse_mise_tasks,
+        |task| {
+            let mut arguments = vec!["run".to_string()];
+            arguments.extend(split_command_line(task.trim()));
+            arguments
+        },
+        window,
+        cx,
+    );
+}
+
 /// The settings a `.bundle/config` holds, by the name `bundle config` takes,
 /// with their values.
 fn parse_bundle_settings(config: &str) -> Vec<(String, String)> {
@@ -2750,6 +2942,15 @@ impl PickerDelegate for CommandPickerDelegate {
                     })
                     .log_err();
             }
+            ChoiceRun::MiseCommand(arguments) => {
+                let arguments = arguments.clone();
+                self.dismissed(window, cx);
+                self.workspace
+                    .update(cx, |workspace, cx| {
+                        run_mise_command(workspace, arguments, window, cx)
+                    })
+                    .log_err();
+            }
             ChoiceRun::OpenKamalAccessoryExec(accessory) => {
                 let accessory = accessory.clone();
                 let workspace = self.workspace.clone();
@@ -2989,6 +3190,24 @@ DEPENDENCIES
             vec!["bundler-graph", "bundler-why"]
         );
         assert!(parse_plugin_list("No plugins installed\n").is_empty());
+    }
+
+    #[test]
+    fn test_parse_mise_output() {
+        assert_eq!(
+            parse_mise_tools(
+                "ruby  3.4.13  ~/app/mise.toml  3.4\nnode  22.1.0  ~/app/mise.toml  22\nnode  20.0.0  ~/app/.nvmrc  20\n"
+            ),
+            vec!["ruby", "node"]
+        );
+        assert!(parse_mise_tools("").is_empty());
+        assert_eq!(
+            parse_mise_tasks("db:setup\nhello     Says hi\n\n"),
+            vec![
+                ("db:setup".to_string(), String::new()),
+                ("hello".to_string(), "Says hi".to_string()),
+            ]
+        );
     }
 
     #[test]

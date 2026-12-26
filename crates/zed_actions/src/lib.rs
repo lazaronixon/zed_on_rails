@@ -732,6 +732,45 @@ pub mod bundle {
     );
 }
 
+pub mod mise {
+    use gpui::actions;
+
+    actions!(
+        mise,
+        [
+            /// Installs the tools the project's mise config asks for, with `mise install`.
+            Install,
+            /// Picks a tool, such as ruby or node, or takes a typed `tool@version`, and adds it
+            /// to the project's mise.toml with `mise use`.
+            Use,
+            /// Picks one of the project's tools and removes it from its mise.toml with `mise unuse`.
+            Unuse,
+            /// Lists the project's tools that have newer versions, with `mise outdated`.
+            Outdated,
+            /// Upgrades the project's tools to the newest versions their config allows, with
+            /// `mise upgrade`, once confirmed.
+            Upgrade,
+            /// Lists the tools the project uses and the versions installed, with `mise ls --current`.
+            List,
+            /// Picks one of the project's mise tasks, or takes a typed name, and runs it with
+            /// `mise run`.
+            RunTask,
+            /// Lists the project's mise tasks with `mise tasks ls`.
+            Tasks,
+            /// Trusts the project's mise config so mise loads it, with `mise trust`.
+            Trust,
+            /// Prints the environment mise sets for the project, with `mise env`.
+            Env,
+            /// Looks for problems with mise's setup with `mise doctor`.
+            Doctor,
+            /// Removes tool versions no config uses anymore with `mise prune`, once confirmed.
+            Prune,
+            /// Shows mise's version with `mise version`.
+            Version,
+        ]
+    );
+}
+
 pub mod kamal {
     use gpui::actions;
 

@@ -317,6 +317,7 @@ pub fn init(cx: &mut App) {
         register_more_rails_actions(workspace);
         register_bundle_actions(workspace);
         register_kamal_actions(workspace);
+        register_mise_actions(workspace);
         workspace
             .register_action(
                 |workspace, _: &zed_actions::rails::NewProject, window, cx| {
@@ -1066,6 +1067,87 @@ fn register_bundle_actions(workspace: &mut Workspace) {
     register!(Help, command_picker::toggle_bundle_help_picker);
 }
 
+fn register_mise_actions(workspace: &mut Workspace) {
+    fn run(
+        arguments: &'static [&'static str],
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect();
+            run_mise_command(workspace, arguments, window, cx);
+        }
+    }
+
+    fn run_after_confirmation(
+        arguments: &'static [&'static str],
+        message: &'static str,
+        detail: &'static str,
+        label: &'static str,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |_, window, cx| {
+            after_confirmation(
+                message,
+                detail,
+                label,
+                window,
+                cx,
+                move |workspace, window, cx| {
+                    let arguments = arguments
+                        .iter()
+                        .map(|argument| argument.to_string())
+                        .collect();
+                    run_mise_command(workspace, arguments, window, cx)
+                },
+            );
+        }
+    }
+
+    macro_rules! register {
+        ($action:ident, $handler:expr) => {{
+            let handler = $handler;
+            workspace.register_action(
+                move |workspace, _: &zed_actions::mise::$action, window, cx| {
+                    handler(workspace, window, cx)
+                },
+            );
+        }};
+    }
+
+    register!(Install, run(&["install"]));
+    register!(Use, command_picker::toggle_mise_use_picker);
+    register!(Unuse, command_picker::toggle_mise_unuse_picker);
+    register!(Outdated, run(&["outdated"]));
+    register!(
+        Upgrade,
+        run_after_confirmation(
+            &["upgrade"],
+            "Upgrade the project's tools?",
+            "mise upgrade installs the newest version each tool's config allows and uses it \
+             from now on.",
+            "Upgrade",
+        )
+    );
+    register!(List, run(&["ls", "--current"]));
+    register!(RunTask, command_picker::toggle_mise_run_picker);
+    register!(Tasks, run(&["tasks", "ls"]));
+    register!(Trust, run(&["trust"]));
+    register!(Env, run(&["env"]));
+    register!(Doctor, run(&["doctor"]));
+    register!(
+        Prune,
+        run_after_confirmation(
+            &["prune"],
+            "Remove unused tool versions?",
+            "mise prune deletes every installed tool version that no mise config uses, \
+             for every project on this computer.",
+            "Prune",
+        )
+    );
+    register!(Version, run(&["version"]));
+}
+
 fn register_kamal_actions(workspace: &mut Workspace) {
     fn owned(arguments: &[&str]) -> Vec<String> {
         arguments
@@ -1463,6 +1545,17 @@ fn run_bundle_command(
     cx: &mut Context<Workspace>,
 ) {
     run_project_command(workspace, "bundle", "bundle", arguments, window, cx);
+}
+
+/// Runs a `mise` command, such as `install`, in the Rails project's directory
+/// in a new terminal tab and reports a failure as an error.
+fn run_mise_command(
+    workspace: &mut Workspace,
+    arguments: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    run_project_command(workspace, "mise", "mise", arguments, window, cx);
 }
 
 /// Runs `program` in the Rails project's directory in a new terminal tab,
