@@ -699,6 +699,9 @@
     "bindings": {
       "cmd-ctrl-r": "rails::Server",
       "cmd-ctrl-t": "rails::RunAllTests",
+      "cmd-ctrl-g": "rails::Generate",
+      "cmd-ctrl-m": "rails::DatabaseMigrate",
+      "cmd-ctrl-c": "rails::Console",
       "cmd-o": "workspace::Open",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
@@ -1824,17 +1827,23 @@
       "alt-down": "routes_editor::MoveRouteDown",
       "backspace": "routes_editor::DeleteRoute",
       "delete": "routes_editor::DeleteRoute",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
     },
   },
   {
     "context": "RailsGemfileEditor && not_editing",
     "use_key_equivalents": true,
     "bindings": {
-      "enter": "gemfile_editor::EditGem",
+      "enter": "gemfile_editor::ConfirmGem",
       "alt-up": "gemfile_editor::MoveGemUp",
       "alt-down": "gemfile_editor::MoveGemDown",
       "backspace": "gemfile_editor::DeleteGem",
       "delete": "gemfile_editor::DeleteGem",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
     },
   },
   {
@@ -1844,6 +1853,39 @@
       "enter": "database_editor::EditConnection",
       "backspace": "database_editor::DeleteConnection",
       "delete": "database_editor::DeleteConnection",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsCredentialsEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "credentials_editor::EditCredential",
+      "backspace": "credentials_editor::DeleteCredential",
+      "delete": "credentials_editor::DeleteCredential",
+    },
+  },
+  {
+    "context": "RailsGitignoreEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "gitignore_editor::EditPattern",
+      "backspace": "gitignore_editor::DeletePattern",
+      "delete": "gitignore_editor::DeletePattern",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsGithubFileEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "github_editor::EditRow",
+      "backspace": "github_editor::DeleteRow",
+      "delete": "github_editor::DeleteRow",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
     },
   },
   {
@@ -1853,6 +1895,8 @@
       "enter": "yaml_file_editor::EditRow",
       "backspace": "yaml_file_editor::DeleteRow",
       "delete": "yaml_file_editor::DeleteRow",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
     },
   },
   {
@@ -1864,13 +1908,36 @@
       "left": "fixtures_editor::SelectPreviousCell",
       "backspace": "fixtures_editor::DeleteFixture",
       "delete": "fixtures_editor::DeleteFixture",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
     },
   },
   {
     "context": "RailsSchemaView",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-f": "schema_editor::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsSchemaView && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
       "enter": "schema_editor::ShowTableInCode",
+    },
+  },
+  {
+    "context": "RailsGemfileLockView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-f": "gemfile_lock_editor::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsGemfileLockView && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "gemfile_lock_editor::ShowGemInCode",
     },
   },
   {
@@ -1882,6 +1949,8 @@
       "alt-down": "dockerfile_editor::MoveInstructionDown",
       "backspace": "dockerfile_editor::DeleteInstruction",
       "delete": "dockerfile_editor::DeleteInstruction",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
     },
   },
   {
@@ -1891,6 +1960,17 @@
       "enter": "ruby_calls_editor::EditCall",
       "backspace": "ruby_calls_editor::DeleteCall",
       "delete": "ruby_calls_editor::DeleteCall",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsRubyVersionEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "ruby_version_editor::UseRubyVersion",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
     },
   },
   {
@@ -1900,15 +1980,42 @@
       "enter": "puma_editor::EditPumaSetting",
       "backspace": "puma_editor::DeletePumaSetting",
       "delete": "puma_editor::DeletePumaSetting",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
     },
   },
   {
     "context": "RailsConfigEditor && not_editing",
     "use_key_equivalents": true,
     "bindings": {
-      "enter": "config_editor::EditSetting",
+      "enter": "config_editor::ConfirmSetting",
       "backspace": "config_editor::DeleteSetting",
       "delete": "config_editor::DeleteSetting",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsMiseEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "mise_editor::EditRow",
+      "backspace": "mise_editor::DeleteRow",
+      "delete": "mise_editor::DeleteRow",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsListEditor && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "list_editor::EditItem",
+      "backspace": "list_editor::DeleteItem",
+      "delete": "list_editor::DeleteItem",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
     },
   },
   {
@@ -1916,8 +2023,11 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "locale_editor::EditTranslation",
-      "backspace": "locale_editor::RemoveTranslation",
-      "delete": "locale_editor::RemoveTranslation",
+      "backspace": "locale_editor::DeleteTranslation",
+      "delete": "locale_editor::DeleteTranslation",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
     },
   },
 ]

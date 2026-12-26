@@ -22,6 +22,7 @@ use crate::{
     project_facts::{self, ProjectFacts, Source},
     run_bundle_command, run_interactive_command, run_kamal_command, run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
+    test_tasks::{TestFramework, detect_test_framework},
     with_rails_project_root,
 };
 
@@ -30,6 +31,9 @@ pub(crate) struct OptionField {
     /// The choice or text field, by key, and the values of it under which
     /// this field shows; it always shows when `None`.
     shown_when: Option<(&'static str, ShownWhen)>,
+    /// A second condition the field shows under, besides `shown_when`, such
+    /// as the kind picked in a dialog that holds the fields of several.
+    shown_within: Option<(&'static str, ShownWhen)>,
     /// For a text field drawn as a select: where its items come from, whether
     /// it holds several of them, and the kind of select.
     suggestions: Option<(Source, bool, SelectKind)>,
@@ -69,7 +73,7 @@ enum FieldKind {
         key: &'static str,
         title: SharedString,
         description: SharedString,
-        placeholder: &'static str,
+        placeholder: SharedString,
     },
     Switch {
         key: &'static str,
@@ -120,6 +124,7 @@ impl OptionField {
         Self {
             kind,
             shown_when: None,
+            shown_within: None,
             suggestions: None,
             initial: None,
             placeholder_from: None,
@@ -224,13 +229,13 @@ impl OptionField {
         key: &'static str,
         title: impl Into<SharedString>,
         description: impl Into<SharedString>,
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
     ) -> Self {
         Self::new(FieldKind::Text {
             key,
             title: title.into(),
             description: description.into(),
-            placeholder,
+            placeholder: placeholder.into(),
         })
     }
 
@@ -289,6 +294,17 @@ impl OptionField {
         condition: impl Fn(&str) -> bool + 'static,
     ) -> Self {
         self.shown_when = Some((key, Rc::new(condition)));
+        self
+    }
+
+    /// Shows this field only while the choice field `key` has `condition`
+    /// met, as well as under its own `shown_when`; hidden, it holds no value.
+    pub(crate) fn shown_within(
+        mut self,
+        key: &'static str,
+        condition: impl Fn(&str) -> bool + 'static,
+    ) -> Self {
+        self.shown_within = Some((key, Rc::new(condition)));
         self
     }
 
@@ -481,7 +497,9 @@ pub(crate) struct OptionsDialog {
     /// For the fields filled from another field's value, by index: the value
     /// last filled from, and the text filled in.
     filled: Vec<(usize, String, String)>,
-    error: Option<&'static str>,
+    /// Whether the footer says why the dialog can't run yet: once a field
+    /// has changed or Enter was pressed, not while it's still untouched.
+    show_error: bool,
     project_root: Option<PathBuf>,
     facts: ProjectFacts,
     _load_facts: Task<()>,
@@ -587,7 +605,7 @@ impl OptionsDialog {
             show_preview: true,
             documentation,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             spec,
             inputs,
             switches,
@@ -596,7 +614,7 @@ impl OptionsDialog {
             picked,
             placeholders: Vec::new(),
             filled: Vec::new(),
-            error: None,
+            show_error: false,
             project_root,
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
@@ -613,7 +631,7 @@ impl OptionsDialog {
                 None => picked.push(item),
             }
         }
-        self.error = None;
+        self.show_error = true;
         cx.notify();
     }
 
@@ -642,7 +660,7 @@ impl OptionsDialog {
             Box::new(move |event, _, cx| {
                 if event == ErasedEditorEvent::BufferEdited {
                     this.update(cx, |this, cx| {
-                        this.error = None;
+                        this.show_error = true;
                         cx.notify();
                     })
                     .log_err();
@@ -656,20 +674,25 @@ impl OptionsDialog {
     /// Whether the field at `index` shows, given the choices made so far. A
     /// field that depends on a hidden choice field is hidden too.
     fn is_shown(&self, index: usize, cx: &App) -> bool {
-        let Some((key, condition)) = self
-            .spec
-            .fields
-            .get(index)
-            .and_then(|field| field.shown_when.as_ref())
-        else {
-            return true;
+        let Some(field) = self.spec.fields.get(index) else {
+            return false;
         };
+        [&field.shown_within, &field.shown_when]
+            .into_iter()
+            .flatten()
+            .all(|(key, condition)| self.condition_holds(index, key, condition, cx))
+    }
+
+    /// Whether the value of the shown field `key`, other than the field at
+    /// `index`, meets `condition`. Several fields may have the same key, each
+    /// for a different choice of another field; the shown one counts.
+    fn condition_holds(&self, index: usize, key: &str, condition: &ShownWhen, cx: &App) -> bool {
         self.spec
             .fields
             .iter()
             .enumerate()
-            .find(|(choice_index, field)| field.key() == *key && *choice_index != index)
-            .filter(|(choice_index, _)| self.is_shown(*choice_index, cx))
+            .filter(|(choice_index, field)| field.key() == key && *choice_index != index)
+            .find(|(choice_index, _)| self.is_shown(*choice_index, cx))
             .and_then(|(choice_index, field)| match &field.kind {
                 FieldKind::Choice { choices, .. } => self
                     .selections
@@ -990,8 +1013,8 @@ impl OptionsDialog {
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let command = match (self.spec.build)(&self.values(cx)) {
             Ok(command) => command,
-            Err(error) => {
-                self.error = Some(error);
+            Err(_) => {
+                self.show_error = true;
                 cx.notify();
                 return;
             }
@@ -1120,19 +1143,6 @@ impl OptionsDialog {
         cx: &App,
     ) -> Vec<AnyElement> {
         if !self.show_preview {
-            let mut items = items;
-            if let Err(error) = command {
-                items.push(
-                    div()
-                        .py_1()
-                        .child(
-                            Label::new(*error)
-                                .size(LabelSize::Small)
-                                .color(Color::Error),
-                        )
-                        .into_any_element(),
-                );
-            }
             return items;
         }
         if self.editor.is_some() || self.insert_with.is_some() {
@@ -1250,6 +1260,7 @@ impl OptionsDialog {
                                     if let Some(switch) = this.switches.get_mut(index) {
                                         *switch = on;
                                     }
+                                    this.show_error = true;
                                     cx.notify();
                                 })
                                 .log_err();
@@ -1276,6 +1287,7 @@ impl OptionsDialog {
                                         if let Some(selection) = this.selections.get_mut(index) {
                                             *selection = choice_index;
                                         }
+                                        this.show_error = true;
                                         cx.notify();
                                     })
                                     .log_err();
@@ -1341,6 +1353,7 @@ impl Render for OptionsDialog {
         self.update_filled_fields(&values, window, cx);
         let command = (self.spec.build)(&values);
         let can_run = command.is_ok();
+        let error = command.as_ref().err().copied().filter(|_| self.show_error);
         let items = self.render_fields(window, cx);
         let items = self.render_preview(items, &command, cx);
         let items = self.content.render(items, cx);
@@ -1350,23 +1363,15 @@ impl Render for OptionsDialog {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(40.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(
                 Modal::new(self.spec.id, Some(self.content.scroll_handle()))
@@ -1379,9 +1384,7 @@ impl Render for OptionsDialog {
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(self.error.map(|error| {
-                                Label::new(error).size(LabelSize::Small).color(Color::Error)
-                            }))
+                            .start_slot::<Label>(error.map(settings_layout::error_label))
                             .end_slot(
                                 h_flex()
                                     .gap_1()
@@ -1412,17 +1415,53 @@ fn open(
     cx: &mut Context<Workspace>,
 ) {
     let workspace_handle = cx.weak_entity();
+    let documentation = command_documentation(spec.id);
     workspace.toggle_modal(window, cx, |window, cx| {
         OptionsDialog::new(
             workspace_handle,
             None,
             Some(project_root),
-            None,
+            documentation,
             spec,
             window,
             cx,
         )
     });
+}
+
+/// The guide that explains the command a dialog runs, by the dialog's id.
+fn command_documentation(id: &str) -> Option<String> {
+    let page = match id {
+        "rails-server-options" => "command_line.html#bin-rails-server",
+        "rails-runner-options" => "command_line.html#bin-rails-runner",
+        "rails-test-options" | "rails-rspec-options" => "testing.html#running-tests",
+        "rails-credentials-fetch" | "rails-credentials-edit" | "rails-credentials-show" => {
+            "security.html#custom-credentials"
+        }
+        "rails-notes" => "command_line.html#bin-rails-notes",
+        "rails-time-zones" => "command_line.html#bin-rails-time-zones-all",
+        "rails-assets-clean" => "asset_pipeline.html",
+        "rails-template-dependencies" => "caching_with_rails.html#dependencies",
+        "rails-plugin-new" => "engines.html#generating-an-engine",
+        "kamal-logs" | "kamal-exec" => {
+            return Some("https://kamal-deploy.org/docs/commands/app/".to_string());
+        }
+        "kamal-secrets-fetch" | "kamal-secrets-extract" => {
+            return Some("https://kamal-deploy.org/docs/commands/secrets/".to_string());
+        }
+        "bundle-outdated" => {
+            return Some("https://bundler.io/man/bundle-outdated.1.html".to_string());
+        }
+        "bundle-update" => return Some("https://bundler.io/man/bundle-update.1.html".to_string()),
+        "bundle-install" => {
+            return Some("https://bundler.io/man/bundle-install.1.html".to_string());
+        }
+        "bundle-config-set" => {
+            return Some("https://bundler.io/man/bundle-config.1.html".to_string());
+        }
+        _ => return None,
+    };
+    Some(settings_layout::guide_url(page))
 }
 
 fn insert_code(
@@ -1490,17 +1529,34 @@ pub(crate) fn insert_declaration_with(
     }
     let classes = containers.clone();
     containers.extend(routes_block(&lines));
-    let placement = placement(&lines, cursor_row, &containers, &methods, code);
+    let code = code.trim_end_matches('\n');
+    let (code, placement) = match concern_target(&lines, &containers, cursor_row, code) {
+        Some(ConcernTarget::Included(block)) => (
+            code.to_string(),
+            placement(&lines, cursor_row, &[block], &methods, code),
+        ),
+        Some(ConcernTarget::Module(module)) => {
+            let wrapped = included_block(code);
+            // Past the module's end, so the block goes after its declarations
+            // rather than wherever the cursor is.
+            let placement = placement(&lines, *module.end() + 1, &[module], &methods, &wrapped);
+            (wrapped, placement)
+        }
+        None => (
+            code.to_string(),
+            placement(&lines, cursor_row, &containers, &methods, code),
+        ),
+    };
+    let code = code.as_str();
     let line_count = lines.len() as u32;
     let row = placement.row;
-    let code = code.trim_end_matches('\n');
 
     let mut defined = project_facts::defined_methods(&text);
     defined.extend(project_facts::defined_methods(code));
     let missing = referenced_methods(code)
         .into_iter()
         .filter(|method| !defined.contains(method) && !is_provided(method, facts))
-        .map(|method| method_signature(code, method))
+        .map(|method| method_definition(code, method))
         .collect::<Vec<_>>();
     let private_methods = classes
         .iter()
@@ -1610,14 +1666,135 @@ fn split_at_blank_lines(text: &str) -> Vec<String> {
     pieces
 }
 
-/// The name and parameters of the empty definition of `method`, which `code`
-/// names: Rails calls a `reject_if:` method with the nested attributes.
-fn method_signature(code: &str, method: String) -> String {
-    if code.contains(&format!("reject_if: :{method}")) {
+/// The definition to add for `method`, which `code` names, unindented: empty,
+/// except that an around callback must yield to run what it wraps, and a
+/// custom validation adds an error. Rails calls a `reject_if:` method with
+/// the nested attributes.
+fn method_definition(code: &str, method: String) -> String {
+    let symbol = format!(":{method}");
+    let names_method = |line: &str| {
+        line.split(|character: char| character == ',' || character.is_whitespace())
+            .any(|word| word == symbol)
+    };
+    let called_by = |calls: &dyn Fn(&str) -> bool| {
+        code.lines().any(|line| {
+            let line = line.trim();
+            calls(first_word(line)) && names_method(line)
+        })
+    };
+    let signature = if code.contains(&format!("reject_if: {symbol}")) {
         format!("{method}(attributes)")
     } else {
         method
+    };
+    let body =
+        if called_by(&|call| call.starts_with("around_") || call.starts_with("prepend_around_")) {
+            "  yield\n"
+        } else if called_by(&|call| call == "validate") {
+            "  errors.add(:base, :invalid)\n"
+        } else {
+            ""
+        };
+    format!("def {signature}\n{body}end")
+}
+
+/// The first words of the code that stays in a concern's module rather than
+/// going in its `included do` block: what defines the module's own methods
+/// and constants, or includes other modules, which a concern does itself.
+const CONCERN_MODULE_CALLS: &[&str] = &[
+    "include",
+    "extend",
+    "prepend",
+    "included",
+    "class_methods",
+    "prepended",
+    "def",
+    "private",
+    "protected",
+    "public",
+    "module_function",
+    "private_constant",
+    "attr_accessor",
+    "attr_reader",
+    "attr_writer",
+    "alias_method",
+    "delegate",
+    "delegate_missing_to",
+    "deprecate",
+    "mattr_accessor",
+    "mattr_reader",
+    "mattr_writer",
+    "cattr_accessor",
+    "cattr_reader",
+    "cattr_writer",
+    "thread_mattr_accessor",
+    "thread_cattr_accessor",
+];
+
+/// Where code that runs in the including class goes in a module that
+/// extends ActiveSupport::Concern.
+#[derive(Debug, PartialEq)]
+enum ConcernTarget {
+    /// The rows of its `included do` block.
+    Included(std::ops::RangeInclusive<u32>),
+    /// The rows of the module, which has no `included do` block yet.
+    Module(std::ops::RangeInclusive<u32>),
+}
+
+/// Where `code` goes when the file's code is a concern and `code` must run
+/// in the class that includes it, such as `has_many` or `validates`; `None`
+/// otherwise.
+fn concern_target(
+    lines: &[&str],
+    containers: &[std::ops::RangeInclusive<u32>],
+    cursor_row: u32,
+    code: &str,
+) -> Option<ConcernTarget> {
+    if CONCERN_MODULE_CALLS.contains(&first_word(code)) {
+        return None;
     }
+    let line = |row: u32| lines.get(row as usize).copied().unwrap_or("");
+    let body_indent = |container: &std::ops::RangeInclusive<u32>| {
+        (container.start() + 1..*container.end())
+            .find(|row| !line(*row).trim().is_empty())
+            .map(|row| indentation(line(row)))
+    };
+    let concern = containers
+        .iter()
+        .filter(|container| first_word(line(*container.start())) == "module")
+        .filter(|container| {
+            let indent = body_indent(container);
+            (container.start() + 1..*container.end()).any(|row| {
+                line(row).trim() == "extend ActiveSupport::Concern"
+                    && Some(indentation(line(row))) == indent
+            })
+        })
+        .max_by_key(|container| (container.contains(&cursor_row), *container.start()))?;
+    let indent = body_indent(concern)?;
+    let start = (concern.start() + 1..*concern.end())
+        .find(|row| line(*row).trim() == "included do" && indentation(line(*row)) == indent);
+    let Some(start) = start else {
+        return Some(ConcernTarget::Module(concern.clone()));
+    };
+    let end = (start + 1..*concern.end())
+        .find(|row| line(*row).trim() == "end" && indentation(line(*row)) == indent)?;
+    Some(ConcernTarget::Included(start..=end))
+}
+
+/// `code` inside a new `included do` block.
+fn included_block(code: &str) -> String {
+    let body = code
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("included do\n{body}\nend")
 }
 
 /// The methods `code` names that its class must define: those a callback, a
@@ -1738,7 +1915,7 @@ fn is_provided(name: &str, facts: Option<&ProjectFacts>) -> bool {
         || facts.is_some_and(|facts| facts.provides_method(name))
 }
 
-/// Where empty definitions of `methods` go in the class at `class`, and their
+/// Where the definitions `methods` go in the class at `class`, and their
 /// text, unindented, to insert at the start of that row: under its `private`,
 /// which is added when it has none.
 fn private_methods(
@@ -1775,7 +1952,8 @@ fn private_methods(
         if index > 0 || private_row.is_none() || !after_blank_line {
             text.push('\n');
         }
-        text.push_str(&format!("def {method}\nend\n"));
+        text.push_str(method);
+        text.push('\n');
     }
     if row != end {
         text.push('\n');
@@ -2007,6 +2185,34 @@ pub(crate) fn open_without_preview(
     open_handled(workspace, spec, documentation, insert, false, window, cx);
 }
 
+/// Like [`open_without_preview`], with fields that offer what the project at
+/// `project_root` holds, such as its jobs or databases.
+pub(crate) fn open_without_preview_in_project(
+    workspace: &mut Workspace,
+    spec: OptionsSpec,
+    documentation: String,
+    insert: InsertHandler,
+    project_root: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let workspace_handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        let mut dialog = OptionsDialog::new(
+            workspace_handle,
+            None,
+            Some(project_root),
+            Some(documentation),
+            spec,
+            window,
+            cx,
+        );
+        dialog.insert_with = Some(insert);
+        dialog.show_preview = false;
+        dialog
+    });
+}
+
 fn open_handled(
     workspace: &mut Workspace,
     spec: OptionsSpec,
@@ -2082,12 +2288,16 @@ fn server_command(values: &OptionValues) -> Result<DialogCommand, &'static str> 
     let mut arguments = vec!["server".to_string()];
     if let Some(port) = number(
         values.text("port"),
-        "The port must be a number, such as 3001.",
+        "Port takes a whole number, such as 3001.",
     )? {
         arguments.push(format!("--port={port}"));
     }
     if values.choice("binding") == OTHER_DEVICES {
         arguments.push("--binding=0.0.0.0".to_string());
+    }
+    let environment = values.text("environment");
+    if !environment.is_empty() {
+        arguments.push(format!("--environment={environment}"));
     }
     // The server runs in its own terminal tab, like Run Project.
     Ok(DialogCommand::RailsInteractive {
@@ -2098,20 +2308,35 @@ fn server_command(values: &OptionValues) -> Result<DialogCommand, &'static str> 
 
 const OTHER_DEVICES: &str = "This computer and other devices";
 
+/// The environments every Rails app has, offered before one's own.
+const ENVIRONMENTS: &[&str] = &["development", "test", "production"];
+
 fn server_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-server-options",
         title: "Start Server".into(),
-        description: "Starts rails server. Leave a field empty to use its default.".into(),
+        description: "Starts the app's server, with bin/rails server.".into(),
         run_label: "Start",
         fields: vec![
-            OptionField::text("port", "Port", "The port to listen on.", "3000"),
+            OptionField::text(
+                "port",
+                "Port",
+                "The port to listen on. Leave empty for 3000.",
+                "3000",
+            ),
             OptionField::choice(
                 "binding",
                 "Reachable from",
                 "Other devices on the network, such as a phone, need the second.",
                 vec!["This computer".to_string(), OTHER_DEVICES.to_string()],
             ),
+            OptionField::text(
+                "environment",
+                "Environment",
+                "The environment the app runs in. Leave empty for development.",
+                "development",
+            )
+            .suggest(Source::Fixed(ENVIRONMENTS), false),
         ],
         build: Rc::new(server_command),
     }
@@ -2120,7 +2345,7 @@ fn server_spec() -> OptionsSpec {
 fn run_code_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let code = values.text("code");
     if code.is_empty() {
-        return Err("Type the Ruby code to run.");
+        return Err("Enter the code to run.");
     }
     // The code is one argument, so `runner` gets it as typed.
     Ok(DialogCommand::Rails(vec![
@@ -2133,7 +2358,7 @@ fn run_code_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-runner-options",
         title: "Run Code".into(),
-        description: "Runs Ruby code with the app loaded, with rails runner.".into(),
+        description: "Runs Ruby code with the app loaded, with bin/rails runner.".into(),
         run_label: "Run",
         fields: vec![OptionField::text(
             "code",
@@ -2145,53 +2370,95 @@ fn run_code_spec() -> OptionsSpec {
     }
 }
 
-fn test_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
-    let mut arguments = vec!["test".to_string()];
-    arguments.extend(split_words(values.text("paths")));
+fn test_command(
+    framework: TestFramework,
+    values: &OptionValues,
+) -> Result<DialogCommand, &'static str> {
+    let paths = split_words(values.text("paths"));
     let name = values.text("name");
-    if !name.is_empty() {
-        arguments.push(format!("--name={name}"));
-    }
-    if let Some(seed) = number(
+    let seed = number(
         values.text("seed"),
-        "The seed must be a number, such as 12345.",
-    )? {
-        arguments.push(format!("--seed={seed}"));
+        "Seed takes a whole number, such as 12345.",
+    )?;
+    match framework {
+        TestFramework::Minitest => {
+            let mut arguments = vec!["test".to_string()];
+            arguments.extend(paths);
+            if !name.is_empty() {
+                arguments.push(format!("--name={name}"));
+            }
+            if let Some(seed) = seed {
+                arguments.push(format!("--seed={seed}"));
+            }
+            if values.switch("fail_fast") {
+                arguments.push("--fail-fast".to_string());
+            }
+            if values.switch("verbose") {
+                arguments.push("--verbose".to_string());
+            }
+            Ok(DialogCommand::Rails(arguments))
+        }
+        TestFramework::Rspec => {
+            let mut arguments = vec!["exec".to_string(), "rspec".to_string()];
+            arguments.extend(paths);
+            if !name.is_empty() {
+                arguments.push(format!("--example={name}"));
+            }
+            if let Some(seed) = seed {
+                arguments.push(format!("--seed={seed}"));
+            }
+            if values.switch("fail_fast") {
+                arguments.push("--fail-fast".to_string());
+            }
+            if values.switch("verbose") {
+                arguments.push("--format=documentation".to_string());
+            }
+            Ok(DialogCommand::Bundle(arguments))
+        }
     }
-    if values.switch("fail_fast") {
-        arguments.push("--fail-fast".to_string());
-    }
-    if values.switch("verbose") {
-        arguments.push("--verbose".to_string());
-    }
-    Ok(DialogCommand::Rails(arguments))
 }
 
-fn test_spec() -> OptionsSpec {
+fn test_spec(framework: TestFramework) -> OptionsSpec {
+    let (id, description, paths_description, paths_placeholder) = match framework {
+        TestFramework::Minitest => (
+            "rails-test-options",
+            "Runs the tests, with bin/rails test.",
+            "Folders or files to run. A file with :line, such as \
+             test/models/user_test.rb:12, runs one test. Leave empty for all.",
+            "All tests",
+        ),
+        TestFramework::Rspec => (
+            "rails-rspec-options",
+            "Runs the specs, with bundle exec rspec.",
+            "Folders or files to run. A file with :line, such as \
+             spec/models/user_spec.rb:12, runs one example. Leave empty for all.",
+            "All specs",
+        ),
+    };
+    let paths = OptionField::text("paths", "Paths", paths_description, paths_placeholder);
+    let paths = match framework {
+        TestFramework::Minitest => paths.suggest(Source::TestPaths, true),
+        TestFramework::Rspec => paths,
+    };
     OptionsSpec {
-        id: "rails-test-options",
+        id,
         title: "Run Tests".into(),
-        description: "Runs rails test. Leave a field empty to use its default.".into(),
+        description: description.into(),
         run_label: "Run",
         fields: vec![
-            OptionField::text(
-                "paths",
-                "Paths",
-                "Folders or files to run. Type a file with :line, such as \
-                 test/models/user_test.rb:12, to run one test. Leave empty for all.",
-                "All tests",
-            )
-            .suggest(Source::TestPaths, true),
+            paths,
             OptionField::text(
                 "name",
                 "Name",
-                "Only the tests with this name, or matching this /pattern/.",
+                "Only the tests with this name, or matching this /pattern/. Leave empty \
+                 for all.",
                 "/valid/",
             ),
             OptionField::text(
                 "seed",
                 "Seed",
-                "The seed a run printed, to run the tests in its order again.",
+                "The seed a run printed, to run the tests in its order again. Leave empty \
+                 for a random order.",
                 "12345",
             ),
             OptionField::switch(
@@ -2203,38 +2470,98 @@ fn test_spec() -> OptionsSpec {
             OptionField::switch(
                 "verbose",
                 "Verbose",
-                "Print each test's name and how long it took.",
+                "Print each test's name as it runs.",
                 false,
             ),
         ],
-        build: Rc::new(test_command),
+        build: Rc::new(move |values| test_command(framework, values)),
     }
+}
+
+/// `--environment` for the credentials of `environment`, or nothing for the
+/// shared ones in config/credentials.yml.enc.
+fn credentials_environment(values: &OptionValues) -> Vec<String> {
+    let environment = values.text("environment");
+    if environment.is_empty() {
+        Vec::new()
+    } else {
+        vec!["--environment".to_string(), environment.to_string()]
+    }
+}
+
+fn credentials_environment_field() -> OptionField {
+    OptionField::text(
+        "environment",
+        "Environment",
+        "The environment whose own credentials, in config/credentials, to use. Leave empty \
+         for the shared ones in config/credentials.yml.enc.",
+        "Shared",
+    )
+    .suggest(Source::Fixed(ENVIRONMENTS), false)
 }
 
 fn credentials_fetch_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let key = values.text("key");
     if key.is_empty() {
-        return Err("Type the key to fetch.");
+        return Err("Enter the key.");
     }
-    Ok(DialogCommand::Rails(vec![
-        "credentials:fetch".to_string(),
-        key.to_string(),
-    ]))
+    let mut arguments = vec!["credentials:fetch".to_string(), key.to_string()];
+    arguments.extend(credentials_environment(values));
+    Ok(DialogCommand::Rails(arguments))
 }
 
 fn credentials_fetch_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-credentials-fetch",
         title: "Fetch Credential".into(),
-        description: "Prints one value from the credentials with rails credentials:fetch.".into(),
+        description: "Prints one value from the credentials, with bin/rails credentials:fetch."
+            .into(),
         run_label: "Fetch",
-        fields: vec![OptionField::text(
-            "key",
-            "Key",
-            "The value's key, with dots between nested keys.",
-            "aws.access_key_id",
-        )],
+        fields: vec![
+            OptionField::text(
+                "key",
+                "Key",
+                "The value's key, with dots between nested keys.",
+                "aws.access_key_id",
+            ),
+            credentials_environment_field(),
+        ],
         build: Rc::new(credentials_fetch_command),
+    }
+}
+
+fn credentials_show_spec() -> OptionsSpec {
+    OptionsSpec {
+        id: "rails-credentials-show",
+        title: "Show Credentials".into(),
+        description: "Prints the decrypted credentials, with bin/rails credentials:show.".into(),
+        run_label: "Show",
+        fields: vec![credentials_environment_field()],
+        build: Rc::new(|values| {
+            let mut arguments = vec!["credentials:show".to_string()];
+            arguments.extend(credentials_environment(values));
+            Ok(DialogCommand::Rails(arguments))
+        }),
+    }
+}
+
+fn credentials_edit_spec() -> OptionsSpec {
+    OptionsSpec {
+        id: "rails-credentials-edit",
+        title: "Edit Credentials".into(),
+        description: "Opens the decrypted credentials in a tab, with bin/rails \
+                      credentials:edit. Close the tab to encrypt them again."
+            .into(),
+        run_label: "Edit",
+        fields: vec![credentials_environment_field()],
+        build: Rc::new(|values| {
+            let mut arguments = vec!["credentials:edit".to_string()];
+            arguments.extend(credentials_environment(values));
+            Ok(DialogCommand::RailsInteractive {
+                arguments,
+                new_terminal: true,
+            })
+        }),
     }
 }
 
@@ -2251,8 +2578,8 @@ fn notes_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
 fn notes_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-notes",
-        title: "Notes".into(),
-        description: "Lists the annotated comments in the code, with rails notes.".into(),
+        title: "List Notes".into(),
+        description: "Lists the annotated comments in the code, with bin/rails notes.".into(),
         run_label: "List",
         fields: vec![
             OptionField::text(
@@ -2282,13 +2609,13 @@ fn time_zones_command(values: &OptionValues) -> Result<DialogCommand, &'static s
 fn time_zones_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-time-zones",
-        title: "Time Zones".into(),
-        description: "Lists the time zone names Rails knows, with rails time:zones.".into(),
+        title: "List Time Zones".into(),
+        description: "Lists the time zone names Rails knows, with bin/rails time:zones.".into(),
         run_label: "List",
         fields: vec![OptionField::text(
             "filter",
             "Filter",
-            "A country code or UTC offset. Leave it empty for every zone.",
+            "A country code or UTC offset. Leave empty for every zone.",
             "US",
         )],
         build: Rc::new(time_zones_command),
@@ -2298,7 +2625,7 @@ fn time_zones_spec() -> OptionsSpec {
 fn assets_clean_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let keep = number(
         values.text("keep"),
-        "Type how many versions to keep, such as 2.",
+        "Versions to keep takes a whole number, such as 2.",
     )?;
     Ok(DialogCommand::Rails(vec![match keep {
         Some(keep) => format!("assets:clean[{keep}]"),
@@ -2310,12 +2637,12 @@ fn assets_clean_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-assets-clean",
         title: "Clean Assets".into(),
-        description: "Removes old compiled assets with rails assets:clean.".into(),
+        description: "Removes old compiled assets, with bin/rails assets:clean.".into(),
         run_label: "Clean",
         fields: vec![OptionField::text(
             "keep",
             "Versions to keep",
-            "How many old versions of each asset to keep. Leave it empty to keep 2.",
+            "How many old versions of each asset to keep. Leave empty to keep 2.",
             "2",
         )],
         build: Rc::new(assets_clean_command),
@@ -2325,7 +2652,7 @@ fn assets_clean_spec() -> OptionsSpec {
 fn template_dependencies_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let template = values.text("template");
     if template.is_empty() {
-        return Err("Type the template.");
+        return Err("Pick the template.");
     }
     let task = if values.switch("nested") {
         "cache_digests:nested_dependencies"
@@ -2341,8 +2668,9 @@ fn template_dependencies_command(values: &OptionValues) -> Result<DialogCommand,
 fn template_dependencies_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-template-dependencies",
-        title: "Template Dependencies".into(),
-        description: "Lists the templates a template renders, which its cache key depends on."
+        title: "List Template Dependencies".into(),
+        description: "Lists the templates a template renders, which its cache key depends on, \
+                      with bin/rails cache_digests:dependencies."
             .into(),
         run_label: "List",
         fields: vec![
@@ -2368,7 +2696,7 @@ fn kamal_logs_command(values: &OptionValues) -> Result<DialogCommand, &'static s
     let mut arguments = vec!["app".to_string(), "logs".to_string()];
     if let Some(lines) = number(
         values.text("lines"),
-        "The line count must be a number, such as 100.",
+        "Lines takes a whole number, such as 100.",
     )? {
         arguments.push(format!("--lines={lines}"));
     }
@@ -2395,8 +2723,8 @@ fn kamal_logs_command(values: &OptionValues) -> Result<DialogCommand, &'static s
 fn kamal_logs_spec() -> OptionsSpec {
     OptionsSpec {
         id: "kamal-logs",
-        title: "Logs".into(),
-        description: "Shows the app's logs from the servers, with kamal app logs.".into(),
+        title: "Show App Logs".into(),
+        description: "Shows the app's logs from the servers, with bin/kamal app logs.".into(),
         run_label: "Show",
         fields: vec![
             OptionField::text(
@@ -2427,7 +2755,7 @@ fn kamal_logs_spec() -> OptionsSpec {
             ),
             OptionField::text(
                 "since",
-                "Custom Since",
+                "Since when",
                 "A while back, such as 42m or 3h, or a time, such as 2026-01-02T13:00.",
                 "42m",
             )
@@ -2449,7 +2777,7 @@ fn kamal_exec_command(
 ) -> Result<DialogCommand, &'static str> {
     let command = values.text("command");
     if command.is_empty() {
-        return Err("Type the command to run.");
+        return Err("Enter the command.");
     }
     let mut arguments = match accessory {
         Some(accessory) => vec![
@@ -2472,12 +2800,12 @@ fn kamal_exec_command(
 fn kamal_exec_spec(accessory: Option<String>) -> OptionsSpec {
     let (title, description) = match &accessory {
         Some(accessory) => (
-            format!("Exec in {accessory}"),
-            format!("Runs a command in the {accessory} accessory, with kamal accessory exec."),
+            format!("Run in {accessory}"),
+            format!("Runs a command in the {accessory} accessory, with bin/kamal accessory exec."),
         ),
         None => (
-            "Exec".to_string(),
-            "Runs a command in the app container, with kamal app exec.".to_string(),
+            "Run in App Container".to_string(),
+            "Runs a command in the app container, with bin/kamal app exec.".to_string(),
         ),
     };
     OptionsSpec {
@@ -2526,7 +2854,7 @@ fn bundle_outdated_command(values: &OptionValues) -> Result<DialogCommand, &'sta
 fn bundle_outdated_spec() -> OptionsSpec {
     OptionsSpec {
         id: "bundle-outdated",
-        title: "Outdated Gems".into(),
+        title: "List Outdated Gems".into(),
         description: "Lists the gems that have newer versions, with bundle outdated.".into(),
         run_label: "List",
         fields: vec![
@@ -2583,7 +2911,7 @@ fn bundle_update_spec() -> OptionsSpec {
             OptionField::text(
                 "gems",
                 "Gems",
-                "The Gemfile's gems to update. Leave it empty to update every gem.",
+                "The Gemfile's gems to update. Leave empty to update every gem.",
                 "Every gem",
             )
             .select(Source::Gems, true),
@@ -2608,10 +2936,7 @@ fn bundle_update_spec() -> OptionsSpec {
 
 fn bundle_install_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let mut arguments = vec!["install".to_string()];
-    if let Some(jobs) = number(
-        values.text("jobs"),
-        "The job count must be a number, such as 4.",
-    )? {
+    if let Some(jobs) = number(values.text("jobs"), "Jobs takes a whole number, such as 4.")? {
         arguments.push(format!("--jobs={jobs}"));
     }
     if values.switch("prefer_local") {
@@ -2633,7 +2958,7 @@ fn bundle_install_spec() -> OptionsSpec {
             OptionField::text(
                 "jobs",
                 "Jobs",
-                "How many gems to install at once. Leave it empty for Bundler's default.",
+                "How many gems to install at once. Leave empty for Bundler's default.",
                 "4",
             ),
             OptionField::switch(
@@ -2656,7 +2981,7 @@ fn bundle_install_spec() -> OptionsSpec {
 fn plugin_new_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let path = values.text("path");
     if !is_path_inside_project(path) {
-        return Err("Type a path inside the project, such as engines/billing.");
+        return Err("Enter a path inside the project, such as engines/billing.");
     }
     let mut arguments = vec!["plugin".to_string(), "new".to_string(), path.to_string()];
     match values.choice("kind") {
@@ -2671,7 +2996,8 @@ fn plugin_new_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-plugin-new",
         title: "New Plugin".into(),
-        description: "Creates a plugin or engine inside the project, with rails plugin new.".into(),
+        description: "Creates a plugin or engine inside the project, with bin/rails plugin new."
+            .into(),
         run_label: "Create",
         fields: vec![
             OptionField::text(
@@ -2716,7 +3042,7 @@ fn bundle_config_set_command(values: &OptionValues) -> Result<DialogCommand, &'s
     }
     let value = split_words(values.text("value"));
     if value.is_empty() {
-        return Err("Type the value.");
+        return Err("Enter the value.");
     }
     let mut arguments = vec![
         "config".to_string(),
@@ -2731,7 +3057,7 @@ fn bundle_config_set_command(values: &OptionValues) -> Result<DialogCommand, &'s
 fn bundle_config_set_spec() -> OptionsSpec {
     OptionsSpec {
         id: "bundle-config-set",
-        title: "Set Config".into(),
+        title: "Set Bundler Setting".into(),
         description: "Sets a Bundler setting for this project, with bundle config set --local."
             .into(),
         run_label: "Set",
@@ -2746,7 +3072,7 @@ fn bundle_config_set_spec() -> OptionsSpec {
             OptionField::text(
                 "value",
                 "Value",
-                "Groups, such as for without, are separated by spaces.",
+                "The setting's value; for without and with, the groups.",
                 "4",
             ),
         ],
@@ -2771,7 +3097,7 @@ const SECRETS_ADAPTERS: &[(&str, &str)] = &[
 fn kamal_secrets_fetch_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let secrets = split_words(values.text("secrets"));
     if secrets.is_empty() {
-        return Err("Type the secrets to fetch.");
+        return Err("Enter the secrets.");
     }
     let adapter = SECRETS_ADAPTERS
         .iter()
@@ -2803,7 +3129,7 @@ fn kamal_secrets_fetch_spec() -> OptionsSpec {
         fields: vec![
             OptionField::choice(
                 "adapter",
-                "Password Manager",
+                "Password manager",
                 "Where the secrets are kept.",
                 SECRETS_ADAPTERS
                     .iter()
@@ -2825,7 +3151,7 @@ fn kamal_secrets_fetch_spec() -> OptionsSpec {
             OptionField::text(
                 "secrets",
                 "Secrets",
-                "Their names, separated by spaces.",
+                "The names of the secrets to fetch.",
                 "REGISTRY_PASSWORD DB_PASSWORD",
             ),
         ],
@@ -2836,7 +3162,7 @@ fn kamal_secrets_fetch_spec() -> OptionsSpec {
 fn kamal_secrets_extract_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let name = values.text("name");
     if name.is_empty() || name.contains(char::is_whitespace) {
-        return Err("Type the name of the secret.");
+        return Err("Enter the secret's name.");
     }
     let secrets = fetched_secrets(values.text("secrets"))
         .ok_or("Paste the JSON that Fetch Secrets printed.")?;
@@ -2942,7 +3268,23 @@ pub(crate) fn toggle_tests(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    open_in_project(workspace, test_spec, window, cx);
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let framework = detect_test_framework(&fs, &project_root).await;
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        open(workspace, test_spec(framework), project_root, window, cx)
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
 }
 
 pub(crate) fn toggle_credentials_fetch(
@@ -2951,6 +3293,22 @@ pub(crate) fn toggle_credentials_fetch(
     cx: &mut Context<Workspace>,
 ) {
     open_in_project(workspace, credentials_fetch_spec, window, cx);
+}
+
+pub(crate) fn toggle_credentials_show(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_in_project(workspace, credentials_show_spec, window, cx);
+}
+
+pub(crate) fn toggle_credentials_edit(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_in_project(workspace, credentials_edit_spec, window, cx);
 }
 
 pub(crate) fn toggle_notes(
@@ -3178,8 +3536,23 @@ end
         let nested = "accepts_nested_attributes_for :tags, reject_if: :blank_tag?";
         assert_eq!(referenced_methods(nested), vec!["blank_tag?"]);
         assert_eq!(
-            method_signature(nested, "blank_tag?".to_string()),
-            "blank_tag?(attributes)"
+            method_definition(nested, "blank_tag?".to_string()),
+            "def blank_tag?(attributes)\nend"
+        );
+        assert_eq!(
+            method_definition("around_save :log_time", "log_time".to_string()),
+            "def log_time\n  yield\nend"
+        );
+        assert_eq!(
+            method_definition(
+                "validate :check_card, on: :update",
+                "check_card".to_string()
+            ),
+            "def check_card\n  errors.add(:base, :invalid)\nend"
+        );
+        assert_eq!(
+            method_definition("before_save :check, if: :ready?", "ready?".to_string()),
+            "def ready?\nend"
         );
         assert_eq!(
             referenced_methods("accepts_nested_attributes_for :tags, reject_if: :all_blank"),
@@ -3197,7 +3570,7 @@ end
             "end",
         ];
         assert_eq!(
-            private_methods(&lines, 0..=2, &["check".to_string()]),
+            private_methods(&lines, 0..=2, &["def check\nend".to_string()]),
             (2, "\nprivate\n\ndef check\nend\n".to_string())
         );
 
@@ -3215,14 +3588,80 @@ end
             "end",
         ];
         assert_eq!(
-            private_methods(&lines, 0..=10, &["a".to_string(), "b?".to_string()]),
-            (6, "def a\nend\n\ndef b?\nend\n\n".to_string())
+            private_methods(
+                &lines,
+                0..=10,
+                &["def a\nend".to_string(), "def b?\n  yield\nend".to_string()]
+            ),
+            (6, "def a\nend\n\ndef b?\n  yield\nend\n\n".to_string())
         );
 
         let lines = ["class Post", "end"];
         assert_eq!(
-            private_methods(&lines, 0..=1, &["check".to_string()]),
+            private_methods(&lines, 0..=1, &["def check\nend".to_string()]),
             (1, "private\n\ndef check\nend\n".to_string())
+        );
+    }
+
+    #[test]
+    fn test_concern_target() {
+        let concern = [
+            "module Taggable",
+            "  extend ActiveSupport::Concern",
+            "",
+            "  included do",
+            "    has_many :taggings",
+            "  end",
+            "",
+            "  def tag_names",
+            "  end",
+            "end",
+        ];
+        let containers = [0..=9];
+        assert_eq!(
+            concern_target(&concern, &containers, 7, "has_many :tags"),
+            Some(ConcernTarget::Included(3..=5))
+        );
+        assert_eq!(
+            concern_target(&concern, &containers, 7, "include Comparable"),
+            None
+        );
+        assert_eq!(
+            placement(&concern, 7, &[3..=5], &[7..=8], "has_many :tags"),
+            Placement::before(5)
+        );
+
+        let concern = [
+            "module Taggable",
+            "  extend ActiveSupport::Concern",
+            "",
+            "  def tag_names",
+            "  end",
+            "end",
+        ];
+        assert_eq!(
+            concern_target(&concern, &[0..=5], 3, "validates :name, presence: true"),
+            Some(ConcernTarget::Module(0..=5))
+        );
+        let wrapped = included_block("validates :name, presence: true");
+        assert_eq!(
+            wrapped,
+            "included do\n  validates :name, presence: true\nend"
+        );
+        assert_eq!(
+            placement(&concern, 6, &[0..=5], &[3..=4], &wrapped),
+            Placement {
+                row: 2,
+                replace_line: false,
+                blank_before: true,
+                blank_after: false,
+            }
+        );
+
+        let plain_module = ["module Helpers", "  def x", "  end", "end"];
+        assert_eq!(
+            concern_target(&plain_module, &[0..=3], 1, "has_many :tags"),
+            None
         );
     }
 
@@ -3289,6 +3728,10 @@ end
         assert_eq!(
             server_command(&values(&[("binding", choice("This computer"))])),
             Ok(interactive(&["server"], false))
+        );
+        assert_eq!(
+            server_command(&values(&[("environment", text("production"))])),
+            Ok(interactive(&["server", "--environment=production"], false))
         );
         assert!(server_command(&values(&[("port", text("abc"))])).is_err());
     }
@@ -3408,9 +3851,31 @@ end
 
     #[test]
     fn test_test_command() {
-        assert_eq!(arguments(test_command(&OptionValues::default())), ["test"]);
+        let minitest = |values: &OptionValues| test_command(TestFramework::Minitest, values);
+        assert_eq!(arguments(minitest(&OptionValues::default())), ["test"]);
         assert_eq!(
-            arguments(test_command(&values(&[
+            test_command(
+                TestFramework::Rspec,
+                &values(&[
+                    ("paths", text("spec/models")),
+                    ("name", text("saves")),
+                    ("verbose", OptionValue::Switch(true)),
+                ])
+            ),
+            Ok(DialogCommand::Bundle(
+                [
+                    "exec",
+                    "rspec",
+                    "spec/models",
+                    "--example=saves",
+                    "--format=documentation"
+                ]
+                .map(str::to_string)
+                .to_vec()
+            ))
+        );
+        assert_eq!(
+            arguments(minitest(&values(&[
                 ("paths", text("test/models test/models/user_test.rb:12")),
                 ("name", text("/valid/")),
                 ("seed", text("12345")),
@@ -3427,7 +3892,7 @@ end
                 "--verbose"
             ]
         );
-        assert!(test_command(&values(&[("seed", text("one"))])).is_err());
+        assert!(minitest(&values(&[("seed", text("one"))])).is_err());
     }
 
     #[test]
@@ -3436,6 +3901,18 @@ end
         assert_eq!(
             credentials_fetch_command(&values(&[("key", text("aws.access_key_id"))])),
             Ok(rails(&["credentials:fetch", "aws.access_key_id"]))
+        );
+        assert_eq!(
+            credentials_fetch_command(&values(&[
+                ("key", text("aws.access_key_id")),
+                ("environment", text("production")),
+            ])),
+            Ok(rails(&[
+                "credentials:fetch",
+                "aws.access_key_id",
+                "--environment",
+                "production"
+            ]))
         );
     }
 

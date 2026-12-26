@@ -18,12 +18,16 @@ use crate::{
 };
 
 /// The column types offered for a field, as `rails generate model` spells them.
-const FIELD_TYPES: [(&str, &str); 18] = [
+const FIELD_TYPES: [(&str, &str); 22] = [
     ("string", "String"),
     ("text", "Text"),
     ("integer", "Integer"),
+    ("bigint", "Big integer"),
     ("float", "Float"),
     ("decimal", "Decimal"),
+    ("uuid", "UUID"),
+    ("json", "JSON"),
+    ("jsonb", "JSONB"),
     ("boolean", "Boolean"),
     ("date", "Date"),
     ("datetime", "Date and time"),
@@ -73,11 +77,40 @@ fn has_column(field_type: &str) -> bool {
     !matches!(field_type, "attachment" | "attachments" | "rich_text")
 }
 
+/// The generator always makes a reference column `null: false`, so it gets
+/// no null choice, and its index is written out, since otherwise whether it
+/// gets one depends on the Indexes for references switch.
+fn is_reference(field_type: &str) -> bool {
+    field_type.starts_with("references")
+}
+
+fn is_valid_size(field_type: &str, size: &str) -> bool {
+    let is_number = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
+    if field_type == "decimal" {
+        size.replace(' ', "")
+            .split_once(',')
+            .is_some_and(|(precision, scale)| is_number(precision) && is_number(scale))
+    } else {
+        is_number(size)
+    }
+}
+
+/// Whether a type takes a size in braces: a limit, such as `string{40}`, or
+/// a precision and scale, such as `decimal{10,2}`.
+fn takes_size(field_type: &str) -> bool {
+    matches!(
+        field_type,
+        "string" | "text" | "binary" | "integer" | "decimal"
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelField {
     pub name: String,
     /// A type from the generator's list, such as `string` or `references`.
     pub field_type: String,
+    /// The limit, or a decimal's precision and scale, such as `10,2`.
+    pub size: String,
     pub index: FieldIndex,
     /// Writes `!`, which makes the column `null: false`.
     pub not_null: bool,
@@ -91,10 +124,19 @@ impl ModelField {
             return None;
         }
         let mut argument = format!("{name}:{}", self.field_type);
-        if self.not_null && has_column(&self.field_type) {
+        let size = self.size.trim().replace(' ', "");
+        if !size.is_empty() && takes_size(&self.field_type) {
+            argument.push_str(&format!("{{{size}}}"));
+        }
+        if self.not_null && has_column(&self.field_type) && !is_reference(&self.field_type) {
             argument.push('!');
         }
-        if let Some(suffix) = self.index.suffix() {
+        let index = if has_column(&self.field_type) {
+            self.index
+        } else {
+            FieldIndex::None
+        };
+        if let Some(suffix) = index.suffix() {
             argument.push(':');
             argument.push_str(suffix);
         }
@@ -281,6 +323,7 @@ impl ModelGeneratorOptions {
 struct FieldRow {
     id: usize,
     name_input: Entity<InputField>,
+    size_input: Entity<InputField>,
     field_type: &'static str,
     index: FieldIndex,
     not_null: bool,
@@ -293,6 +336,9 @@ pub(crate) struct FieldList {
     rows: Vec<FieldRow>,
     next_id: usize,
     description: SharedString,
+    /// The table's columns when the fields name columns to remove, which
+    /// takes only a name and a type.
+    removing_columns: Option<Vec<String>>,
 }
 
 impl FieldList {
@@ -305,6 +351,7 @@ impl FieldList {
             rows: Vec::new(),
             next_id: 0,
             description: description.into(),
+            removing_columns: None,
         };
         this.push(window, cx);
         this
@@ -319,24 +366,49 @@ impl FieldList {
         cx.notify();
     }
 
+    /// Makes the fields name columns to remove, suggesting `columns`, or,
+    /// with `None`, columns to add.
+    pub(crate) fn set_removing_columns(
+        &mut self,
+        columns: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.removing_columns != columns {
+            self.removing_columns = columns;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn fields(&self, cx: &App) -> Vec<ModelField> {
+        let removing = self.removing_columns.is_some();
         self.rows
             .iter()
             .map(|row| ModelField {
                 name: row.name_input.read(cx).text(cx),
                 field_type: row.field_type.to_string(),
-                index: row.index,
-                not_null: row.not_null,
+                size: if removing {
+                    String::new()
+                } else {
+                    row.size_input.read(cx).text(cx)
+                },
+                index: if removing {
+                    FieldIndex::None
+                } else {
+                    row.index
+                },
+                not_null: row.not_null && !removing,
             })
             .collect()
     }
 
     fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputField> {
-        let name_input = cx.new(|cx| InputField::new(window, cx, "field name").tab_index(0));
-        let subscriptions = settings_layout::redraw_on_edit([&name_input], window, cx);
+        let name_input = cx.new(|cx| InputField::new(window, cx, "Field name").tab_index(0));
+        let size_input = cx.new(|cx| InputField::new(window, cx, "Size").tab_index(0));
+        let subscriptions = settings_layout::redraw_on_edit([&name_input, &size_input], window, cx);
         self.rows.push(FieldRow {
             id: self.next_id,
             name_input: name_input.clone(),
+            size_input,
             field_type: FIELD_TYPES[0].0,
             index: FieldIndex::default(),
             not_null: false,
@@ -383,7 +455,12 @@ impl FieldList {
                     label: label.into(),
                     on_select: Rc::new(move |_, cx| {
                         this.update(cx, |this, cx| {
-                            this.update_row(id, |row| row.field_type = field_type);
+                            this.update_row(id, |row| {
+                                row.field_type = field_type;
+                                if is_reference(field_type) && row.index == FieldIndex::None {
+                                    row.index = FieldIndex::Index;
+                                }
+                            });
                             cx.notify();
                         })
                         .log_err();
@@ -391,8 +468,15 @@ impl FieldList {
                 }
             })
             .collect();
-        let index_entries = FieldIndex::ALL
-            .into_iter()
+        let reference = is_reference(row.field_type);
+        let index_choices: &[FieldIndex] = if reference {
+            &[FieldIndex::Index, FieldIndex::Unique]
+        } else {
+            &FieldIndex::ALL
+        };
+        let index_entries = index_choices
+            .iter()
+            .copied()
             .map(|index| {
                 let this = this.clone();
                 DropdownEntry {
@@ -425,11 +509,24 @@ impl FieldList {
             })
             .collect();
 
+        let removing = self.removing_columns.is_some();
+        let name_control = match &self.removing_columns {
+            Some(columns) => combo_box(
+                &format!("field-name-{id}"),
+                &row.name_input,
+                columns.clone(),
+                false,
+                window,
+                cx,
+            ),
+            None => row.name_input.clone().into_any_element(),
+        };
+
         h_flex()
             .w_full()
             .py_1()
             .gap_2()
-            .child(div().flex_1().min_w_0().child(row.name_input.clone()))
+            .child(div().flex_1().min_w_0().child(name_control))
             .child(settings_layout::dropdown(
                 &format!("field-type-{id}"),
                 type_label,
@@ -437,27 +534,35 @@ impl FieldList {
                 window,
                 cx,
             ))
-            .when(has_column(row.field_type), |this| {
+            .when(!removing && takes_size(row.field_type), |this| {
+                this.child(div().w(rems(5.)).child(row.size_input.clone()))
+            })
+            .when(
+                !removing && has_column(row.field_type) && !reference,
+                |this| {
+                    this.child(settings_layout::dropdown(
+                        &format!("field-null-{id}"),
+                        null_label(row.not_null),
+                        null_entries,
+                        window,
+                        cx,
+                    ))
+                },
+            )
+            .when(!removing && has_column(row.field_type), |this| {
                 this.child(settings_layout::dropdown(
-                    &format!("field-null-{id}"),
-                    null_label(row.not_null),
-                    null_entries,
+                    &format!("field-index-{id}"),
+                    row.index.label(),
+                    index_entries,
                     window,
                     cx,
                 ))
             })
-            .child(settings_layout::dropdown(
-                &format!("field-index-{id}"),
-                row.index.label(),
-                index_entries,
-                window,
-                cx,
-            ))
             .child(
                 IconButton::new(("remove-field", id), IconName::Trash)
                     .icon_size(IconSize::Small)
                     .icon_color(Color::Muted)
-                    .tooltip(Tooltip::text("Remove Field"))
+                    .tooltip(Tooltip::text("Remove"))
                     .tab_index(0isize)
                     .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
             )
@@ -515,7 +620,9 @@ pub(crate) struct ModelGeneratorDialog {
     tests: bool,
     pretend: bool,
     force: bool,
-    error: Option<SharedString>,
+    /// Whether the footer says why it can't run yet: once a field has
+    /// changed or Enter was pressed.
+    show_error: bool,
     facts: ProjectFacts,
     _load_facts: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -542,24 +649,29 @@ impl ModelGeneratorDialog {
         let fields = cx.new(|cx| {
             let description = if generator.has_model() {
                 "The model's columns. Timestamps are added for you, and fields left \
-                 without a name are skipped."
+                 without a name are skipped. Size is a limit, such as 40, or a decimal's \
+                 precision and scale, such as 10,2."
             } else {
                 "The model's attributes, shown in the views and used by the tests. \
                  Nothing is added to the database."
             };
             FieldList::new(description, window, cx)
         });
-        let mut subscriptions = settings_layout::redraw_on_edit(
+        let mut subscriptions = settings_layout::on_edit(
             [
                 &name_input,
                 &parent_input,
                 &model_name_input,
                 &actions_input,
             ],
+            |this: &mut Self| this.show_error = true,
             window,
             cx,
         );
-        subscriptions.push(cx.observe(&fields, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(&fields, |this, _, cx| {
+            this.show_error = true;
+            cx.notify()
+        }));
         Self {
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
@@ -571,7 +683,7 @@ impl ModelGeneratorDialog {
             model_name_input,
             actions_input,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             fields,
             api: defaults.api,
             system_tests: defaults.system_tests,
@@ -585,7 +697,7 @@ impl ModelGeneratorDialog {
             tests: defaults.tests,
             pretend: defaults.pretend,
             force: defaults.force,
-            error: None,
+            show_error: false,
         }
     }
 
@@ -625,10 +737,24 @@ impl ModelGeneratorDialog {
         if options.name.trim().is_empty() {
             return Err(match self.generator {
                 ModelGenerator::Model | ModelGenerator::ScaffoldController => {
-                    "Enter the name of the model."
+                    "Enter the model's name."
                 }
-                ModelGenerator::Resource => "Enter the name of the resource.",
-                ModelGenerator::Scaffold => "Enter the name of the scaffold.",
+                ModelGenerator::Resource => "Enter the resource's name.",
+                ModelGenerator::Scaffold => "Enter the scaffold's name.",
+            });
+        }
+        let invalid_size = options.fields.iter().find(|field| {
+            let size = field.size.trim();
+            !field.name.trim().is_empty()
+                && takes_size(&field.field_type)
+                && !size.is_empty()
+                && !is_valid_size(&field.field_type, size)
+        });
+        if let Some(field) = invalid_size {
+            return Err(if field.field_type == "decimal" {
+                "Size takes a precision and scale, such as 10,2."
+            } else {
+                "Size takes a whole number, such as 40."
             });
         }
         Ok(options.arguments())
@@ -637,9 +763,8 @@ impl ModelGeneratorDialog {
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let arguments = match self.command(cx) {
             Ok(arguments) => arguments,
-            Err(error) => {
-                self.error = Some(error.into());
-                self.content.scroll_handle().set_offset(Default::default());
+            Err(_) => {
+                self.show_error = true;
                 window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
                 cx.notify();
                 return;
@@ -873,26 +998,26 @@ impl Focusable for ModelGeneratorDialog {
 
 impl Render for ModelGeneratorDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self.error.clone();
         let (headline, description) = match self.generator {
             ModelGenerator::Model => (
                 "Generate Model",
-                "Creates a model with its migration, fixture and test, with rails generate model.",
+                "Creates a model with its migration, fixture and test, with bin/rails generate \
+                 model.",
             ),
             ModelGenerator::Resource => (
                 "Generate Resource",
                 "Creates a model with its migration, a controller and a resources route, with \
-                 rails generate resource.",
+                 bin/rails generate resource.",
             ),
             ModelGenerator::Scaffold => (
                 "Generate Scaffold",
                 "Creates a model, a controller with every action, its views and routes, with \
-                 rails generate scaffold.",
+                 bin/rails generate scaffold.",
             ),
             ModelGenerator::ScaffoldController => (
                 "Generate Scaffold Controller",
                 "Creates a controller with every action and its views for an existing model, \
-                 with rails generate scaffold_controller.",
+                 with bin/rails generate scaffold_controller.",
             ),
         };
         let mut items = self.render_model_section(window, cx);
@@ -904,7 +1029,7 @@ impl Render for ModelGeneratorDialog {
         items.extend(self.render_run_section(cx));
         let command = self.command(cx);
         let can_run = command.is_ok();
-        let error = error.filter(|_| !can_run);
+        let error = command.as_ref().err().copied().filter(|_| self.show_error);
         let items = settings_layout::with_command_preview(
             items,
             command.map(|arguments| command_preview("bin/rails", &arguments)),
@@ -917,23 +1042,15 @@ impl Render for ModelGeneratorDialog {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(44.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(
                 Modal::new("rails-generate-model", Some(self.content.scroll_handle()))
@@ -946,9 +1063,7 @@ impl Render for ModelGeneratorDialog {
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
-                            )
+                            .start_slot::<Label>(error.map(settings_layout::error_label))
                             .end_slot(
                                 Button::new("generate", "Generate")
                                     .style(ButtonStyle::Subtle)
@@ -976,6 +1091,43 @@ mod tests {
     }
 
     #[test]
+    fn test_field_sizes_and_references() {
+        let sized = |field_type: &str, size: &str| ModelField {
+            size: size.to_string(),
+            ..field("amount", field_type, FieldIndex::None)
+        };
+        assert_eq!(
+            sized("decimal", "10, 2").argument().as_deref(),
+            Some("amount:decimal{10,2}")
+        );
+        assert_eq!(
+            sized("string", "40").argument().as_deref(),
+            Some("amount:string{40}")
+        );
+        assert_eq!(
+            sized("boolean", "40").argument().as_deref(),
+            Some("amount:boolean")
+        );
+        assert!(is_valid_size("decimal", "10,2"));
+        assert!(!is_valid_size("decimal", "10"));
+        assert!(!is_valid_size("integer", "big"));
+        let reference = ModelField {
+            not_null: true,
+            ..field("user", "references", FieldIndex::Index)
+        };
+        assert_eq!(
+            reference.argument().as_deref(),
+            Some("user:references:index")
+        );
+        assert_eq!(
+            field("avatar", "attachment", FieldIndex::Unique)
+                .argument()
+                .as_deref(),
+            Some("avatar:attachment")
+        );
+    }
+
+    #[test]
     fn test_not_null_fields() {
         let not_null = |name: &str, field_type: &str, index: FieldIndex| ModelField {
             not_null: true,
@@ -991,7 +1143,7 @@ mod tests {
             not_null("supplier", "references{polymorphic}", FieldIndex::Index)
                 .argument()
                 .as_deref(),
-            Some("supplier:references{polymorphic}!:index")
+            Some("supplier:references{polymorphic}:index")
         );
         assert_eq!(
             not_null("avatar", "attachment", FieldIndex::None)

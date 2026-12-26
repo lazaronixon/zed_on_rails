@@ -436,10 +436,11 @@ pub mod rails {
             TmpCreate,
             /// Generates a random secret key with `rails secret`.
             Secret,
-            /// Opens the credentials in `$EDITOR`, in a new terminal tab, with
-            /// `rails credentials:edit`.
+            /// Opens a dialog that picks the credentials' environment, then opens them in a Zed tab
+            /// with `rails credentials:edit`; closing the tab encrypts them again.
             CredentialsEdit,
-            /// Prints the decrypted credentials with `rails credentials:show`.
+            /// Opens a dialog that picks the credentials' environment, then prints them with
+            /// `rails credentials:show`.
             CredentialsShow,
             /// Removes all compiled assets with `rails assets:clobber`.
             AssetsClobber,
@@ -467,12 +468,13 @@ pub mod rails {
             DatabaseMigrateUp,
             /// Picks a migration and runs `rails db:migrate:down` for it in the current Rails project.
             DatabaseMigrateDown,
-            /// Runs `rails db:rollback` in the current Rails project.
+            /// Runs `rails db:rollback` in the current Rails project, after asking for confirmation.
             DatabaseRollback,
             /// Asks how far back to go and runs `rails db:rollback STEP=n` in the
             /// current Rails project.
             DatabaseRollbackSteps,
-            /// Runs `rails db:migrate:redo` in the current Rails project.
+            /// Runs `rails db:migrate:redo` in the current Rails project, after asking for
+            /// confirmation.
             DatabaseMigrateRedo,
             /// Runs `rails db:migrate:status` in the current Rails project.
             DatabaseMigrateStatus,
@@ -490,10 +492,20 @@ pub mod rails {
             DatabaseEncryptionInit,
             /// Opens a dialog that removes the code a generator made, with `rails destroy`.
             Destroy,
-            /// Runs every test, system tests included, with `rails test:all`.
+            /// Runs every test, system tests included, with `rails test:all`, or `rspec` in RSpec
+            /// projects.
             TestAll,
-            /// Runs the system tests with `rails test:system`.
+            /// Runs the system tests with `rails test:system`, or `rspec spec/system` in RSpec
+            /// projects.
             TestSystem,
+            /// Opens the dialog that generates a model, with `rails generate model`.
+            GenerateModel,
+            /// Opens the dialog that generates a migration, with `rails generate migration`.
+            GenerateMigration,
+            /// Opens the dialog that generates a controller, with `rails generate controller`.
+            GenerateController,
+            /// Opens the dialog that generates a scaffold, with `rails generate scaffold`.
+            GenerateScaffold,
             /// Resets the test database and runs the tests with `rails test:db`.
             TestDatabase,
             /// Creates the database if it is missing, or migrates it, with `rails db:prepare`.
@@ -728,6 +740,111 @@ pub mod bundle {
             Version,
             /// Picks a Bundler command and opens its manual.
             Help,
+        ]
+    );
+}
+
+pub mod mise {
+    use gpui::actions;
+
+    actions!(
+        mise,
+        [
+            /// Installs the tools the project's mise config asks for, with `mise install`.
+            Install,
+            /// Picks a tool, or takes a typed `tool@version`, and installs it with `mise install`.
+            InstallTool,
+            /// Picks a tool, such as ruby or node, or takes a typed `tool@version`, and adds it
+            /// to the project's mise.toml with `mise use`.
+            Use,
+            /// Picks one of the project's tools and removes it from its mise.toml with `mise unuse`.
+            Unuse,
+            /// Lists the project's tools that have newer versions, with `mise outdated`.
+            Outdated,
+            /// Upgrades the project's tools to the newest versions their config allows, with
+            /// `mise upgrade`, once confirmed.
+            Upgrade,
+            /// Picks one of the project's tools and upgrades it with `mise upgrade`.
+            UpgradeTool,
+            /// Upgrades the project's tools to their newest versions and writes those versions
+            /// to the config, with `mise upgrade --bump`, once confirmed.
+            UpgradeBump,
+            /// Lists the tools the project uses and the versions installed, with `mise ls --current`.
+            List,
+            /// Picks one of the project's mise tasks, or takes a typed name, and runs it with
+            /// `mise run`.
+            RunTask,
+            /// Picks one of the project's mise tasks and reruns it when files change, with
+            /// `mise watch`.
+            WatchTask,
+            /// Lists the project's mise tasks with `mise tasks ls`.
+            Tasks,
+            /// Takes a command and runs it with the project's tools, with `mise exec`.
+            Exec,
+            /// Picks a tool and lists the versions available to install, with `mise ls-remote`.
+            Versions,
+            /// Picks a tool and prints its newest version, with `mise latest`.
+            Latest,
+            /// Picks a tool and describes it, with `mise tool`.
+            ToolInfo,
+            /// Picks a tool and prints where it is installed, with `mise where`.
+            Where,
+            /// Picks a tool or takes an executable and prints its path, with `mise which`.
+            Which,
+            /// Picks an installed tool version and removes it, with `mise uninstall`.
+            Uninstall,
+            /// Takes words and looks for tools in mise's registry, with `mise search`.
+            Search,
+            /// Lists the tools mise can install, with `mise registry`.
+            Registry,
+            /// Trusts the project's mise config so mise loads it, with `mise trust`.
+            Trust,
+            /// Stops trusting the project's mise config, with `mise trust --untrust`.
+            Untrust,
+            /// Prints the environment mise sets for the project, with `mise env`.
+            Env,
+            /// Lists the variables the project's mise config sets, with `mise set`.
+            Variables,
+            /// Takes a `NAME=value` and puts it in the project's mise.toml, with `mise set`.
+            SetVariable,
+            /// Picks one of the project's variables and removes it, with `mise unset`.
+            UnsetVariable,
+            /// Lists the config files mise loads for the project, with `mise config ls`.
+            ConfigFiles,
+            /// Formats the project's mise.toml with `mise fmt`.
+            Format,
+            /// Lists mise's settings with `mise settings`.
+            Settings,
+            /// Takes a setting and a value and sets it, with `mise settings set`.
+            SetSetting,
+            /// Lists the version aliases, such as node's lts, with `mise alias ls`.
+            Aliases,
+            /// Lists the installed plugins with `mise plugins ls`.
+            Plugins,
+            /// Takes a plugin and installs it with `mise plugins install`.
+            PluginInstall,
+            /// Updates the installed plugins with `mise plugins update`.
+            PluginUpdate,
+            /// Picks an installed plugin and removes it with `mise plugins uninstall`.
+            PluginUninstall,
+            /// Lists the backends mise installs tools with, with `mise backends ls`.
+            Backends,
+            /// Looks for problems with mise's setup with `mise doctor`.
+            Doctor,
+            /// Writes the shims of the installed tools again, with `mise reshim`.
+            Reshim,
+            /// Removes tool versions no config uses anymore with `mise prune`, once confirmed.
+            Prune,
+            /// Clears mise's cache with `mise cache clear`.
+            ClearCache,
+            /// Updates the checksums and URLs in mise.lock with `mise lock`.
+            Lock,
+            /// Lists the folders of the active tools' executables, with `mise bin-paths`.
+            BinPaths,
+            /// Updates mise itself with `mise self-update`, once confirmed.
+            SelfUpdate,
+            /// Shows mise's version with `mise version`.
+            Version,
         ]
     );
 }

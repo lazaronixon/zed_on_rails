@@ -121,7 +121,7 @@ impl SecureTokenDialog {
         Self {
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             attribute_input: cx.new(|cx| InputField::new(window, cx, "token").tab_index(0)),
             length_input: cx.new(|cx| InputField::new(window, cx, "24").tab_index(0)),
             generate_on: GenerateOn::default(),
@@ -203,7 +203,7 @@ impl SecureTokenDialog {
                 ),
             ),
         ];
-        settings_layout::group("Secure Token", rows, cx)
+        settings_layout::group("Secure token", rows, cx)
     }
 }
 
@@ -219,32 +219,24 @@ impl Focusable for SecureTokenDialog {
 
 impl Render for SecureTokenDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let items = self.render_token_section(window, cx);
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsSecureTokenDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -262,7 +254,11 @@ impl Render for SecureTokenDialog {
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
+                                error.map(|error| {
+                                    Label::new(error)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error)
+                                }),
                             )
                             .end_slot(
                                 h_flex()
@@ -275,6 +271,7 @@ impl Render for SecureTokenDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),

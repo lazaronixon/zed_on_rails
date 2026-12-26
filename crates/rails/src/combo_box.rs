@@ -114,7 +114,7 @@ pub(crate) fn plain_select(
                 }
                 let listed = listed_items(&items, &picked, multiple);
                 if listed.is_empty() {
-                    menu = menu.label("None found in the project.");
+                    menu = menu.label("None found in this project.");
                 }
                 for item in listed {
                     let input = input.clone();
@@ -295,7 +295,7 @@ impl PickerDelegate for SelectDelegate {
         if self.custom {
             Some("Type a name.".into())
         } else {
-            Some("None found in the project.".into())
+            Some("None found in this project.".into())
         }
     }
 

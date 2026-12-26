@@ -11,7 +11,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    combo_box::select_box,
+    combo_box::combo_box,
     project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, words},
@@ -188,7 +188,7 @@ impl SerializeDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             attribute_input: input("preferences", window, cx),
             coder_class_input: input("AddressCoder", window, cx),
             type_input: input("Billing::Address", window, cx),
@@ -295,7 +295,7 @@ impl SerializeDialog {
             settings_layout::row(
                 "Attribute",
                 Some("A text column that holds the serialized value.".into()),
-                select_box(
+                combo_box(
                     "serialize-attribute",
                     &self.attribute_input,
                     self.facts.items(Source::Columns),
@@ -390,7 +390,7 @@ impl SerializeDialog {
             ));
             rows.push(settings_layout::row(
                 "Other classes",
-                Some("Optional. Classes of your own, separated by spaces or commas.".into()),
+                Some("Classes of your own YAML may load. Leave empty for none.".into()),
                 settings_layout::text_input(&self.permitted_classes_input),
             ));
         }
@@ -406,7 +406,7 @@ impl SerializeDialog {
         ));
         rows.push(settings_layout::row(
             "Default",
-            Some("Optional value for new records.".into()),
+            Some("The Ruby value new records start with. Leave empty for nil.".into()),
             settings_layout::text_input(&self.default_input),
         ));
         settings_layout::group("Serialize", rows, cx)
@@ -425,32 +425,24 @@ impl Focusable for SerializeDialog {
 
 impl Render for SerializeDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let items = self.render_serialize_section(window, cx);
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsSerializeDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -468,7 +460,11 @@ impl Render for SerializeDialog {
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
+                                error.map(|error| {
+                                    Label::new(error)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error)
+                                }),
                             )
                             .end_slot(
                                 h_flex()
@@ -481,6 +477,7 @@ impl Render for SerializeDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),

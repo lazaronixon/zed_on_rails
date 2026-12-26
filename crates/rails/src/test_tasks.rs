@@ -98,6 +98,49 @@ fn update_test_tasks(
     .detach();
 }
 
+/// Which tests a run covers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TestScope {
+    /// The tests `bin/rails test` runs: every test but the system tests.
+    All,
+    /// Only the system tests.
+    System,
+    /// Every test, the system tests too.
+    AllWithSystem,
+}
+
+/// The program and arguments that run `scope` with `framework`.
+pub(crate) fn test_command(
+    framework: TestFramework,
+    scope: &TestScope,
+) -> (&'static str, Vec<String>) {
+    let owned = |arguments: &[&str]| {
+        arguments
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect::<Vec<_>>()
+    };
+    match framework {
+        TestFramework::Minitest => (
+            "bin/rails",
+            match scope {
+                TestScope::All => owned(&["test"]),
+                TestScope::System => owned(&["test:system"]),
+                TestScope::AllWithSystem => owned(&["test:all"]),
+            },
+        ),
+        TestFramework::Rspec => {
+            let mut arguments = owned(&["exec", "rspec"]);
+            match scope {
+                // RSpec runs the system specs with the others.
+                TestScope::All | TestScope::AllWithSystem => {}
+                TestScope::System => arguments.push("spec/system".to_string()),
+            }
+            ("bundle", arguments)
+        }
+    }
+}
+
 /// Runs the project's whole test suite in its own terminal tab, which a
 /// rerun reuses. Failing tests are reported in that terminal, not as an error.
 pub(crate) fn run_all_tests(
@@ -105,19 +148,26 @@ pub(crate) fn run_all_tests(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    run_tests(workspace, TestScope::All, window, cx);
+}
+
+/// Runs the tests of `scope` with the project's test framework, in a terminal
+/// tab a rerun of the same tests reuses.
+pub(crate) fn run_tests(
+    workspace: &mut Workspace,
+    scope: TestScope,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     with_rails_project_root(
         workspace,
         window,
         cx,
-        |workspace, project_root, window, cx| {
+        move |workspace, project_root, window, cx| {
             let fs = workspace.app_state().fs.clone();
             cx.spawn_in(window, async move |workspace, cx| {
-                let (program, arguments) = match detect_test_framework(&fs, &project_root).await {
-                    TestFramework::Minitest => ("bin/rails", vec!["test".to_string()]),
-                    TestFramework::Rspec => {
-                        ("bundle", vec!["exec".to_string(), "rspec".to_string()])
-                    }
-                };
+                let framework = detect_test_framework(&fs, &project_root).await;
+                let (program, arguments) = test_command(framework, &scope);
                 let label = command_preview(program, &arguments);
                 workspace
                     .update_in(cx, |workspace, window, cx| {
@@ -148,7 +198,7 @@ async fn is_file(fs: &Arc<dyn Fs>, path: &Path) -> bool {
 
 /// RSpec projects have a `spec` folder and `rspec-core` in their lockfile;
 /// every other Rails project uses the Minitest runner behind `bin/rails test`.
-async fn detect_test_framework(fs: &Arc<dyn Fs>, root: &Path) -> TestFramework {
+pub(crate) async fn detect_test_framework(fs: &Arc<dyn Fs>, root: &Path) -> TestFramework {
     let has_spec_folder = matches!(
         fs.metadata(&root.join("spec")).await,
         Ok(Some(metadata)) if metadata.is_dir
@@ -206,6 +256,29 @@ mod tests {
         assert!(!lockfile_has_rspec(
             "GEM\n  specs:\n    minitest (5.25.1)\n    rspec-support (3.13.0)\n"
         ));
+    }
+
+    #[test]
+    fn test_test_command() {
+        assert_eq!(
+            test_command(TestFramework::Minitest, &TestScope::AllWithSystem),
+            ("bin/rails", vec!["test:all".to_string()])
+        );
+        assert_eq!(
+            test_command(TestFramework::Rspec, &TestScope::System),
+            (
+                "bundle",
+                vec![
+                    "exec".to_string(),
+                    "rspec".to_string(),
+                    "spec/system".to_string()
+                ]
+            )
+        );
+        assert_eq!(
+            test_command(TestFramework::Rspec, &TestScope::All),
+            ("bundle", vec!["exec".to_string(), "rspec".to_string()])
+        );
     }
 
     #[test]

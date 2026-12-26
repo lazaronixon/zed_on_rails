@@ -1,5 +1,6 @@
 use std::{collections::HashMap, path::PathBuf, rc::Rc};
 
+use db::kvp::KeyValueStore;
 use fs::Fs;
 use futures::StreamExt as _;
 use gpui::{
@@ -12,6 +13,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::combo_box,
     settings_layout::{self, DropdownEntry, ScrollingContent},
     with_rails_project_root,
 };
@@ -32,14 +34,14 @@ impl KamalTarget {
     /// The global Kamal options for this target.
     pub fn arguments(&self) -> Vec<String> {
         let mut arguments = Vec::new();
-        for (flag, value) in [
-            ("--destination", &self.destination),
-            ("--hosts", &self.hosts),
-            ("--roles", &self.roles),
-        ] {
-            let value = value.trim();
-            if !value.is_empty() {
-                arguments.push(format!("{flag}={value}"));
+        let destination = self.destination.trim();
+        if !destination.is_empty() {
+            arguments.push(format!("--destination={destination}"));
+        }
+        for (flag, list) in [("--hosts", &self.hosts), ("--roles", &self.roles)] {
+            let values = list_values(list);
+            if !values.is_empty() {
+                arguments.push(format!("{flag}={}", values.join(",")));
             }
         }
         if self.primary {
@@ -47,18 +49,72 @@ impl KamalTarget {
         }
         arguments
     }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "destination": self.destination,
+            "hosts": self.hosts,
+            "roles": self.roles,
+            "primary": self.primary,
+        })
+    }
+
+    fn from_json(value: &serde_json::Value) -> Self {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Self {
+            destination: text("destination"),
+            hosts: text("hosts"),
+            roles: text("roles"),
+            primary: value
+                .get("primary")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_default(),
+        }
+    }
 }
 
-/// The target chosen for each project, for the rest of the session.
+/// The target chosen for each project in this session, which is also kept
+/// in the key-value store so it outlasts a restart.
 #[derive(Default)]
 struct KamalTargets(HashMap<PathBuf, KamalTarget>);
 
 impl Global for KamalTargets {}
 
+fn stored_target_key(project_root: &PathBuf) -> String {
+    format!("rails_kamal_target:{}", project_root.display())
+}
+
 pub(crate) fn kamal_target(project_root: &PathBuf, cx: &App) -> KamalTarget {
-    cx.try_global::<KamalTargets>()
+    if let Some(target) = cx
+        .try_global::<KamalTargets>()
         .and_then(|targets| targets.0.get(project_root).cloned())
+    {
+        return target;
+    }
+    KeyValueStore::global(cx)
+        .read_kvp(&stored_target_key(project_root))
+        .log_err()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).log_err())
+        .map(|value| KamalTarget::from_json(&value))
         .unwrap_or_default()
+}
+
+fn set_kamal_target(project_root: PathBuf, target: KamalTarget, cx: &mut App) {
+    let key = stored_target_key(&project_root);
+    let json = target.to_json().to_string();
+    cx.default_global::<KamalTargets>()
+        .0
+        .insert(project_root, target);
+    let key_value_store = KeyValueStore::global(cx);
+    cx.background_spawn(async move { key_value_store.write_kvp(key, json).await })
+        .detach_and_log_err(cx);
 }
 
 /// The destination in a `deploy.X.yml` file name.
@@ -90,9 +146,10 @@ pub(crate) async fn kamal_destinations(fs: &dyn Fs, project_root: &PathBuf) -> V
     destinations
 }
 
+/// The values of a list separated by commas or spaces, as the target's
+/// suggestions write them.
 fn list_values(list: &str) -> Vec<String> {
-    list.split(',')
-        .map(str::trim)
+    list.split(|character: char| character == ',' || character.is_whitespace())
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect()
@@ -185,6 +242,70 @@ fn parse_servers(config: &str, roles: &[String]) -> Option<Vec<String>> {
     found_servers.then_some(hosts)
 }
 
+/// The roles under `servers:` in a deploy config; `web` alone for a plain
+/// list of servers.
+fn parse_roles(config: &str) -> Vec<String> {
+    let mut in_servers = false;
+    let mut role_indent = None;
+    let mut roles = Vec::new();
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 && !(in_servers && trimmed.starts_with("- ")) {
+            in_servers = trimmed == "servers:";
+            role_indent = None;
+            continue;
+        }
+        if !in_servers {
+            continue;
+        }
+        if trimmed.starts_with("- ") {
+            if role_indent.is_none() && !roles.iter().any(|role| role == "web") {
+                roles.push("web".to_string());
+            }
+            continue;
+        }
+        let role_indent = *role_indent.get_or_insert(indent);
+        if indent == role_indent
+            && let Some((key, _)) = trimmed.split_once(':')
+        {
+            roles.push(key.trim().to_string());
+        }
+    }
+    roles
+}
+
+/// The hosts and roles of a destination's config, falling back to
+/// `config/deploy.yml`, to suggest for the target.
+async fn config_servers(
+    fs: &dyn Fs,
+    project_root: &PathBuf,
+    destination: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut config_paths = Vec::new();
+    if !destination.is_empty() {
+        config_paths.push(project_root.join(format!("config/deploy.{destination}.yml")));
+    }
+    config_paths.push(project_root.join("config/deploy.yml"));
+    for config_path in config_paths {
+        if let Ok(config) = fs.load(&config_path).await
+            && let Some(hosts) = parse_servers(&config, &[])
+        {
+            let mut unique_hosts = Vec::new();
+            for host in hosts {
+                if !unique_hosts.contains(&host) {
+                    unique_hosts.push(host);
+                }
+            }
+            return (unique_hosts, parse_roles(&config));
+        }
+    }
+    (Vec::new(), Vec::new())
+}
+
 /// `question`, such as "Stop the app?", naming where it runs: the
 /// destination, and the hosts when it runs `on_servers`, as in "Stop the app
 /// on production (3 hosts)?".
@@ -215,6 +336,9 @@ pub(crate) fn confirmation_message(
 pub(crate) struct KamalTargetDialog {
     project_root: PathBuf,
     destinations: Vec<String>,
+    /// The hosts and roles each destination's config lists, by destination,
+    /// with the base config under the empty name.
+    servers: HashMap<String, (Vec<String>, Vec<String>)>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
     hosts_input: Entity<InputField>,
@@ -238,10 +362,19 @@ impl KamalTargetDialog {
                 let fs = workspace.app_state().fs.clone();
                 cx.spawn_in(window, async move |workspace, cx| {
                     let destinations = kamal_destinations(fs.as_ref(), &project_root).await;
+                    let mut servers = HashMap::default();
+                    for destination in
+                        std::iter::once("").chain(destinations.iter().map(String::as_str))
+                    {
+                        servers.insert(
+                            destination.to_string(),
+                            config_servers(fs.as_ref(), &project_root, destination).await,
+                        );
+                    }
                     workspace
                         .update_in(cx, |workspace, window, cx| {
                             workspace.toggle_modal(window, cx, |window, cx| {
-                                Self::new(project_root, destinations, window, cx)
+                                Self::new(project_root, destinations, servers, window, cx)
                             });
                         })
                         .log_err();
@@ -254,6 +387,7 @@ impl KamalTargetDialog {
     fn new(
         project_root: PathBuf,
         destinations: Vec<String>,
+        servers: HashMap<String, (Vec<String>, Vec<String>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -270,8 +404,9 @@ impl KamalTargetDialog {
         Self {
             project_root,
             destinations,
+            servers,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             hosts_input,
             roles_input,
             destination: target.destination,
@@ -298,9 +433,7 @@ impl KamalTargetDialog {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         let target = self.target(cx);
-        cx.default_global::<KamalTargets>()
-            .0
-            .insert(self.project_root.clone(), target);
+        set_kamal_target(self.project_root.clone(), target, cx);
         cx.emit(DismissEvent);
     }
 
@@ -325,6 +458,11 @@ impl KamalTargetDialog {
                 }
             })
             .collect();
+        let (hosts, roles) = self
+            .servers
+            .get(&self.destination)
+            .cloned()
+            .unwrap_or_default();
         let rows = vec![
             settings_layout::row(
                 "Destination",
@@ -340,15 +478,15 @@ impl KamalTargetDialog {
             settings_layout::row(
                 "Hosts",
                 Some(
-                    "Optional. Run on these hosts only, separated by commas; * matches any text."
+                    "Run on these hosts only; * matches any text. Leave empty for every host."
                         .into(),
                 ),
-                settings_layout::text_input(&self.hosts_input),
+                combo_box("kamal-hosts", &self.hosts_input, hosts, true, window, cx),
             ),
             settings_layout::row(
                 "Roles",
-                Some("Optional. Run on these roles' servers only, separated by commas.".into()),
-                settings_layout::text_input(&self.roles_input),
+                Some("Run on these roles' servers only. Leave empty for every role.".into()),
+                combo_box("kamal-roles", &self.roles_input, roles, true, window, cx),
             ),
             settings_layout::row(
                 "Primary only",
@@ -393,23 +531,14 @@ impl Render for KamalTargetDialog {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content.move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(44.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(
                 Modal::new("rails-kamal-target", Some(self.content.scroll_handle()))
@@ -417,7 +546,8 @@ impl Render for KamalTargetDialog {
                         ModalHeader::new()
                             .headline("Kamal Target")
                             .description(
-                                "Where the Kamal commands in this window run, until Zed quits.",
+                                "Where this project's Kamal commands run. Zed remembers it \
+                                 until you change it.",
                             )
                             .show_dismiss_button(true),
                     )
@@ -463,6 +593,35 @@ mod tests {
                 "--primary",
             ]
         );
+    }
+
+    #[test]
+    fn test_kamal_target_storage_and_lists() {
+        let target = KamalTarget {
+            destination: "staging".to_string(),
+            hosts: "10.0.0.1 10.0.0.2".to_string(),
+            roles: "web, job".to_string(),
+            primary: true,
+        };
+        assert_eq!(KamalTarget::from_json(&target.to_json()), target);
+        assert_eq!(
+            target.arguments(),
+            vec![
+                "--destination=staging",
+                "--hosts=10.0.0.1,10.0.0.2",
+                "--roles=web,job",
+                "--primary",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_roles() {
+        let roles = "servers:\n  web:\n    - 10.0.0.1\n  job:\n    hosts:\n      - 10.0.0.2\n    cmd: bin/jobs\nproxy:\n  ssl: true\n";
+        assert_eq!(parse_roles(roles), ["web", "job"]);
+        assert_eq!(parse_roles("servers:\n  - 1.2.3.4\n"), ["web"]);
+        assert_eq!(parse_roles("servers:\n- 1.2.3.4\n"), ["web"]);
+        assert!(parse_roles("service: shop\n").is_empty());
     }
 
     #[test]

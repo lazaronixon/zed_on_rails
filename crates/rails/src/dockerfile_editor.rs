@@ -244,7 +244,7 @@ fn stage_title(from_arguments: &str, stage: usize) -> String {
         .position(|word| word.eq_ignore_ascii_case("AS"))
         .and_then(|position| words.get(position + 1));
     match (alias, words.iter().find(|word| !word.starts_with("--"))) {
-        (Some(alias), _) => format!("Stage {alias}"),
+        (Some(alias), _) => format!("Stage: {alias}"),
         (None, Some(image)) => format!("Stage {stage}: {image}"),
         (None, None) => format!("Stage {stage}"),
     }
@@ -614,7 +614,7 @@ impl DockerfileEditor {
             ],
             build: Rc::new(|values| {
                 if values.text("arguments").is_empty() {
-                    return Err("Type its arguments.");
+                    return Err("Enter the arguments.");
                 }
                 Ok(DialogCommand::Insert(instruction_code(
                     values.choice("instruction"),
@@ -922,6 +922,12 @@ impl Render for DockerfileEditor {
                 cx.listener(|this, _: &EditInstruction, window, cx| this.edit_selected(window, cx)),
             )
             .on_action(cx.listener(|this, _: &DeleteInstruction, _, cx| this.delete_selected(cx)))
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.undo(cx));
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.redo(cx));
+            }))
             .on_action(cx.listener(|this, _: &MoveInstructionUp, _, cx| this.move_selected(-1, cx)))
             .on_action(
                 cx.listener(|this, _: &MoveInstructionDown, _, cx| this.move_selected(1, cx)),
@@ -1050,7 +1056,7 @@ CMD ["./bin/thrust", "./bin/rails", "server"]
             instructions[4].arguments,
             "RAILS_ENV=\"production\" BUNDLE_PATH=\"/usr/local/bundle\""
         );
-        assert_eq!(stage_title(&instructions[1].arguments, 1), "Stage base");
+        assert_eq!(stage_title(&instructions[1].arguments, 1), "Stage: base");
     }
 
     #[test]

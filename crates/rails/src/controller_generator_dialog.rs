@@ -9,10 +9,15 @@ use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
+/// The actions offered: those that render a page. `rails generate controller`
+/// gives every action a view and a GET route, which is wrong for create,
+/// update and destroy.
+const PAGE_ACTIONS: [&str; 4] = ["index", "show", "new", "edit"];
+
 use crate::{
     combo_box::combo_box,
     command_preview,
-    project_facts::{ProjectFacts, RESOURCE_ACTIONS, Source},
+    project_facts::{ProjectFacts, Source},
     run_rails_command,
     settings_layout::{self, ScrollingContent},
 };
@@ -96,7 +101,9 @@ pub(crate) struct ControllerGeneratorDialog {
     tests: bool,
     pretend: bool,
     force: bool,
-    error: Option<SharedString>,
+    /// Whether the footer says why it can't run yet: once a field has
+    /// changed or Enter was pressed.
+    show_error: bool,
     facts: ProjectFacts,
     _load_facts: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -118,8 +125,9 @@ impl ControllerGeneratorDialog {
         let name_input = input("admin/dashboard");
         let actions_input = input("index show");
         let parent_input = input("ApplicationController");
-        let subscriptions = settings_layout::redraw_on_edit(
+        let subscriptions = settings_layout::on_edit(
             [&name_input, &actions_input, &parent_input],
+            |this: &mut Self| this.show_error = true,
             window,
             cx,
         );
@@ -133,14 +141,14 @@ impl ControllerGeneratorDialog {
             actions_input,
             parent_input,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             routes: defaults.routes,
             helper: defaults.helper,
             views: defaults.views,
             tests: defaults.tests,
             pretend: defaults.pretend,
             force: defaults.force,
-            error: None,
+            show_error: false,
         }
     }
 
@@ -169,7 +177,7 @@ impl ControllerGeneratorDialog {
     fn command(&self, cx: &App) -> Result<Vec<String>, &'static str> {
         let options = self.options(cx);
         if options.name.trim().is_empty() {
-            return Err("Enter the name of the controller.");
+            return Err("Enter the controller's name.");
         }
         Ok(options.arguments())
     }
@@ -177,9 +185,8 @@ impl ControllerGeneratorDialog {
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let arguments = match self.command(cx) {
             Ok(arguments) => arguments,
-            Err(error) => {
-                self.error = Some(error.into());
-                self.content.scroll_handle().set_offset(Default::default());
+            Err(_) => {
+                self.show_error = true;
                 window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
                 cx.notify();
                 return;
@@ -206,11 +213,11 @@ impl ControllerGeneratorDialog {
             ),
             settings_layout::row(
                 "Actions",
-                Some("Each action gets a method, a view and a route. Type one of your own to add it.".into()),
+                Some("Each action gets a method, a view and a GET route. Type one of your own to add it.".into()),
                 combo_box(
                     "controller-actions",
                     &self.actions_input,
-                    RESOURCE_ACTIONS.iter().map(|action| action.to_string()).collect(),
+                    PAGE_ACTIONS.iter().map(|action| action.to_string()).collect(),
                     true,
                     window,
                     cx,
@@ -303,7 +310,7 @@ impl Render for ControllerGeneratorDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let command = self.command(cx);
         let can_run = command.is_ok();
-        let error = self.error.clone().filter(|_| !can_run);
+        let error = command.as_ref().err().copied().filter(|_| self.show_error);
         let mut items = self.render_controller_section(window, cx);
         items.extend(self.render_generate_section(cx));
         items.extend(self.render_run_section(cx));
@@ -319,23 +326,15 @@ impl Render for ControllerGeneratorDialog {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(40.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(
                 Modal::new(
@@ -347,16 +346,14 @@ impl Render for ControllerGeneratorDialog {
                         .headline("Generate Controller")
                         .description(
                             "Creates a controller, with views, routes, a helper and a test, \
-                                 with rails generate controller.",
+                             with bin/rails generate controller.",
                         )
                         .show_dismiss_button(true),
                 )
                 .children(items)
                 .footer(
                     ModalFooter::new()
-                        .start_slot::<Label>(
-                            error.map(|error| Label::new(error).color(Color::Error)),
-                        )
+                        .start_slot::<Label>(error.map(settings_layout::error_label))
                         .end_slot(
                             Button::new("generate", "Generate")
                                 .style(ButtonStyle::Subtle)

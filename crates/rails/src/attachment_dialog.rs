@@ -5,13 +5,13 @@ use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
     WeakEntity, Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, Tooltip, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    combo_box::plain_select,
+    combo_box::combo_box,
     project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::is_identifier,
@@ -55,7 +55,7 @@ impl Purge {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Later => "Purge later",
+            Self::Later => "Purge in a job",
             Self::Now => "Purge",
             Self::Keep => "Keep",
         }
@@ -85,6 +85,22 @@ fn parse_variant(text: &str) -> Option<(&str, u32, u32)> {
     ))
 }
 
+/// A variant row as `name:WIDTHxHEIGHT`, or none when the row is empty, so
+/// [`AttachmentOptions::code`] checks what a partly filled row lacks.
+fn variant_text(name: &str, width: &str, height: &str) -> Option<String> {
+    let (name, width, height) = (name.trim(), width.trim(), height.trim());
+    if name.is_empty() && width.is_empty() && height.is_empty() {
+        return None;
+    }
+    Some(format!("{name}:{width}x{height}"))
+}
+
+struct VariantRow {
+    name: Entity<InputField>,
+    width: Entity<InputField>,
+    height: Entity<InputField>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AttachmentOptions {
     pub attachments: Attachments,
@@ -93,7 +109,7 @@ pub struct AttachmentOptions {
     /// A service name from `config/storage.yml`; the app's service when empty.
     pub service: String,
     pub strict_loading: bool,
-    /// Variants such as `thumb:100x100`, separated by spaces or commas.
+    /// Variants such as `thumb:100x100`, separated by spaces.
     pub variants: String,
     pub preprocessed: bool,
 }
@@ -128,7 +144,10 @@ impl AttachmentOptions {
             .variants
             .split(|character: char| character.is_whitespace() || character == ',')
             .filter(|variant| !variant.is_empty())
-            .map(|variant| parse_variant(variant).ok_or("Write each variant as name:WIDTHxHEIGHT."))
+            .map(|variant| {
+                parse_variant(variant)
+                    .ok_or("Give each variant a name, and a width and height in whole pixels.")
+            })
             .collect::<Result<Vec<_>, _>>()?;
         if !variants.is_empty() {
             code.push_str(" do |attachable|");
@@ -154,7 +173,7 @@ pub(crate) struct AttachmentDialog {
     content: ScrollingContent,
     name_input: Entity<InputField>,
     service_input: Entity<InputField>,
-    variants_input: Entity<InputField>,
+    variants: Vec<VariantRow>,
     attachments: Attachments,
     purge: Purge,
     strict_loading: bool,
@@ -188,10 +207,10 @@ impl AttachmentDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             name_input: input("avatar", window, cx),
             service_input: input("amazon", window, cx),
-            variants_input: input("thumb:100x100 medium:300x300", window, cx),
+            variants: Vec::new(),
             attachments: Attachments::default(),
             purge: Purge::default(),
             strict_loading: false,
@@ -207,9 +226,34 @@ impl AttachmentDialog {
             purge: self.purge,
             service: self.service_input.read(cx).text(cx),
             strict_loading: self.strict_loading,
-            variants: self.variants_input.read(cx).text(cx),
+            variants: self
+                .variants
+                .iter()
+                .filter_map(|variant| {
+                    variant_text(
+                        &variant.name.read(cx).text(cx),
+                        &variant.width.read(cx).text(cx),
+                        &variant.height.read(cx).text(cx),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
             preprocessed: self.preprocessed,
         }
+    }
+
+    fn add_variant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
+        };
+        let variant = VariantRow {
+            name: input("thumb", window, cx),
+            width: input("100", window, cx),
+            height: input("100", window, cx),
+        };
+        window.focus(&variant.name.read(cx).focus_handle(cx), cx);
+        self.variants.push(variant);
+        cx.notify();
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
@@ -299,12 +343,15 @@ impl AttachmentDialog {
             ),
             settings_layout::row(
                 "Service",
-                Some("Optional. A service from config/storage.yml other than the app's.".into()),
-                plain_select(
+                Some(
+                    "A service from config/storage.yml. Leave empty for the app's service.".into(),
+                ),
+                combo_box(
                     "attachment-service",
                     &self.service_input,
                     self.facts.items(Source::StorageServices),
                     false,
+                    window,
                     cx,
                 ),
             ),
@@ -323,16 +370,44 @@ impl AttachmentDialog {
     }
 
     fn render_variants_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let rows = vec![
-            settings_layout::row(
-                "Variants",
-                Some(
-                    "Optional. name:WIDTHxHEIGHT, separated by spaces; images are resized to fit."
-                        .into(),
-                ),
-                settings_layout::text_input(&self.variants_input),
-            ),
-            settings_layout::row(
+        let mut rows = self
+            .variants
+            .iter()
+            .enumerate()
+            .map(|(index, variant)| {
+                settings_layout::row(
+                    format!("Variant {}", index + 1),
+                    Some("Its name, and the width and height images are resized to fit.".into()),
+                    h_flex()
+                        .w(rems(20.))
+                        .gap_1()
+                        .child(div().flex_1().child(variant.name.clone()))
+                        .child(div().w(rems(4.)).child(variant.width.clone()))
+                        .child(Label::new("×").color(Color::Muted))
+                        .child(div().w(rems(4.)).child(variant.height.clone()))
+                        .child(
+                            IconButton::new(("remove-variant", index), IconName::Close)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text("Remove variant"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if index < this.variants.len() {
+                                        this.variants.remove(index);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.push(settings_layout::row(
+            "Add variant",
+            Some("A resized version of images, such as a thumbnail.".into()),
+            Button::new("add-variant", "Add variant")
+                .style(ButtonStyle::Subtle)
+                .on_click(cx.listener(|this, _, window, cx| this.add_variant(window, cx))),
+        ));
+        if !self.variants.is_empty() {
+            rows.push(settings_layout::row(
                 "Preprocessed",
                 Some(
                     "Create the variants when the file is attached instead of on first view."
@@ -344,8 +419,8 @@ impl AttachmentDialog {
                     cx.weak_entity(),
                     |this, value| this.preprocessed = value,
                 ),
-            ),
-        ];
+            ));
+        }
         settings_layout::group("Variants", rows, cx)
     }
 }
@@ -362,13 +437,12 @@ impl Focusable for AttachmentDialog {
 
 impl Render for AttachmentDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let mut items = self.render_attachment_section(window, cx);
         items.extend(self.render_variants_section(cx));
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         let documentation_page = match self.attachments {
             Attachments::One => {
@@ -381,22 +455,15 @@ impl Render for AttachmentDialog {
         v_flex()
             .key_context("RailsAttachmentDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -413,9 +480,9 @@ impl Render for AttachmentDialog {
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
-                            )
+                            .start_slot::<Label>(error.map(|error| {
+                                Label::new(error).size(LabelSize::Small).color(Color::Error)
+                            }))
                             .end_slot(
                                 h_flex()
                                     .gap_1()
@@ -425,6 +492,7 @@ impl Render for AttachmentDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),
@@ -505,7 +573,17 @@ mod tests {
                 ..attachment(Attachments::One, "avatar")
             }
             .code(),
-            Err("Write each variant as name:WIDTHxHEIGHT.")
+            Err("Give each variant a name, and a width and height in whole pixels.")
         );
+    }
+
+    #[test]
+    fn test_variant_text() {
+        assert_eq!(
+            variant_text("thumb", "100", "80"),
+            Some("thumb:100x80".to_string())
+        );
+        assert_eq!(variant_text(" ", "", ""), None);
+        assert_eq!(variant_text("thumb", "", ""), Some("thumb:x".to_string()));
     }
 }

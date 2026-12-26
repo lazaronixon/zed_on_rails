@@ -15245,6 +15245,8 @@ dependencies = [
  "settings",
  "shlex 2.0.1",
  "task",
+ "tempfile",
+ "toml_edit 0.22.27",
  "ui",
  "ui_input",
  "util",

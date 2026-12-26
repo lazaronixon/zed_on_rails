@@ -638,6 +638,9 @@
     "bindings": {
       "ctrl-f5": "rails::Server",
       "ctrl-f9": "rails::RunAllTests",
+      "ctrl-f7": "rails::Generate",
+      "ctrl-f10": "rails::DatabaseMigrate",
+      "alt-shift-f5": "rails::Console",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's
@@ -1750,17 +1753,25 @@
       "alt-down": "routes_editor::MoveRouteDown",
       "backspace": "routes_editor::DeleteRoute",
       "delete": "routes_editor::DeleteRoute",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+      "ctrl-f": "search::FocusSearch",
     },
   },
   {
     "context": "RailsGemfileEditor && not_editing",
     "use_key_equivalents": true,
     "bindings": {
-      "enter": "gemfile_editor::EditGem",
+      "enter": "gemfile_editor::ConfirmGem",
       "alt-up": "gemfile_editor::MoveGemUp",
       "alt-down": "gemfile_editor::MoveGemDown",
       "backspace": "gemfile_editor::DeleteGem",
       "delete": "gemfile_editor::DeleteGem",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+      "ctrl-f": "search::FocusSearch",
     },
   },
   {
@@ -1770,6 +1781,42 @@
       "enter": "database_editor::EditConnection",
       "backspace": "database_editor::DeleteConnection",
       "delete": "database_editor::DeleteConnection",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsCredentialsEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "credentials_editor::EditCredential",
+      "backspace": "credentials_editor::DeleteCredential",
+      "delete": "credentials_editor::DeleteCredential",
+    },
+  },
+  {
+    "context": "RailsGitignoreEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "gitignore_editor::EditPattern",
+      "backspace": "gitignore_editor::DeletePattern",
+      "delete": "gitignore_editor::DeletePattern",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsGithubFileEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "github_editor::EditRow",
+      "backspace": "github_editor::DeleteRow",
+      "delete": "github_editor::DeleteRow",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
@@ -1779,6 +1826,9 @@
       "enter": "yaml_file_editor::EditRow",
       "backspace": "yaml_file_editor::DeleteRow",
       "delete": "yaml_file_editor::DeleteRow",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
@@ -1790,13 +1840,37 @@
       "left": "fixtures_editor::SelectPreviousCell",
       "backspace": "fixtures_editor::DeleteFixture",
       "delete": "fixtures_editor::DeleteFixture",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
     "context": "RailsSchemaView",
     "use_key_equivalents": true,
     "bindings": {
+      "ctrl-f": "schema_editor::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsSchemaView && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
       "enter": "schema_editor::ShowTableInCode",
+    },
+  },
+  {
+    "context": "RailsGemfileLockView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-f": "gemfile_lock_editor::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsGemfileLockView && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "gemfile_lock_editor::ShowGemInCode",
     },
   },
   {
@@ -1808,6 +1882,9 @@
       "alt-down": "dockerfile_editor::MoveInstructionDown",
       "backspace": "dockerfile_editor::DeleteInstruction",
       "delete": "dockerfile_editor::DeleteInstruction",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
@@ -1817,6 +1894,19 @@
       "enter": "ruby_calls_editor::EditCall",
       "backspace": "ruby_calls_editor::DeleteCall",
       "delete": "ruby_calls_editor::DeleteCall",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsRubyVersionEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "ruby_version_editor::UseRubyVersion",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
@@ -1826,15 +1916,46 @@
       "enter": "puma_editor::EditPumaSetting",
       "backspace": "puma_editor::DeletePumaSetting",
       "delete": "puma_editor::DeletePumaSetting",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
     "context": "RailsConfigEditor && not_editing",
     "use_key_equivalents": true,
     "bindings": {
-      "enter": "config_editor::EditSetting",
+      "enter": "config_editor::ConfirmSetting",
       "backspace": "config_editor::DeleteSetting",
       "delete": "config_editor::DeleteSetting",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+      "ctrl-f": "search::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsMiseEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "mise_editor::EditRow",
+      "backspace": "mise_editor::DeleteRow",
+      "delete": "mise_editor::DeleteRow",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsListEditor && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "list_editor::EditItem",
+      "backspace": "list_editor::DeleteItem",
+      "delete": "list_editor::DeleteItem",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
     },
   },
   {
@@ -1842,8 +1963,12 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "locale_editor::EditTranslation",
-      "backspace": "locale_editor::RemoveTranslation",
-      "delete": "locale_editor::RemoveTranslation",
+      "backspace": "locale_editor::DeleteTranslation",
+      "delete": "locale_editor::DeleteTranslation",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+      "ctrl-f": "search::FocusSearch",
     },
   },
 ]

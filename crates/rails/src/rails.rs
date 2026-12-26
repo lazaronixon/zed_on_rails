@@ -9,6 +9,7 @@ mod command_picker;
 mod composed_of_dialog;
 mod config_editor;
 mod controller_generator_dialog;
+mod credentials_editor;
 mod database_editor;
 mod declarations;
 mod delegated_type_dialog;
@@ -18,10 +19,15 @@ mod encryption_dialog;
 mod enum_dialog;
 mod fixtures_editor;
 mod gemfile_editor;
+mod gemfile_lock_editor;
 mod generator_form;
+mod github_editor;
+mod gitignore_editor;
 mod kamal;
+mod list_editor;
 mod locale_editor;
 mod migration_generator_dialog;
+mod mise_editor;
 mod model_callbacks_dialog;
 mod model_generator_dialog;
 mod nested_attributes_dialog;
@@ -34,6 +40,7 @@ mod rich_text_dialog;
 mod routes_dialog;
 mod routes_editor;
 mod ruby_calls_editor;
+mod ruby_version_editor;
 mod schema_editor;
 mod scope_dialog;
 mod secure_password_dialog;
@@ -278,8 +285,15 @@ pub fn init(cx: &mut App) {
     visual_editor::register(puma_editor::PumaVisualEditor, cx);
     visual_editor::register(ruby_calls_editor::RubyCallsVisualEditor, cx);
     visual_editor::register(dockerfile_editor::DockerfileVisualEditor, cx);
+    visual_editor::register(ruby_version_editor::RubyVersionVisualEditor, cx);
     visual_editor::register(schema_editor::SchemaVisualEditor, cx);
     visual_editor::register(fixtures_editor::FixturesVisualEditor, cx);
+    visual_editor::register(github_editor::GithubVisualEditor, cx);
+    visual_editor::register(gemfile_lock_editor::GemfileLockVisualEditor, cx);
+    visual_editor::register(credentials_editor::CredentialsVisualEditor, cx);
+    visual_editor::register(gitignore_editor::GitignoreVisualEditor, cx);
+    visual_editor::register(list_editor::ListVisualEditor, cx);
+    visual_editor::register(mise_editor::MiseVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.
@@ -317,6 +331,7 @@ pub fn init(cx: &mut App) {
         register_more_rails_actions(workspace);
         register_bundle_actions(workspace);
         register_kamal_actions(workspace);
+        register_mise_actions(workspace);
         workspace
             .register_action(
                 |workspace, _: &zed_actions::rails::NewProject, window, cx| {
@@ -326,6 +341,46 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &zed_actions::rails::Generate, window, cx| {
                 command_picker::toggle_generate_picker(workspace, window, cx);
             })
+            .register_action(
+                |workspace, _: &zed_actions::rails::GenerateModel, window, cx| {
+                    command_picker::toggle_generator_form(
+                        workspace,
+                        "model".to_string(),
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::GenerateMigration, window, cx| {
+                    command_picker::toggle_generator_form(
+                        workspace,
+                        "migration".to_string(),
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::GenerateController, window, cx| {
+                    command_picker::toggle_generator_form(
+                        workspace,
+                        "controller".to_string(),
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .register_action(
+                |workspace, _: &zed_actions::rails::GenerateScaffold, window, cx| {
+                    command_picker::toggle_generator_form(
+                        workspace,
+                        "scaffold".to_string(),
+                        window,
+                        cx,
+                    );
+                },
+            )
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
                 start_server(workspace, window, cx);
             })
@@ -355,8 +410,8 @@ pub fn init(cx: &mut App) {
                 run_rails_command(workspace, vec!["boot".to_string()], window, cx);
             })
             .register_action(|workspace, _: &zed_actions::rails::Routes, window, cx| {
-                toggle_dialog(workspace, window, cx, |workspace, _, window, cx| {
-                    RoutesDialog::new(workspace, window, cx)
+                toggle_dialog(workspace, window, cx, |workspace, project_root, window, cx| {
+                    RoutesDialog::new(workspace, project_root, window, cx)
                 });
             })
             .register_action(|workspace, _: &zed_actions::rails::About, window, cx| {
@@ -411,7 +466,8 @@ pub fn init(cx: &mut App) {
             .register_action(|_, _: &zed_actions::bundle::Update, window, cx| {
                 after_confirmation(
                     "Update all gems?",
-                    "bundle update updates every gem to the newest version the Gemfile allows and rewrites Gemfile.lock.",
+                    "This runs `bundle update`, which updates every gem to the newest version the \
+                     Gemfile allows and rewrites Gemfile.lock.",
                     "Update",
                     window,
                     cx,
@@ -468,18 +524,12 @@ pub fn init(cx: &mut App) {
             })
             .register_action(
                 |workspace, _: &zed_actions::rails::CredentialsEdit, window, cx| {
-                    run_interactive_command(
-                        workspace,
-                        vec!["credentials:edit".to_string()],
-                        true,
-                        window,
-                        cx,
-                    );
+                    options_dialog::toggle_credentials_edit(workspace, window, cx);
                 },
             )
             .register_action(
                 |workspace, _: &zed_actions::rails::CredentialsShow, window, cx| {
-                    run_rails_command(workspace, vec!["credentials:show".to_string()], window, cx);
+                    options_dialog::toggle_credentials_show(workspace, window, cx);
                 },
             )
             .register_action(
@@ -492,7 +542,7 @@ pub fn init(cx: &mut App) {
                     run_rails_command_after_confirmation(
                         vec!["db:drop".to_string()],
                         "Drop the database?",
-                        "This runs `rails db:drop`, which deletes the development and test \
+                        "This runs `bin/rails db:drop`, which deletes the development and test \
                          databases and all of their data.",
                         "Drop Database",
                         window,
@@ -535,7 +585,7 @@ pub fn init(cx: &mut App) {
                     run_rails_command_after_confirmation(
                         vec!["db:fixtures:load".to_string()],
                         "Load the fixtures?",
-                        "This runs `rails db:fixtures:load`, which deletes the existing rows in \
+                        "This runs `bin/rails db:fixtures:load`, which deletes the existing rows in \
                          every table that has a fixture file before loading the fixtures.",
                         "Load Fixtures",
                         window,
@@ -561,8 +611,16 @@ pub fn init(cx: &mut App) {
                 },
             )
             .register_action(
-                |workspace, _: &zed_actions::rails::DatabaseRollback, window, cx| {
-                    run_rails_command(workspace, vec!["db:rollback".to_string()], window, cx);
+                |_workspace, _: &zed_actions::rails::DatabaseRollback, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:rollback".to_string()],
+                        "Roll back the last migration?",
+                        "This runs `bin/rails db:rollback`, which undoes the last migration, so \
+                         the columns or tables it added and their data are lost.",
+                        "Roll Back",
+                        window,
+                        cx,
+                    );
                 },
             )
             .register_action(
@@ -575,14 +633,28 @@ pub fn init(cx: &mut App) {
                     test_tasks::run_all_tests(workspace, window, cx);
                 },
             )
+            .register_action(|workspace, _: &zed_actions::rails::TestAll, window, cx| {
+                test_tasks::run_tests(workspace, test_tasks::TestScope::AllWithSystem, window, cx);
+            })
+            .register_action(|workspace, _: &zed_actions::rails::TestSystem, window, cx| {
+                test_tasks::run_tests(workspace, test_tasks::TestScope::System, window, cx);
+            })
             .register_action(
                 |workspace, _: &zed_actions::rails::DatabaseMigrateStatus, window, cx| {
                     run_rails_command(workspace, vec!["db:migrate:status".to_string()], window, cx);
                 },
             )
             .register_action(
-                |workspace, _: &zed_actions::rails::DatabaseMigrateRedo, window, cx| {
-                    run_rails_command(workspace, vec!["db:migrate:redo".to_string()], window, cx);
+                |_workspace, _: &zed_actions::rails::DatabaseMigrateRedo, window, cx| {
+                    run_rails_command_after_confirmation(
+                        vec!["db:migrate:redo".to_string()],
+                        "Redo the last migration?",
+                        "This runs `bin/rails db:migrate:redo`, which undoes the last migration \
+                         and runs it again, so the data in the columns or tables it added is lost.",
+                        "Redo",
+                        window,
+                        cx,
+                    );
                 },
             )
             .register_action(
@@ -595,7 +667,7 @@ pub fn init(cx: &mut App) {
                     run_rails_command_after_confirmation(
                         vec!["db:schema:load".to_string()],
                         "Load the schema?",
-                        "This runs `rails db:schema:load`, which recreates every table from \
+                        "This runs `bin/rails db:schema:load`, which recreates every table from \
                          db/schema.rb, so all existing data is lost.",
                         "Load Schema",
                         window,
@@ -608,7 +680,7 @@ pub fn init(cx: &mut App) {
                     run_rails_command_after_confirmation(
                         vec!["db:reset".to_string()],
                         "Reset the database?",
-                        "This runs `rails db:reset`, which drops the database and sets it up \
+                        "This runs `bin/rails db:reset`, which drops the database and sets it up \
                          again from db/schema.rb and the seeds, so all existing data is lost.",
                         "Reset Database",
                         window,
@@ -621,7 +693,7 @@ pub fn init(cx: &mut App) {
                     run_rails_command_after_confirmation(
                         vec!["db:seed:replant".to_string()],
                         "Replant the seeds?",
-                        "This runs `rails db:seed:replant`, which empties every table in the \
+                        "This runs `bin/rails db:seed:replant`, which empties every table in the \
                          database and then runs the seeds, so all existing data is lost.",
                         "Replant Seeds",
                         window,
@@ -634,7 +706,7 @@ pub fn init(cx: &mut App) {
                     run_rails_command_after_confirmation(
                         vec!["db:setup".to_string()],
                         "Set up the database?",
-                        "This runs `rails db:setup`, which creates the database, loads \
+                        "This runs `bin/rails db:setup`, which creates the database, loads \
                          db/schema.rb and runs the seeds. Loading the schema recreates every \
                          table, so data in an existing database is lost.",
                         "Set Up Database",
@@ -725,7 +797,7 @@ pub(crate) fn run_interactive_command(
 
 /// Runs a `bin/rails` command that deletes data, once the user confirms,
 /// since it can't be undone.
-fn run_rails_command_after_confirmation(
+pub(crate) fn run_rails_command_after_confirmation(
     arguments: Vec<String>,
     message: &str,
     detail: &str,
@@ -806,8 +878,6 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
     }
 
     register!(Destroy, command_picker::toggle_destroy_dialog);
-    register!(TestAll, run(&["test:all"]));
-    register!(TestSystem, run(&["test:system"]));
     register!(TestDatabase, run(&["test:db"]));
     register!(TestWithOptions, options_dialog::toggle_tests);
     register!(DatabasePrepare, run(&["db:prepare"]));
@@ -817,7 +887,7 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
             run_rails_command_after_confirmation(
                 vec!["db:migrate:reset".to_string()],
                 "Reset the database from its migrations?",
-                "This runs `rails db:migrate:reset`, which drops the database, deletes all of its \
+                "This runs `bin/rails db:migrate:reset`, which drops the database, deletes all of its \
                  data, and recreates it by running every migration.",
                 "Reset Database",
                 window,
@@ -1048,7 +1118,7 @@ fn register_bundle_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["clean"],
             "Remove unused gems?",
-            "bundle clean deletes every installed gem the bundle doesn't use. It only works \
+            "This runs `bundle clean`, which deletes every installed gem the bundle doesn't use. It only works \
              when the gems are installed to a project path.",
             "Clean",
         )
@@ -1064,6 +1134,144 @@ fn register_bundle_actions(workspace: &mut Workspace) {
     );
     register!(Version, run(&["version"]));
     register!(Help, command_picker::toggle_bundle_help_picker);
+}
+
+fn register_mise_actions(workspace: &mut Workspace) {
+    fn run(
+        arguments: &'static [&'static str],
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| {
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.to_string())
+                .collect();
+            run_mise_command(workspace, arguments, window, cx);
+        }
+    }
+
+    fn run_after_confirmation(
+        arguments: &'static [&'static str],
+        message: &'static str,
+        detail: &'static str,
+        label: &'static str,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |_, window, cx| {
+            after_confirmation(
+                message,
+                detail,
+                label,
+                window,
+                cx,
+                move |workspace, window, cx| {
+                    let arguments = arguments
+                        .iter()
+                        .map(|argument| argument.to_string())
+                        .collect();
+                    run_mise_command(workspace, arguments, window, cx)
+                },
+            );
+        }
+    }
+
+    macro_rules! register {
+        ($action:ident, $handler:expr) => {{
+            let handler = $handler;
+            workspace.register_action(
+                move |workspace, _: &zed_actions::mise::$action, window, cx| {
+                    handler(workspace, window, cx)
+                },
+            );
+        }};
+    }
+
+    fn pick(
+        pick: command_picker::MisePick,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| command_picker::toggle_mise_picker(workspace, pick, window, cx)
+    }
+
+    use command_picker::MisePick;
+    register!(Install, run(&["install"]));
+    register!(InstallTool, pick(MisePick::Install));
+    register!(Use, pick(MisePick::Use));
+    register!(Unuse, pick(MisePick::Unuse));
+    register!(Outdated, run(&["outdated"]));
+    register!(UpgradeTool, pick(MisePick::Upgrade));
+    register!(
+        UpgradeBump,
+        run_after_confirmation(
+            &["upgrade", "--bump"],
+            "Upgrade the project's tools to their latest versions?",
+            "mise upgrade --bump installs the newest version of each tool, even past what its \
+             config allows, and writes that version to the config.",
+            "Upgrade",
+        )
+    );
+    register!(WatchTask, pick(MisePick::WatchTask));
+    register!(Exec, pick(MisePick::Exec));
+    register!(Versions, pick(MisePick::Versions));
+    register!(Latest, pick(MisePick::Latest));
+    register!(ToolInfo, pick(MisePick::ToolInfo));
+    register!(Where, pick(MisePick::Where));
+    register!(Which, pick(MisePick::Which));
+    register!(Uninstall, pick(MisePick::Uninstall));
+    register!(Search, pick(MisePick::Search));
+    register!(Registry, run(&["registry"]));
+    register!(Untrust, run(&["trust", "--untrust"]));
+    register!(Variables, run(&["set"]));
+    register!(SetVariable, pick(MisePick::SetVariable));
+    register!(UnsetVariable, pick(MisePick::UnsetVariable));
+    register!(ConfigFiles, run(&["config", "ls"]));
+    register!(Format, run(&["fmt"]));
+    register!(Settings, run(&["settings"]));
+    register!(SetSetting, pick(MisePick::SetSetting));
+    register!(Aliases, run(&["alias", "ls"]));
+    register!(Plugins, run(&["plugins", "ls"]));
+    register!(PluginInstall, pick(MisePick::PluginInstall));
+    register!(PluginUpdate, run(&["plugins", "update"]));
+    register!(PluginUninstall, pick(MisePick::PluginUninstall));
+    register!(Backends, run(&["backends", "ls"]));
+    register!(Reshim, run(&["reshim"]));
+    register!(ClearCache, run(&["cache", "clear"]));
+    register!(Lock, run(&["lock"]));
+    register!(BinPaths, run(&["bin-paths"]));
+    register!(
+        SelfUpdate,
+        run_after_confirmation(
+            &["self-update", "--yes"],
+            "Update mise?",
+            "mise self-update downloads the newest mise and replaces this one. It doesn't work \
+             when mise was installed with a package manager, such as Homebrew.",
+            "Update",
+        )
+    );
+    register!(
+        Upgrade,
+        run_after_confirmation(
+            &["upgrade"],
+            "Upgrade the project's tools?",
+            "mise upgrade installs the newest version each tool's config allows and uses it \
+             from now on.",
+            "Upgrade",
+        )
+    );
+    register!(List, run(&["ls", "--current"]));
+    register!(RunTask, pick(MisePick::RunTask));
+    register!(Tasks, run(&["tasks", "ls"]));
+    register!(Trust, run(&["trust"]));
+    register!(Env, run(&["env"]));
+    register!(Doctor, run(&["doctor"]));
+    register!(
+        Prune,
+        run_after_confirmation(
+            &["prune"],
+            "Remove unused tool versions?",
+            "mise prune deletes every installed tool version that no mise config uses, \
+             for every project on this computer.",
+            "Prune",
+        )
+    );
+    register!(Version, run(&["version"]));
 }
 
 fn register_kamal_actions(workspace: &mut Workspace) {
@@ -1152,7 +1360,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["setup"],
             "Set up the servers?",
-            "kamal setup installs Docker on the servers, boots the accessories and deploys the app.",
+            "This runs `bin/kamal setup`, which installs Docker on the servers, boots the accessories and deploys the app.",
             "Set Up",
         )
     );
@@ -1194,7 +1402,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["config"],
             "Show the configuration?",
-            "kamal config prints the combined configuration, secrets included, in the terminal.",
+            "This runs `bin/kamal config`, which prints the combined configuration, secrets included, in the terminal.",
             "Show",
         )
     );
@@ -1205,7 +1413,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["app", "stop"],
             "Stop the app?",
-            "kamal app stop stops the app container on the servers, so the app stops serving requests.",
+            "This runs `bin/kamal app stop`, which stops the app container on the servers, so the app stops serving requests.",
             "Stop",
         )
     );
@@ -1214,7 +1422,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["app", "maintenance"],
             "Put the app in maintenance mode?",
-            "kamal app maintenance shows a maintenance page instead of the app until Live Mode is run.",
+            "This runs `bin/kamal app maintenance`, which shows a maintenance page instead of the app until Live Mode is run.",
             "Maintenance Mode",
         )
     );
@@ -1224,7 +1432,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["lock", "release"],
             "Release the deploy lock?",
-            "Release it only when no deploy is running; another deploy could start while one is in progress.",
+            "This runs `bin/kamal lock release`. Release it only when no deploy is running; another deploy could start while one is in progress.",
             "Release",
         )
     );
@@ -1235,7 +1443,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["remove"],
             "Remove the app from the servers?",
-            "kamal remove removes the proxy, app, accessories and their data from the servers.",
+            "This runs `bin/kamal remove`, which removes the proxy, app, accessories and their data from the servers.",
             "Remove",
         )
     );
@@ -1282,7 +1490,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["app", "stale_containers", "--stop"],
             "Stop the stale containers?",
-            "kamal app stale_containers --stop stops app containers left running beside the current one.",
+            "This runs `bin/kamal app stale_containers --stop`, which stops app containers left running beside the current one.",
             "Stop",
         )
     );
@@ -1291,7 +1499,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["app", "remove"],
             "Remove the app from the servers?",
-            "kamal app remove removes the app's containers and images from the servers; the accessories and proxy stay.",
+            "This runs `bin/kamal app remove`, which removes the app's containers and images from the servers; the accessories and proxy stay.",
             "Remove",
         )
     );
@@ -1305,7 +1513,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["registry", "remove"],
             "Remove the registry?",
-            "kamal registry remove removes a local registry, or logs out of a remote one, locally and on the servers.",
+            "This runs `bin/kamal registry remove`, which removes a local registry, or logs out of a remote one, locally and on the servers.",
             "Remove",
         )
     );
@@ -1316,7 +1524,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["secrets", "print"],
             "Print the secrets?",
-            "kamal secrets print shows every secret's value in the terminal.",
+            "This runs `bin/kamal secrets print`, which shows every secret's value in the terminal.",
             "Print",
         )
     );
@@ -1337,7 +1545,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["build", "remove"],
             "Remove the build setup?",
-            "kamal build remove removes the Docker builder Kamal created; the next build creates it again.",
+            "This runs `bin/kamal build remove`, which removes the Docker builder Kamal created; the next build creates it again.",
             "Remove",
         )
     );
@@ -1350,7 +1558,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["proxy", "stop"],
             "Stop the proxy?",
-            "kamal proxy stop stops kamal-proxy on the servers, so the app stops receiving requests.",
+            "This runs `bin/kamal proxy stop`, which stops kamal-proxy on the servers, so the app stops receiving requests.",
             "Stop",
         )
     );
@@ -1361,7 +1569,7 @@ fn register_kamal_actions(workspace: &mut Workspace) {
         run_after_confirmation(
             &["proxy", "remove"],
             "Remove the proxy?",
-            "kamal proxy remove removes the kamal-proxy container and image from the servers, so the app stops receiving requests.",
+            "This runs `bin/kamal proxy remove`, which removes the kamal-proxy container and image from the servers, so the app stops receiving requests.",
             "Remove",
         )
     );
@@ -1465,9 +1673,20 @@ fn run_bundle_command(
     run_project_command(workspace, "bundle", "bundle", arguments, window, cx);
 }
 
+/// Runs a `mise` command, such as `install`, in the Rails project's directory
+/// in a new terminal tab and reports a failure as an error.
+fn run_mise_command(
+    workspace: &mut Workspace,
+    arguments: Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    run_project_command(workspace, "mise", "mise", arguments, window, cx);
+}
+
 /// Runs `program` in the Rails project's directory in a new terminal tab,
 /// labelled with `display_name` and the arguments.
-fn run_project_command(
+pub(crate) fn run_project_command(
     workspace: &mut Workspace,
     program: &'static str,
     display_name: &'static str,
@@ -1600,7 +1819,7 @@ fn command_preview(program: &str, arguments: &[String]) -> String {
 
 /// Runs a Rails command in a new terminal tab, so its output stays visible,
 /// and resolves once the command has exited successfully.
-fn run_in_terminal(
+pub(crate) fn run_in_terminal(
     workspace: &WeakEntity<Workspace>,
     program: &str,
     arguments: &[String],
@@ -1666,7 +1885,9 @@ fn spawn_command(
         args: quoted_arguments,
         command_label,
         cwd,
-        env: Default::default(),
+        env: command_environment(program, arguments)
+            .into_iter()
+            .collect(),
         use_new_terminal,
         allow_concurrent_runs: true,
         reveal: RevealStrategy::Always,
@@ -1679,6 +1900,50 @@ fn spawn_command(
         save: SaveStrategy::None,
     };
     Ok(workspace.spawn_in_terminal(spawn_in_terminal, window, cx))
+}
+
+/// The environment a command runs with: `credentials:edit` and
+/// `encrypted:edit` get an `EDITOR` that opens the decrypted file in a tab of
+/// this Zed, instead of whatever editor the terminal has.
+fn command_environment(program: &str, arguments: &[String]) -> Vec<(String, String)> {
+    if program == "bin/rails"
+        && arguments
+            .first()
+            .is_some_and(|subcommand| subcommand.ends_with(":edit"))
+    {
+        vec![("EDITOR".to_string(), zed_editor_command())]
+    } else {
+        Vec::new()
+    }
+}
+
+/// A command that opens a file in this Zed and waits until its tab is
+/// closed: the `cli` beside this Zed's executable when there is one, which
+/// works without the `zed` command installed, or else `zed`.
+fn zed_editor_command() -> String {
+    let fallback = "zed --wait".to_string();
+    let Ok(executable) = std::env::current_exe() else {
+        return fallback;
+    };
+    let Some(cli) = executable.parent().map(|directory| directory.join("cli")) else {
+        return fallback;
+    };
+    if !cli.is_file() {
+        return fallback;
+    }
+    // Inside an app bundle, the CLI opens the bundle; in a build folder, the
+    // executable itself.
+    let app = executable
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+        .unwrap_or(&executable);
+    let quote = |path: &std::path::Path| {
+        let text = path.to_string_lossy().into_owned();
+        shlex::try_quote(&text)
+            .map(|quoted| quoted.into_owned())
+            .unwrap_or(text)
+    };
+    format!("{} --zed {} --wait", quote(&cli), quote(app))
 }
 
 /// What the terminal panel matches to reuse a command's tab: the command

@@ -11,7 +11,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    combo_box::{plain_select, select_box},
+    combo_box::combo_box,
     project_facts::{self, ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, ruby_string},
@@ -165,7 +165,7 @@ impl Dependent {
 
     fn label(self) -> &'static str {
         match self {
-            Self::None => "Nothing",
+            Self::None => "Keep",
             Self::Destroy => "Destroy",
             Self::Delete => "Delete",
             Self::DeleteAll => "Delete all",
@@ -188,13 +188,21 @@ pub enum Toggle {
 }
 
 impl Toggle {
-    const ALL: [Self; 3] = [Self::Default, Self::On, Self::Off];
-
-    fn label(self) -> &'static str {
+    fn is_on(self, default: bool) -> bool {
         match self {
-            Self::Default => "Rails default",
-            Self::On => "Yes",
-            Self::Off => "No",
+            Self::Default => default,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+
+    /// The toggle for a switch set to `on`, left to Rails when that is its
+    /// default, so the code only names what differs.
+    fn for_switch(on: bool, default: bool) -> Self {
+        match (on == default, on) {
+            (true, _) => Self::Default,
+            (false, true) => Self::On,
+            (false, false) => Self::Off,
         }
     }
 }
@@ -218,7 +226,8 @@ pub struct AssociationOptions {
     pub join_table: String,
     pub association_foreign_key: String,
     pub dependent: Dependent,
-    pub counter_cache_column: String,
+    /// `true` for the default column, a column name, or empty for none.
+    pub counter_cache: String,
     /// A Ruby expression for the record to use when none is assigned.
     pub default: String,
     /// A module, or several separated by spaces or commas.
@@ -234,7 +243,6 @@ pub struct AssociationOptions {
     pub required: bool,
     pub polymorphic: bool,
     pub touch: bool,
-    pub counter_cache: bool,
     pub strict_loading: bool,
     pub deprecated: bool,
     pub disable_joins: bool,
@@ -392,10 +400,13 @@ impl AssociationOptions {
             option("touch", "true".to_string());
         }
         if matches!(kind, AssociationKind::BelongsTo | AssociationKind::HasMany) {
-            if let Some(value) = symbol(&self.counter_cache_column) {
-                option("counter_cache", value);
-            } else if kind == AssociationKind::BelongsTo && self.counter_cache {
-                option("counter_cache", "true".to_string());
+            match self.counter_cache.trim() {
+                "" => {}
+                "true" if kind == AssociationKind::BelongsTo => {
+                    option("counter_cache", "true".to_string())
+                }
+                "true" => return Err("Enter the counter cache column's name."),
+                column => option("counter_cache", symbol_or_string(column)),
             }
         }
         for (key, toggle) in [("validate", self.validate), ("autosave", self.autosave)] {
@@ -461,7 +472,7 @@ pub(crate) struct AssociationDialog {
     as_input: Entity<InputField>,
     join_table_input: Entity<InputField>,
     association_foreign_key_input: Entity<InputField>,
-    counter_cache_column_input: Entity<InputField>,
+    counter_cache_input: Entity<InputField>,
     default_input: Entity<InputField>,
     extend_input: Entity<InputField>,
     ensuring_owner_was_input: Entity<InputField>,
@@ -476,7 +487,6 @@ pub(crate) struct AssociationDialog {
     required: bool,
     polymorphic: bool,
     touch: bool,
-    counter_cache: bool,
     strict_loading: bool,
     deprecated: bool,
     disable_joins: bool,
@@ -513,7 +523,7 @@ impl AssociationDialog {
             _load_facts: load_facts,
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             kind: defaults.kind,
             name_input: input(defaults.kind.name_placeholder(), window, cx),
             scope_input: input("order created_at: :desc", window, cx),
@@ -528,7 +538,7 @@ impl AssociationDialog {
             as_input: input("imageable", window, cx),
             join_table_input: input("posts_tags", window, cx),
             association_foreign_key_input: input("tag_id", window, cx),
-            counter_cache_column_input: input("comments_count", window, cx),
+            counter_cache_input: input("true", window, cx),
             default_input: input("Current.user", window, cx),
             extend_input: input("FindRecentExtension", window, cx),
             ensuring_owner_was_input: input("deletable?", window, cx),
@@ -543,7 +553,6 @@ impl AssociationDialog {
             required: defaults.required,
             polymorphic: defaults.polymorphic,
             touch: defaults.touch,
-            counter_cache: defaults.counter_cache,
             strict_loading: defaults.strict_loading,
             deprecated: defaults.deprecated,
             disable_joins: defaults.disable_joins,
@@ -569,7 +578,7 @@ impl AssociationDialog {
             as_name: text(&self.as_input),
             join_table: text(&self.join_table_input),
             association_foreign_key: text(&self.association_foreign_key_input),
-            counter_cache_column: text(&self.counter_cache_column_input),
+            counter_cache: text(&self.counter_cache_input),
             default: text(&self.default_input),
             extend: text(&self.extend_input),
             ensuring_owner_was: text(&self.ensuring_owner_was_input),
@@ -584,7 +593,6 @@ impl AssociationDialog {
             required: self.required,
             polymorphic: self.polymorphic,
             touch: self.touch,
-            counter_cache: self.counter_cache,
             strict_loading: self.strict_loading,
             deprecated: self.deprecated,
             disable_joins: self.disable_joins,
@@ -664,7 +672,7 @@ impl AssociationDialog {
         settings_layout::row(
             title,
             Some(description.into()),
-            select_box(
+            combo_box(
                 &format!("association-{id}"),
                 input,
                 items,
@@ -675,19 +683,27 @@ impl AssociationDialog {
         )
     }
 
-    fn dropdown_row(
-        id: &'static str,
-        title: &'static str,
-        description: &'static str,
-        input: &Entity<InputField>,
-        items: Vec<String>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        settings_layout::row(
-            title,
-            Some(description.into()),
-            plain_select(&format!("association-{id}"), input, items, false, cx),
-        )
+    /// Names the association could take: the `_id` columns of this model for
+    /// `belongs_to`, and the tables otherwise.
+    fn name_suggestions(&self) -> Vec<String> {
+        if self.kind == AssociationKind::BelongsTo {
+            return self
+                .facts
+                .columns()
+                .iter()
+                .filter_map(|column| column.strip_suffix("_id"))
+                .map(str::to_string)
+                .collect();
+        }
+        let tables = self.facts.items(Source::Tables);
+        if self.kind.is_singular() {
+            tables
+                .iter()
+                .map(|table| project_facts::singularize(table))
+                .collect()
+        } else {
+            tables
+        }
     }
 
     /// The model the association points at.
@@ -735,38 +751,6 @@ impl AssociationDialog {
         )
     }
 
-    fn toggle_row(
-        id: &'static str,
-        title: &'static str,
-        description: &'static str,
-        value: Toggle,
-        set: fn(&mut Self, Toggle),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let entries = Toggle::ALL
-            .into_iter()
-            .map(|toggle| {
-                let this = cx.weak_entity();
-                DropdownEntry {
-                    label: toggle.label().into(),
-                    on_select: Rc::new(move |_, cx| {
-                        this.update(cx, |this, cx| {
-                            set(this, toggle);
-                            cx.notify();
-                        })
-                        .log_err();
-                    }),
-                }
-            })
-            .collect();
-        settings_layout::row(
-            title,
-            Some(description.into()),
-            settings_layout::dropdown(id, value.label(), entries, window, cx),
-        )
-    }
-
     fn render_association_section(
         &self,
         window: &mut Window,
@@ -798,7 +782,8 @@ impl AssociationDialog {
                     cx,
                 ),
             ),
-            Self::text_row(
+            Self::select_row(
+                "name",
                 "Name",
                 if kind.is_singular() {
                     "Singular, such as author."
@@ -806,6 +791,10 @@ impl AssociationDialog {
                     "Plural, such as comments."
                 },
                 &self.name_input,
+                self.name_suggestions(),
+                false,
+                window,
+                cx,
             ),
             Self::text_row(
                 "Scope",
@@ -820,20 +809,24 @@ impl AssociationDialog {
                 .file_association_class(through.trim())
                 .map(|class| self.facts.associations_of_model(&class))
                 .unwrap_or_default();
-            rows.push(Self::dropdown_row(
+            rows.push(Self::select_row(
                 "through",
                 "Through",
                 "The association on this model to go through.",
                 &self.through_input,
                 self.facts.items(Source::FileAssociations),
+                false,
+                window,
                 cx,
             ));
-            rows.push(Self::dropdown_row(
+            rows.push(Self::select_row(
                 "source",
                 "Source",
-                "The association on the through model, when its name differs.",
+                "The association on the through model. Leave empty when it has this name.",
                 &self.source_input,
                 through_associations,
+                false,
+                window,
                 cx,
             ));
             rows.push(Self::select_row(
@@ -988,12 +981,14 @@ impl AssociationDialog {
                 window,
                 cx,
             ));
-            rows.push(Self::dropdown_row(
+            rows.push(Self::select_row(
                 "inverse-of",
                 "Inverse of",
                 "The association on the other model that points back here.",
                 &self.inverse_of_input,
                 self.facts.associations_of_model(&target_class),
+                false,
+                window,
                 cx,
             ));
         }
@@ -1018,20 +1013,38 @@ impl AssociationDialog {
             ));
         }
         if kind == AssociationKind::BelongsTo {
-            rows.push(Self::switch_row(
+            rows.push(Self::select_row(
                 "counter-cache",
                 "Counter cache",
-                "Keep a count of these records in a _count column on the other model.",
-                self.counter_cache,
-                |this, value| this.counter_cache = value,
+                "Keep a count of these records on the other model: true for its _count column, or the column's name. Leave empty for none.",
+                &self.counter_cache_input,
+                std::iter::once("true".to_string())
+                    .chain(
+                        self.primary_key_columns(cx)
+                            .into_iter()
+                            .filter(|column| column.ends_with("_count")),
+                    )
+                    .collect(),
+                false,
+                window,
                 cx,
             ));
         }
-        if matches!(kind, AssociationKind::BelongsTo | AssociationKind::HasMany) {
-            rows.push(Self::text_row(
-                "Counter cache column",
-                "When the count column isn't the default name.",
-                &self.counter_cache_column_input,
+        if kind == AssociationKind::HasMany {
+            rows.push(Self::select_row(
+                "counter-cache",
+                "Counter cache",
+                "The count column on this model, when the other model's belongs_to keeps one under another name. Leave empty for the default.",
+                &self.counter_cache_input,
+                self.facts
+                    .columns()
+                    .iter()
+                    .filter(|column| column.ends_with("_count"))
+                    .cloned()
+                    .collect(),
+                false,
+                window,
+                cx,
             ));
         }
         if kind == AssociationKind::BelongsTo {
@@ -1041,22 +1054,22 @@ impl AssociationDialog {
                 &self.default_input,
             ));
         }
-        rows.push(Self::toggle_row(
+        // Rails validates the new records of a collection by default, and
+        // not those of a single association.
+        rows.push(Self::switch_row(
             "validate",
             "Validate",
             "Validate the associated records when this one is saved.",
-            self.validate,
-            |this, value| this.validate = value,
-            window,
+            self.validate.is_on(kind.is_collection()),
+            |this, value| this.validate = Toggle::for_switch(value, this.kind.is_collection()),
             cx,
         ));
-        rows.push(Self::toggle_row(
+        rows.push(Self::switch_row(
             "autosave",
             "Autosave",
-            "Save the associated records when this one is saved.",
-            self.autosave,
-            |this, value| this.autosave = value,
-            window,
+            "Save changes to loaded associated records too, not only new ones.",
+            self.autosave.is_on(false),
+            |this, value| this.autosave = Toggle::for_switch(value, false),
             cx,
         ));
         rows.push(Self::switch_row(
@@ -1115,37 +1128,57 @@ impl AssociationDialog {
         settings_layout::group("Options", rows, cx)
     }
 
-    fn render_collection_callbacks_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_collection_callbacks_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         if !self.kind.is_collection() {
             return Vec::new();
         }
         let callbacks = [
             (
+                "before-add",
                 "Before add",
                 "Methods called before a record is added.",
                 &self.before_add_input,
             ),
             (
+                "after-add",
                 "After add",
                 "Methods called after a record is added.",
                 &self.after_add_input,
             ),
             (
+                "before-remove",
                 "Before remove",
                 "Methods called before a record is removed.",
                 &self.before_remove_input,
             ),
             (
+                "after-remove",
                 "After remove",
                 "Methods called after a record is removed.",
                 &self.after_remove_input,
             ),
         ];
+        let methods = self.facts.items(Source::Methods);
         let rows = callbacks
             .into_iter()
-            .map(|(title, description, input)| Self::text_row(title, description, input))
+            .map(|(id, title, description, input)| {
+                Self::select_row(
+                    id,
+                    title,
+                    description,
+                    input,
+                    methods.clone(),
+                    true,
+                    window,
+                    cx,
+                )
+            })
             .collect();
-        settings_layout::group("Collection Callbacks", rows, cx)
+        settings_layout::group("Collection callbacks", rows, cx)
     }
 }
 
@@ -1161,35 +1194,27 @@ impl Focusable for AssociationDialog {
 
 impl Render for AssociationDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let mut items = self.render_association_section(window, cx);
         items.extend(self.render_keys_section(window, cx));
         items.extend(self.render_options_section(window, cx));
-        items.extend(self.render_collection_callbacks_section(cx));
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        items.extend(self.render_collection_callbacks_section(window, cx));
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsAssociationDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -1207,7 +1232,11 @@ impl Render for AssociationDialog {
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
+                                error.map(|error| {
+                                    Label::new(error)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error)
+                                }),
                             )
                             .end_slot(
                                 h_flex()
@@ -1218,9 +1247,14 @@ impl Render for AssociationDialog {
                                             self.kind.method()
                                         )),
                                     ))
-                                    .child(Button::new("insert", "Insert").style(ButtonStyle::Subtle).on_click(
-                                        cx.listener(|this, _, window, cx| this.insert(window, cx)),
-                                    )),
+                                    .child(
+                                        Button::new("insert", "Insert")
+                                            .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.insert(window, cx)
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -1251,7 +1285,7 @@ mod tests {
             inverse_of: "posts".to_string(),
             optional: true,
             touch: true,
-            counter_cache_column: "posts_count".to_string(),
+            counter_cache: "posts_count".to_string(),
             default: "Current.user".to_string(),
             autosave: Toggle::Off,
             ..association(AssociationKind::BelongsTo, "author")
@@ -1269,7 +1303,7 @@ mod tests {
             polymorphic: true,
             class_name: "Ignored".to_string(),
             foreign_type: "kind".to_string(),
-            counter_cache: true,
+            counter_cache: "true".to_string(),
             ..association(AssociationKind::BelongsTo, "imageable")
         };
         assert_eq!(
@@ -1400,5 +1434,35 @@ mod tests {
             association(AssociationKind::HasMany, "Comments").code(),
             Err("The name must be a Ruby identifier.")
         );
+    }
+
+    #[test]
+    fn test_counter_cache() {
+        assert_eq!(
+            AssociationOptions {
+                counter_cache: "true".to_string(),
+                ..association(AssociationKind::HasMany, "comments")
+            }
+            .code(),
+            Err("Enter the counter cache column's name.")
+        );
+        assert_eq!(
+            AssociationOptions {
+                counter_cache: "approved_comments_count".to_string(),
+                ..association(AssociationKind::HasMany, "comments")
+            }
+            .code(),
+            Ok("has_many :comments, counter_cache: :approved_comments_count".to_string())
+        );
+    }
+
+    #[test]
+    fn test_toggle_for_switch() {
+        assert_eq!(Toggle::for_switch(true, true), Toggle::Default);
+        assert_eq!(Toggle::for_switch(false, true), Toggle::Off);
+        assert_eq!(Toggle::for_switch(true, false), Toggle::On);
+        assert_eq!(Toggle::for_switch(false, false), Toggle::Default);
+        assert!(Toggle::Default.is_on(true));
+        assert!(!Toggle::Off.is_on(true));
     }
 }

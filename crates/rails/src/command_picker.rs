@@ -47,7 +47,8 @@ use crate::{
     normalization_dialog::NormalizationDialog,
     options_dialog,
     rich_text_dialog::RichTextDialog,
-    run_bundle_command, run_kamal_command, run_rails_command,
+    run_bundle_command, run_kamal_command, run_mise_command, run_rails_command,
+    run_rails_command_after_confirmation,
     scope_dialog::ScopeDialog,
     secure_password_dialog::SecurePasswordDialog,
     secure_token_dialog::SecureTokenDialog,
@@ -75,8 +76,8 @@ impl MigrationDirection {
 
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Up => "Choose a migration to run (db:migrate:up)…",
-            Self::Down => "Choose a migration to revert (db:migrate:down)…",
+            Self::Up => "Pick a migration to run… (db:migrate:up)",
+            Self::Down => "Pick a migration to revert… (db:migrate:down)",
         }
     }
 }
@@ -111,10 +112,19 @@ struct CommandChoice {
 enum ChoiceRun {
     /// Runs `bin/rails` with these arguments.
     RailsCommand(Vec<String>),
+    /// Runs `bin/rails` with these arguments once the user confirms, with
+    /// this question and the detail under it, since it deletes data.
+    ConfirmedRailsCommand {
+        arguments: Vec<String>,
+        message: String,
+        detail: String,
+    },
     /// Runs `bundle` with these arguments.
     BundleCommand(Vec<String>),
     /// Runs `bin/kamal` with these arguments.
     KamalCommand(Vec<String>),
+    /// Runs `mise` with these arguments.
+    MiseCommand(Vec<String>),
     /// Opens the dialog that runs a command in this accessory's container.
     OpenKamalAccessoryExec(String),
     /// Opens this address in the browser.
@@ -429,17 +439,17 @@ fn open_insert_code_picker(
 ) {
     let mut choices = vec![
         CommandChoice {
-            label: "Active Record Validations".to_string(),
+            label: "Active Record Validation".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(ValidationDialog::toggle),
         },
         CommandChoice {
-            label: "Active Record Callbacks".to_string(),
+            label: "Active Record Callback".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(CallbackDialog::toggle),
         },
         CommandChoice {
-            label: "Active Record Associations".to_string(),
+            label: "Active Record Association".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(AssociationDialog::toggle),
         },
@@ -494,17 +504,17 @@ fn open_insert_code_picker(
             run: ChoiceRun::OpenDialog(ComposedOfDialog::toggle),
         },
         CommandChoice {
-            label: "Active Model Attributes".to_string(),
+            label: "Active Model Attribute".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(AttributeDialog::toggle),
         },
         CommandChoice {
-            label: "Active Model Callbacks".to_string(),
+            label: "Active Model Define Model Callbacks".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(ModelCallbacksDialog::toggle),
         },
         CommandChoice {
-            label: "Active Model Validations".to_string(),
+            label: "Active Model Validation".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(ValidationDialog::toggle_active_model),
         },
@@ -545,6 +555,10 @@ fn open_insert_code_picker(
         return;
     }
     let recent = recent_insert_code(cx);
+    let names = choices
+        .iter()
+        .map(|choice| declarations::framework(&choice.label).2.to_string())
+        .collect::<Vec<_>>();
     let mut entries = choices
         .into_iter()
         .map(|choice| {
@@ -554,11 +568,20 @@ fn open_insert_code_picker(
                     .iter()
                     .position(|label| *label == choice.label)
                     .unwrap_or(usize::MAX),
+                declarations::common_rank(place, &choice.label),
                 framework_position,
                 name.to_string(),
             );
+            // Entries of two frameworks can share a name, such as Active
+            // Record's and Active Model's Validation in a model.
+            let shared_name = names.iter().filter(|other| *other == name).count() > 1;
+            let label = if shared_name {
+                format!("{name} ({framework})")
+            } else {
+                name.to_string()
+            };
             let shown = CommandChoice {
-                label: name.to_string(),
+                label,
                 detail: format!("{framework} · {}", declarations::methods(&choice.label)),
                 run: choice.run,
             };
@@ -650,13 +673,27 @@ pub(crate) fn toggle_migration_picker(
                                 == wants_applied
                         })
                     })
-                    .map(|migration| CommandChoice {
-                        run: ChoiceRun::RailsCommand(vec![
+                    .map(|migration| {
+                        let arguments = vec![
                             direction.task().to_string(),
                             format!("VERSION={}", migration.version),
-                        ]),
-                        detail: migration_detail(&migration.version),
-                        label: migration.name,
+                        ];
+                        let run = match direction {
+                            MigrationDirection::Up => ChoiceRun::RailsCommand(arguments),
+                            MigrationDirection::Down => ChoiceRun::ConfirmedRailsCommand {
+                                arguments,
+                                message: format!("Revert {}?", migration.name),
+                                detail: "This runs `bin/rails db:migrate:down`, which undoes \
+                                         the migration, so the columns or tables it added and \
+                                         their data are lost."
+                                    .to_string(),
+                            },
+                        };
+                        CommandChoice {
+                            run,
+                            detail: migration_detail(&migration.version),
+                            label: migration.name,
+                        }
                     })
                     .collect::<Vec<_>>();
 
@@ -722,10 +759,15 @@ pub(crate) fn toggle_rollback_picker(
                     .map(|(index, migration)| {
                         let step = index + 1;
                         CommandChoice {
-                            run: ChoiceRun::RailsCommand(vec![
-                                "db:rollback".to_string(),
-                                format!("STEP={step}"),
-                            ]),
+                            run: ChoiceRun::ConfirmedRailsCommand {
+                                arguments: vec!["db:rollback".to_string(), format!("STEP={step}")],
+                                message: format!("Roll back through {}?", migration.name),
+                                detail: format!(
+                                    "This runs `bin/rails db:rollback STEP={step}`, which undoes \
+                                     the last {step} migrations, so the columns or tables they \
+                                     added and their data are lost."
+                                ),
+                            },
                             label: migration.name,
                             detail: format!(
                                 "STEP={step} · {}",
@@ -746,7 +788,7 @@ pub(crate) fn toggle_rollback_picker(
                         }
                         toggle_command_picker(
                             workspace,
-                            "Roll back through migration… (db:rollback STEP=n)",
+                            "Pick the migration to roll back through… (db:rollback STEP=n)",
                             choices,
                             window,
                             cx,
@@ -882,7 +924,7 @@ pub(crate) fn toggle_database_system_picker(
         .collect();
     toggle_command_picker(
         workspace,
-        "Change the database system to… (db:system:change)",
+        "Pick the database system to change to… (db:system:change)",
         choices,
         window,
         cx,
@@ -1215,7 +1257,7 @@ pub(crate) fn toggle_run_script_picker(
                         }
                         toggle_command_picker(
                             workspace,
-                            "Choose a script to run… (rails runner)",
+                            "Pick a script to run… (rails runner)",
                             choices,
                             window,
                             cx,
@@ -1278,10 +1320,16 @@ pub(crate) fn toggle_generate_picker(
                 .map(|generator| CommandChoice {
                     run: ChoiceRun::OpenGeneratorForm(generator.name.clone()),
                     label: generator.name,
-                    detail: String::new(),
+                    detail: generator.group,
                 })
                 .collect();
-            toggle_command_picker(workspace, "Generate…", choices, window, cx);
+            toggle_command_picker(
+                workspace,
+                "Pick a generator… (rails generate)",
+                choices,
+                window,
+                cx,
+            );
         },
     );
 }
@@ -1359,7 +1407,7 @@ fn with_generators(
 
 /// Opens the dialog made for a generator, or else a form built from what its
 /// `--help` says it takes.
-fn toggle_generator_form(
+pub(crate) fn toggle_generator_form(
     workspace: &mut Workspace,
     generator: String,
     window: &mut Window,
@@ -1567,7 +1615,7 @@ pub(crate) fn toggle_kamal_accessory_picker(
                         let workspace_handle = cx.weak_entity();
                         workspace.toggle_modal(window, cx, |window, cx| {
                             CommandPicker::new(
-                                "Pick an accessory or type its name…",
+                                "Pick an accessory or type its name… (kamal accessory)",
                                 choices,
                                 Some(Box::new(move |name: &str| CommandChoice {
                                     label: name.to_string(),
@@ -1718,7 +1766,7 @@ pub(crate) fn toggle_log_file_picker(
                     .update_in(cx, |workspace, window, cx| {
                         toggle_command_picker(
                             workspace,
-                            "Pick the log to clear…",
+                            "Pick the log to clear… (rails log:clear)",
                             choices,
                             window,
                             cx,
@@ -1794,7 +1842,7 @@ pub(crate) fn toggle_encrypted_file_picker(
                         let workspace_handle = cx.weak_entity();
                         workspace.toggle_modal(window, cx, |window, cx| {
                             CommandPicker::new(
-                                "Pick an encrypted file or type its path…",
+                                "Pick an encrypted file or type its path… (rails encrypted)",
                                 choices,
                                 Some(Box::new(move |file: &str| CommandChoice {
                                     label: file.to_string(),
@@ -2062,6 +2110,330 @@ pub(crate) fn toggle_bundle_input_picker(
     });
 }
 
+/// Tools Rails apps commonly ask mise for.
+const MISE_TOOLS: &[(&str, &str)] = &[
+    ("ruby", "The Ruby the app runs on"),
+    ("node", "For jsbundling-rails and cssbundling-rails"),
+    ("bun", "For jsbundling-rails with Bun"),
+    ("yarn", "For jsbundling-rails with Yarn"),
+    ("pnpm", "For jsbundling-rails with pnpm"),
+];
+
+/// The mise commands that pick something, or take typed text, before they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MisePick {
+    /// A tool to add to the project's mise.toml with `mise use`.
+    Use,
+    /// One of the project's own tools to remove with `mise unuse`.
+    Unuse,
+    /// A tool, or `tool@version`, to install with `mise install`.
+    Install,
+    /// One of the project's tools to upgrade with `mise upgrade`.
+    Upgrade,
+    /// A task to run with `mise run`.
+    RunTask,
+    /// A task to run and rerun on changes with `mise watch`.
+    WatchTask,
+    /// A command to run with the project's tools, with `mise exec`.
+    Exec,
+    /// A tool whose available versions `mise ls-remote` lists.
+    Versions,
+    /// A tool whose newest version `mise latest` prints.
+    Latest,
+    /// A tool `mise tool` describes.
+    ToolInfo,
+    /// A tool whose installation folder `mise where` prints.
+    Where,
+    /// An executable whose path `mise which` prints.
+    Which,
+    /// An installed `tool@version` to remove with `mise uninstall`.
+    Uninstall,
+    /// Words to look for in mise's registry with `mise search`.
+    Search,
+    /// A `NAME=value` to put in mise.toml's env with `mise set`.
+    SetVariable,
+    /// One of the project's variables to remove with `mise unset`.
+    UnsetVariable,
+    /// A setting and value to set with `mise settings set`.
+    SetSetting,
+    /// A plugin to install with `mise plugins install`.
+    PluginInstall,
+    /// An installed plugin to remove with `mise plugins uninstall`.
+    PluginUninstall,
+}
+
+impl MisePick {
+    /// The `mise` command whose output lists the choices, if any.
+    fn list_arguments(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Unuse => Some(&["ls", "--local", "--no-header"]),
+            Self::Install
+            | Self::Upgrade
+            | Self::Versions
+            | Self::Latest
+            | Self::ToolInfo
+            | Self::Where
+            | Self::Which => Some(&["ls", "--current", "--no-header"]),
+            Self::RunTask | Self::WatchTask => Some(&["tasks", "ls", "--no-header"]),
+            Self::Uninstall => Some(&["ls", "--installed", "--no-header"]),
+            Self::UnsetVariable => Some(&["set"]),
+            Self::PluginUninstall => Some(&["plugins", "ls"]),
+            Self::Use
+            | Self::Exec
+            | Self::Search
+            | Self::SetVariable
+            | Self::SetSetting
+            | Self::PluginInstall => None,
+        }
+    }
+
+    /// The choices, by label and description, from the output of
+    /// `list_arguments`.
+    fn choices(self, output: &str) -> Vec<(String, String)> {
+        let first_words = || {
+            parse_mise_tools(output)
+                .into_iter()
+                .map(|name| (name, String::new()))
+                .collect()
+        };
+        match self {
+            Self::Use => MISE_TOOLS
+                .iter()
+                .map(|(tool, description)| (tool.to_string(), description.to_string()))
+                .collect(),
+            Self::RunTask | Self::WatchTask => parse_mise_tasks(output),
+            Self::Uninstall => parse_mise_installed(output)
+                .into_iter()
+                .map(|version| (version, String::new()))
+                .collect(),
+            Self::Unuse
+            | Self::Install
+            | Self::Upgrade
+            | Self::Versions
+            | Self::Latest
+            | Self::ToolInfo
+            | Self::Where
+            | Self::Which
+            | Self::UnsetVariable
+            | Self::PluginUninstall => first_words(),
+            Self::Exec
+            | Self::Search
+            | Self::SetVariable
+            | Self::SetSetting
+            | Self::PluginInstall => Vec::new(),
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Use => "Pick a tool, or type one with its version, as in ruby@3.4… (mise use)",
+            Self::Unuse => "Pick a tool, or type its name… (mise unuse)",
+            Self::Install => {
+                "Pick a tool, or type one with its version, as in node@22… (mise install)"
+            }
+            Self::Upgrade => "Pick a tool, or type its name… (mise upgrade)",
+            Self::RunTask => "Pick a task, or type one with its arguments… (mise run)",
+            Self::WatchTask => "Pick a task to rerun when files change… (mise watch)",
+            Self::Exec => {
+                "Type a command to run with the project's tools, as in node --version… (mise exec)"
+            }
+            Self::Versions => "Pick a tool, or type its name… (mise ls-remote)",
+            Self::Latest => {
+                "Pick a tool, or type it with a version prefix, as in ruby@3… (mise latest)"
+            }
+            Self::ToolInfo => "Pick a tool, or type its name… (mise tool)",
+            Self::Where => "Pick a tool, or type its name… (mise where)",
+            Self::Which => "Pick a tool, or type an executable, as in bundle… (mise which)",
+            Self::Uninstall => {
+                "Pick an installed version, or type one, as in ruby@3.3… (mise uninstall)"
+            }
+            Self::Search => "Type what to look for, as in postgres… (mise search)",
+            Self::SetVariable => {
+                "Type a variable and its value, as in RAILS_ENV=development… (mise set)"
+            }
+            Self::UnsetVariable => "Pick a variable, or type its name… (mise unset)",
+            Self::SetSetting => {
+                "Type a setting and its value, as in experimental true… (mise settings set)"
+            }
+            Self::PluginInstall => {
+                "Type a plugin's name, or its name and Git URL… (mise plugins install)"
+            }
+            Self::PluginUninstall => "Pick a plugin, or type its name… (mise plugins uninstall)",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Use => "mise use",
+            Self::Unuse => "mise unuse",
+            Self::Install => "mise install",
+            Self::Upgrade => "mise upgrade",
+            Self::RunTask => "mise run",
+            Self::WatchTask => "mise watch",
+            Self::Exec => "mise exec",
+            Self::Versions => "mise ls-remote",
+            Self::Latest => "mise latest",
+            Self::ToolInfo => "mise tool",
+            Self::Where => "mise where",
+            Self::Which => "mise which",
+            Self::Uninstall => "mise uninstall",
+            Self::Search => "mise search",
+            Self::SetVariable => "mise set",
+            Self::UnsetVariable => "mise unset",
+            Self::SetSetting => "mise settings set",
+            Self::PluginInstall => "mise plugins install",
+            Self::PluginUninstall => "mise plugins uninstall",
+        }
+    }
+
+    fn arguments(self, text: &str) -> Vec<String> {
+        let command: &[&str] = match self {
+            Self::Use => &["use"],
+            Self::Unuse => &["unuse"],
+            Self::Install => &["install"],
+            Self::Upgrade => &["upgrade"],
+            Self::RunTask => &["run"],
+            Self::WatchTask => &["watch"],
+            Self::Exec => &["exec", "--"],
+            Self::Versions => &["ls-remote"],
+            Self::Latest => &["latest"],
+            Self::ToolInfo => &["tool"],
+            Self::Where => &["where"],
+            Self::Which => &["which"],
+            Self::Uninstall => &["uninstall"],
+            Self::Search => &["search"],
+            Self::SetVariable => &["set"],
+            Self::UnsetVariable => &["unset"],
+            Self::SetSetting => &["settings", "set"],
+            Self::PluginInstall => &["plugins", "install"],
+            Self::PluginUninstall => &["plugins", "uninstall"],
+        };
+        let mut arguments = command
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect::<Vec<_>>();
+        arguments.extend(split_command_line(text.trim()));
+        arguments
+    }
+}
+
+/// The installed versions `mise ls --installed --no-header` prints, as
+/// `tool@version`.
+fn parse_mise_installed(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            Some(format!("{}@{}", words.next()?, words.next()?))
+        })
+        .collect()
+}
+
+/// The first word of each line of a mise listing, such as the tools of
+/// `mise ls --no-header` or the variables of `mise set`, without repeats.
+fn parse_mise_tools(output: &str) -> Vec<String> {
+    let mut tools = Vec::new();
+    for line in output.lines() {
+        if let Some(tool) = line.split_whitespace().next()
+            && !tools.iter().any(|known| known == tool)
+        {
+            tools.push(tool.to_string());
+        }
+    }
+    tools
+}
+
+/// The tasks `mise tasks ls --no-header` prints, with their descriptions.
+fn parse_mise_tasks(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let (name, description) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            (!name.is_empty()).then(|| (name.to_string(), description.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Opens the picker for `pick`, listing what mise prints for it when it has
+/// choices to offer, and takes typed text too.
+pub(crate) fn toggle_mise_picker(
+    workspace: &mut Workspace,
+    pick: MisePick,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    fn open(
+        workspace: &mut Workspace,
+        pick: MisePick,
+        output: &str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let choices = pick
+            .choices(output)
+            .into_iter()
+            .map(|(name, description)| CommandChoice {
+                run: ChoiceRun::MiseCommand(pick.arguments(&name)),
+                label: name,
+                detail: if description.is_empty() {
+                    pick.detail().to_string()
+                } else {
+                    format!("{} · {description}", pick.detail())
+                },
+            })
+            .collect();
+        let workspace_handle = cx.weak_entity();
+        workspace.toggle_modal(window, cx, |window, cx| {
+            CommandPicker::new(
+                pick.placeholder(),
+                choices,
+                Some(Box::new(move |text: &str| CommandChoice {
+                    label: text.to_string(),
+                    detail: pick.detail().to_string(),
+                    run: ChoiceRun::MiseCommand(pick.arguments(text)),
+                })),
+                workspace_handle,
+                window,
+                cx,
+            )
+        });
+    }
+
+    let Some(list_arguments) = pick.list_arguments() else {
+        open(workspace, pick, "", window, cx);
+        return;
+    };
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let output = project_output(
+                workspace,
+                PathBuf::from("mise"),
+                "mise",
+                project_root,
+                list_arguments
+                    .iter()
+                    .map(|argument| argument.to_string())
+                    .collect(),
+                false,
+                cx,
+            );
+            cx.spawn_in(window, async move |workspace, cx| {
+                let output = output.await.log_err().unwrap_or_default();
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        open(workspace, pick, &output, window, cx)
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
+}
+
 /// The settings a `.bundle/config` holds, by the name `bundle config` takes,
 /// with their values.
 fn parse_bundle_settings(config: &str) -> Vec<(String, String)> {
@@ -2320,7 +2692,7 @@ pub(crate) fn toggle_bundle_help_picker(
         .collect();
     toggle_command_picker(
         workspace,
-        "Pick a command to read its manual…",
+        "Pick a command to read its manual… (bundle help)",
         choices,
         window,
         cx,
@@ -2390,7 +2762,7 @@ pub(crate) fn toggle_kamal_docs_picker(
     );
     toggle_command_picker(
         workspace,
-        "Pick a section of the configuration reference…",
+        "Pick a section of the configuration reference… (kamal docs)",
         choices,
         window,
         cx,
@@ -2447,7 +2819,7 @@ pub(crate) fn toggle_kamal_rollback_picker(
                         let workspace_handle = cx.weak_entity();
                         workspace.toggle_modal(window, cx, |window, cx| {
                             CommandPicker::new(
-                                "Pick a commit or type a version to roll back to…",
+                                "Pick a commit or type a version to roll back to… (kamal rollback)",
                                 choices,
                                 Some(Box::new(|version: &str| CommandChoice {
                                     label: version.to_string(),
@@ -2694,7 +3066,10 @@ impl PickerDelegate for CommandPickerDelegate {
     ) -> Task<()> {
         let typed = query.trim();
         let query = typed.to_lowercase();
-        self.matches = self
+        // Choices whose label matches come before those only their detail
+        // matches, so typing a name finds it before the entries that merely
+        // mention it.
+        let (label_matches, detail_matches): (Vec<_>, Vec<_>) = self
             .choices
             .iter()
             .enumerate()
@@ -2702,6 +3077,10 @@ impl PickerDelegate for CommandPickerDelegate {
                 choice.label.to_lowercase().contains(&query)
                     || choice.detail.to_lowercase().contains(&query)
             })
+            .partition(|(_, choice)| choice.label.to_lowercase().contains(&query));
+        self.matches = label_matches
+            .into_iter()
+            .chain(detail_matches)
             .map(|(index, _)| index)
             .collect();
         self.typed_choice = self
@@ -2732,6 +3111,23 @@ impl PickerDelegate for CommandPickerDelegate {
                     })
                     .log_err();
             }
+            ChoiceRun::ConfirmedRailsCommand {
+                arguments,
+                message,
+                detail,
+            } => {
+                let arguments = arguments.clone();
+                let message = message.clone();
+                let detail = detail.clone();
+                self.dismissed(window, cx);
+                self.workspace
+                    .update(cx, |_, cx| {
+                        run_rails_command_after_confirmation(
+                            arguments, &message, &detail, "Revert", window, cx,
+                        )
+                    })
+                    .log_err();
+            }
             ChoiceRun::BundleCommand(arguments) => {
                 let arguments = arguments.clone();
                 self.dismissed(window, cx);
@@ -2747,6 +3143,15 @@ impl PickerDelegate for CommandPickerDelegate {
                 self.workspace
                     .update(cx, |workspace, cx| {
                         run_kamal_command(workspace, arguments, window, cx)
+                    })
+                    .log_err();
+            }
+            ChoiceRun::MiseCommand(arguments) => {
+                let arguments = arguments.clone();
+                self.dismissed(window, cx);
+                self.workspace
+                    .update(cx, |workspace, cx| {
+                        run_mise_command(workspace, arguments, window, cx)
                     })
                     .log_err();
             }
@@ -2989,6 +3394,47 @@ DEPENDENCIES
             vec!["bundler-graph", "bundler-why"]
         );
         assert!(parse_plugin_list("No plugins installed\n").is_empty());
+    }
+
+    #[test]
+    fn test_parse_mise_output() {
+        assert_eq!(
+            parse_mise_tools(
+                "ruby  3.4.13  ~/app/mise.toml  3.4\nnode  22.1.0  ~/app/mise.toml  22\nnode  20.0.0  ~/app/.nvmrc  20\n"
+            ),
+            vec!["ruby", "node"]
+        );
+        assert!(parse_mise_tools("").is_empty());
+        assert_eq!(
+            parse_mise_tasks("db:setup\nhello     Says hi\n\n"),
+            vec![
+                ("db:setup".to_string(), String::new()),
+                ("hello".to_string(), "Says hi".to_string()),
+            ]
+        );
+        assert_eq!(
+            parse_mise_installed(
+                "node  22.18.0\nruby  3.4.7  ~/.config/mise/config.toml  latest\n"
+            ),
+            vec!["node@22.18.0", "ruby@3.4.7"]
+        );
+        assert_eq!(
+            MisePick::UnsetVariable
+                .choices("RAILS_ENV  development ~/app/mise.toml\nFOO  bar baz ~/app/mise.toml\n"),
+            vec![
+                ("RAILS_ENV".to_string(), String::new()),
+                ("FOO".to_string(), String::new()),
+            ]
+        );
+        assert_eq!(
+            MisePick::Exec.arguments("node --version"),
+            vec!["exec", "--", "node", "--version"]
+        );
+        assert_eq!(
+            MisePick::SetVariable.arguments("SECRET=\"a b\""),
+            vec!["set", "SECRET=a b"]
+        );
+        assert_eq!(MisePick::Use.choices("").len(), MISE_TOOLS.len());
     }
 
     #[test]

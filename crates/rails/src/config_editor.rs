@@ -1,9 +1,9 @@
-//! A visual editor of `config/application.rb` and the files in
-//! `config/environments`: the `config.…` settings in their configuration
-//! block, by the framework they configure, with the comment above each as
-//! its description. A setting commented out is a comment like any other.
-//! Settings are edited, added and deleted in dialogs that change only their
-//! own lines.
+//! A visual editor of `config/application.rb`, the files in
+//! `config/environments` and the assets initializer: the `config.…` settings
+//! in their configuration block, or at the initializer's top level, by the
+//! framework they configure, with the comment above each as its description.
+//! A setting commented out shows muted, to be enabled in place. Settings are
+//! edited, added and deleted in dialogs that change only their own lines.
 
 use std::{ops::Range, rc::Rc, sync::LazyLock};
 
@@ -32,6 +32,11 @@ actions!(
     [
         /// Opens the dialog that edits the selected setting.
         EditSetting,
+        /// Enables the selected setting when it's commented out, and opens
+        /// the dialog that edits it otherwise.
+        ConfirmSetting,
+        /// Uncomments the selected setting.
+        EnableSetting,
         /// Deletes the selected setting.
         DeleteSetting,
         /// Shows the code, with the cursor on the selected setting.
@@ -459,7 +464,7 @@ fn add_setting_fields() -> Vec<OptionField> {
                 choices.iter().map(|choice| choice.to_string()).collect(),
             ),
             KnownValue::Ruby(example) => {
-                OptionField::text(path, "Value", known.description, example)
+                OptionField::text(path, "Value", known.description, *example)
             }
         };
         fields.push(field.shown_if("name", move |name| {
@@ -540,9 +545,24 @@ pub(crate) struct ConfigSetting {
     /// The end of its last line, newline included.
     line_end: usize,
     indent: String,
+    /// Where the `# ` of each of its lines is, for a setting commented out,
+    /// which Rails' generated files have for settings worth knowing about.
+    comment_markers: Vec<Range<usize>>,
 }
 
 impl ConfigSetting {
+    pub(crate) fn is_commented(&self) -> bool {
+        !self.comment_markers.is_empty()
+    }
+
+    /// The edits that uncomment it, in file order.
+    fn enable_edits(&self) -> Vec<(Range<usize>, String)> {
+        self.comment_markers
+            .iter()
+            .map(|marker| (marker.clone(), String::new()))
+            .collect()
+    }
+
     /// The framework it configures, such as `action_mailer`, or empty for
     /// the application itself.
     fn group(&self) -> &str {
@@ -574,11 +594,18 @@ pub(crate) struct ConfigFile {
     block_end: usize,
     /// The indentation of the block's settings.
     body_indent: String,
+    /// What its settings start with: `config.` in a block, and
+    /// `Rails.application.config.` in an initializer that has none.
+    prefix: &'static str,
 }
 
+const BLOCK_PREFIX: &str = "config.";
+const TOP_LEVEL_PREFIX: &str = "Rails.application.config.";
+
 /// The settings of the `Rails.application.configure do` block, or of the
-/// `class Application < Rails::Application` body, in `text`, or `None`
-/// without either.
+/// `class Application < Rails::Application` body, in `text`. Without either,
+/// those an initializer such as `assets.rb` sets with
+/// `Rails.application.config.…` at its top level, or `None` without any.
 pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
     let mut lines = Vec::new();
     let mut offset = 0;
@@ -590,17 +617,27 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
     let opener = lines.iter().position(|(_, line)| {
         let code = strip_comment(line);
         code.contains(".configure do") || code.contains("< Rails::Application")
-    })?;
-    let opener_indent = indent_of(lines.get(opener)?.1);
-    let end = (opener + 1..lines.len()).find(|index| {
-        lines
-            .get(*index)
-            .is_some_and(|(_, line)| indent_of(line) == opener_indent && line.trim() == "end")
-    })?;
-    let body_indent = " ".repeat(opener_indent + 2);
+    });
+    // The lines its settings are between, the indentation of those outside
+    // any condition, and what they start with.
+    let (first, end, body_indent, prefix) = match opener {
+        Some(opener) => {
+            let opener_indent = indent_of(lines.get(opener)?.1);
+            let end = (opener + 1..lines.len()).find(|index| {
+                lines.get(*index).is_some_and(|(_, line)| {
+                    indent_of(line) == opener_indent && line.trim() == "end"
+                })
+            })?;
+            (opener + 1, end, opener_indent + 2, BLOCK_PREFIX)
+        }
+        None if text.contains(TOP_LEVEL_PREFIX) => (0, lines.len(), 0, TOP_LEVEL_PREFIX),
+        None => return None,
+    };
+    let block_indent = body_indent;
+    let body_indent = " ".repeat(body_indent);
     let mut settings = Vec::new();
     let mut description: Option<(usize, Vec<String>)> = None;
-    let mut index = opener + 1;
+    let mut index = first;
     while index < end {
         let Some(&(line_start, line)) = lines.get(index) else {
             break;
@@ -612,60 +649,62 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
             continue;
         }
         let indent = indent_of(line);
-        let code_start = line_start + indent;
+        let mut code_start = line_start + indent;
+        let mut code = trimmed;
+        let mut comment_markers = Vec::new();
         if let Some(after_hash) = trimmed.strip_prefix('#') {
             let commented_code = after_hash.strip_prefix(' ').unwrap_or(after_hash);
-            // A setting commented out isn't one, nor are its lines part of the
-            // description of the setting after it.
-            if commented_code.starts_with("config.") {
-                description = None;
-                let mut open = open_brackets(strip_comment(commented_code));
-                let mut continues = continues_line(strip_comment(commented_code));
-                while (open > 0 || continues)
-                    && index < end
-                    && let Some(next_code) = lines
-                        .get(index)
-                        .and_then(|(_, next_line)| next_line.trim().strip_prefix('#'))
-                {
-                    open += open_brackets(strip_comment(next_code));
-                    continues = continues_line(strip_comment(next_code));
-                    index += 1;
-                }
+            if !commented_code.starts_with(prefix) {
+                description
+                    .get_or_insert_with(|| (line_start, Vec::new()))
+                    .1
+                    .push(after_hash.trim().to_string());
                 continue;
             }
-            description
-                .get_or_insert_with(|| (line_start, Vec::new()))
-                .1
-                .push(after_hash.trim().to_string());
-            continue;
+            let marker_length = trimmed.len() - commented_code.len();
+            comment_markers.push(code_start..code_start + marker_length);
+            code_start += marker_length;
+            code = commented_code;
         }
-        if !trimmed.starts_with("config.") {
+        if !code.starts_with(prefix) {
             description = None;
             continue;
         }
-        let Some((path, operator, value, value_range, path_end)) =
-            parse_statement(trimmed, code_start)
-        else {
-            description = None;
-            continue;
-        };
         let mut line_end = line_start + line.len();
         // A value goes on over the lines after one that opens a bracket or
-        // a block, or ends in a comma or a backslash.
-        let mut open = open_brackets(strip_comment(trimmed));
-        let mut continues = continues_line(strip_comment(trimmed));
+        // a block, or ends in a comma or a backslash. Those of a setting
+        // commented out are commented out too.
+        let commented = !comment_markers.is_empty();
+        let mut open = open_brackets(strip_comment(code));
+        let mut continues = continues_line(strip_comment(code));
         let mut multiline = false;
         while (open > 0 || continues)
             && index < end
             && let Some(&(next_start, next_line)) = lines.get(index)
         {
-            let next_code = next_line.trim();
+            let mut next_code = next_line.trim();
+            if commented {
+                let Some(after_hash) = next_code.strip_prefix('#') else {
+                    break;
+                };
+                let uncommented = after_hash.strip_prefix(' ').unwrap_or(after_hash);
+                let marker_start = next_start + indent_of(next_line);
+                comment_markers
+                    .push(marker_start..marker_start + next_code.len() - uncommented.len());
+                next_code = uncommented;
+            }
             open += open_brackets(strip_comment(next_code));
             continues = continues_line(strip_comment(next_code));
             line_end = next_start + next_line.len();
             multiline = true;
             index += 1;
         }
+        let Some((path, operator, value, value_range, path_end)) =
+            parse_statement(code, code_start, prefix)
+        else {
+            description = None;
+            continue;
+        };
         let (description, description_start) = match description.take() {
             Some((start, lines)) => {
                 let joined = lines
@@ -685,30 +724,34 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
             value_range,
             path_end,
             code_start,
-            conditional: indent > opener_indent + 2,
+            conditional: indent > block_indent,
             multiline,
             description,
             description_start,
             line_start,
             line_end,
             indent: line.get(..indent).unwrap_or_default().to_string(),
+            comment_markers,
         });
     }
     Some(ConfigFile {
         settings,
         block_end: lines.get(end).map_or(text.len(), |(start, _)| *start),
         body_indent,
+        prefix,
     })
 }
 
 /// The name, operator and value of the statement `code`, which starts at
-/// `offset` in the file, with where its value is and where its name ends.
+/// `offset` in the file and with `prefix`, with where its value is and where
+/// its name ends.
 fn parse_statement(
     code: &str,
     offset: usize,
+    prefix: &str,
 ) -> Option<(String, Operator, String, Range<usize>, usize)> {
     let statement = strip_comment(code).trim_end();
-    let rest = statement.strip_prefix("config.")?;
+    let rest = statement.strip_prefix(prefix)?;
     let path_length = rest
         .find(|character: char| {
             !(character.is_alphanumeric() || matches!(character, '_' | '.' | '!' | '?'))
@@ -718,7 +761,7 @@ fn parse_statement(
     if path.is_empty() || path.starts_with('.') || path.ends_with('.') {
         return None;
     }
-    let path_end = offset + "config.".len() + path_length;
+    let path_end = offset + prefix.len() + path_length;
     let after = rest.get(path_length..)?;
     let trimmed = after.trim_start();
     let gap = after.len() - trimmed.len();
@@ -929,8 +972,80 @@ fn addition_edit(
         code.push('\n');
     }
     code.push_str(&comment_line(description, indent));
-    code.push_str(&format!("{indent}config.{path} = {}\n", value.trim()));
+    code.push_str(&format!(
+        "{indent}{}{path} = {}\n",
+        config.prefix,
+        value.trim()
+    ));
     (config.block_end..config.block_end, code)
+}
+
+/// The edits that set `config.{path} = {value}`: in place of the line that
+/// has it commented out, when there is one outside a condition, and at the
+/// end of the configuration block otherwise. A commented line keeps its
+/// comment when `description` is empty.
+fn addition_edits(
+    text: &str,
+    config: &ConfigFile,
+    path: &str,
+    value: &str,
+    description: &str,
+) -> Vec<(Range<usize>, String)> {
+    let commented = config.settings.iter().find(|setting| {
+        setting.path == path && setting.is_commented() && !setting.conditional && !setting.multiline
+    });
+    match commented {
+        Some(setting) => {
+            let description = if description.trim().is_empty() {
+                setting.description.clone().unwrap_or_default()
+            } else {
+                description.to_string()
+            };
+            let mut edits = setting.enable_edits();
+            if setting.operator == Operator::Assign {
+                edits.extend(setting_edits(setting, Some(value), &description));
+            } else {
+                // Its statement is written as the dialog wrote it.
+                edits.extend(setting_edits(setting, None, &description));
+                edits.push((
+                    setting.code_start..setting.line_end,
+                    format!("{}{path} = {}\n", config.prefix, value.trim()),
+                ));
+            }
+            in_file_order(edits)
+        }
+        None => vec![addition_edit(text, config, path, value, description)],
+    }
+}
+
+/// The code of a setting, as its dialog previews it: the comment that
+/// describes it, then its statement, written as `operator` writes it.
+fn setting_code(path: &str, operator: Operator, value: &str, description: &str) -> String {
+    let value = value.trim();
+    let statement = match operator {
+        Operator::Assign => format!("config.{path} = {value}"),
+        Operator::Append => format!("config.{path} << {value}"),
+        Operator::Call { parentheses: true } => format!("config.{path}({value})"),
+        Operator::Call { parentheses: false } if value.is_empty() => format!("config.{path}"),
+        Operator::Call { parentheses: false } => format!("config.{path} {value}"),
+    };
+    format!("{}{statement}", comment_line(description, ""))
+}
+
+/// The name, value and description of the setting `code` holds, as
+/// `setting_code` writes it.
+fn parse_setting_code(code: &str) -> Option<(String, String, String)> {
+    let mut description = Vec::new();
+    for line in code.lines() {
+        let line = line.trim();
+        if let Some(comment) = line.strip_prefix('#') {
+            description.push(comment.trim());
+        } else if line.starts_with(BLOCK_PREFIX) {
+            let (path, _, value, _, _) = parse_statement(line, 0, BLOCK_PREFIX)?;
+            return Some((path, value, description.join(" ")));
+        }
+    }
+    None
 }
 
 /// Whether `path` names a setting: words joined by dots.
@@ -996,11 +1111,11 @@ impl VisualEditorProvider for ConfigVisualEditor {
     }
 }
 
-/// Whether `path` is `config/application.rb` or a file of
-/// `config/environments`.
+/// Whether `path` is `config/application.rb`, the assets initializer or a
+/// file of `config/environments`.
 pub(crate) fn is_config_path(path: &str) -> bool {
-    let is_application =
-        path == "config/application.rb" || path.ends_with("/config/application.rb");
+    let is = |relative: &str| path == relative || path.ends_with(&format!("/{relative}"));
+    let is_application = is("config/application.rb") || is("config/initializers/assets.rb");
     let is_environment = path.ends_with(".rb")
         && path.rsplit_once('/').is_some_and(|(folder, _)| {
             folder == "config/environments" || folder.ends_with("/config/environments")
@@ -1160,6 +1275,13 @@ impl ConfigEditor {
             .into()
     }
 
+    fn unreadable_message(&self, cx: &App) -> String {
+        format!(
+            "{} holds Ruby the visual editor can't show. Switch to Code to change it.",
+            self.file_name(cx)
+        )
+    }
+
     fn show_error(&self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
         self.workspace
@@ -1211,7 +1333,7 @@ impl ConfigEditor {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| {
-                    options_dialog::open_without_preview(
+                    options_dialog::open_insert_with(
                         workspace,
                         spec,
                         CONFIGURING_GUIDE.to_string(),
@@ -1229,9 +1351,8 @@ impl ConfigEditor {
             return;
         };
         let editable_value = setting.takes_value() && !setting.multiline;
-        let description_text = known_setting(&setting.path)
-            .map(|known| known.description)
-            .unwrap_or("The value it takes.");
+        let known_description = known_setting(&setting.path).map(|known| known.description);
+        let description_text = known_description.unwrap_or("The value it takes.");
         let mut fields = Vec::new();
         // A switch only for a literal true or false, so a value worked out in
         // Ruby, such as ENV["CI"].present?, stays as written.
@@ -1269,7 +1390,13 @@ impl ConfigEditor {
                 OptionField::text(
                     "value",
                     "Value",
-                    "Ruby, as it goes in the file, such as true, :local or \"example.com\".",
+                    match known_description {
+                        Some(known) => format!("{known} Ruby, as it goes in the file."),
+                        None => {
+                            "Ruby, as it goes in the file, such as true, :local or \"example.com\"."
+                                .to_string()
+                        }
+                    },
                     "",
                 )
                 .initial(setting.value.clone()),
@@ -1279,7 +1406,7 @@ impl ConfigEditor {
             OptionField::text(
                 "description",
                 "Description",
-                "What it's for. It's written as a comment above the setting.",
+                "What it's for, written as a comment above the setting. Leave empty for none.",
                 "",
             )
             .initial(setting.description.clone().unwrap_or_default()),
@@ -1294,6 +1421,12 @@ impl ConfigEditor {
         if setting.conditional {
             description.push_str(" It is set inside a condition, which stays as it is.");
         }
+        if setting.is_commented() {
+            description.push_str(" It's commented out; saving enables it.");
+        }
+        let path = setting.path.clone();
+        let operator = setting.operator;
+        let current_value = setting.value.clone();
         let spec = OptionsSpec {
             id: "rails-config-setting",
             title: format!("Edit {}", setting.path).into(),
@@ -1302,17 +1435,19 @@ impl ConfigEditor {
             fields,
             build: Rc::new(move |values| {
                 let value = match value_field {
-                    ValueField::None => String::new(),
+                    ValueField::None => current_value.clone(),
                     ValueField::Switch => values.switch("value").to_string(),
                     ValueField::Choice(_) => values.choice("value").to_string(),
                     ValueField::Text => values.text("value").to_string(),
                 };
                 if editable_value && needs_value && value.is_empty() {
-                    return Err("Give it a value.");
+                    return Err("Enter the value.");
                 }
-                Ok(DialogCommand::Insert(format!(
-                    "{value}\n{}",
-                    values.text("description")
+                Ok(DialogCommand::Insert(setting_code(
+                    &path,
+                    operator,
+                    &value,
+                    values.text("description"),
                 )))
             }),
         };
@@ -1320,43 +1455,73 @@ impl ConfigEditor {
         let path = setting.path.clone();
         let insert = self.edit_handler(cx, move |_, config, built| {
             let setting = config.settings.get(index?)?;
-            let (value, description) = built.split_once('\n')?;
-            let value = editable_value.then_some(value);
-            Some((setting_edits(setting, value, description), path.clone()))
+            let (_, value, description) = parse_setting_code(built)?;
+            let value = editable_value.then_some(value.as_str());
+            let mut edits = setting_edits(setting, value, &description);
+            edits.extend(setting.enable_edits());
+            Some((in_file_order(edits), path.clone()))
         });
         self.open_dialog(spec, insert, window, cx);
     }
 
+    /// Uncomments the selected setting, when it's commented out.
+    fn enable_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(setting) = self.selected_setting() else {
+            return;
+        };
+        let edits = setting.enable_edits();
+        if edits.is_empty() {
+            return;
+        }
+        self.added = Some(setting.path.clone());
+        self.buffer
+            .update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+    }
+
+    /// Enter: enables the selected setting when it's commented out, and
+    /// edits it otherwise.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .selected_setting()
+            .is_some_and(ConfigSetting::is_commented)
+        {
+            self.enable_selected(cx);
+        } else {
+            self.edit_selected(window, cx);
+        }
+    }
+
     fn add_setting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(config) = &self.config else {
-            self.show_error(
-                "This file has no configuration block the visual editor can show. Change it in the code.",
-                cx,
-            );
+            self.show_error(self.unreadable_message(cx), cx);
             return;
         };
         let existing = config
             .settings
             .iter()
+            .filter(|setting| !setting.is_commented())
             .map(|setting| setting.path.clone())
             .collect::<Vec<_>>();
         let spec = OptionsSpec {
             id: "rails-config-add-setting",
             title: "Add Setting".into(),
-            description: "Adds `config.name = value` at the end of the file's configuration."
+            description: "Adds `config.name = value` at the end of the file's configuration, or enables the line that has it commented out."
                 .into(),
             run_label: "Add",
             fields: add_setting_fields(),
             build: Rc::new(move |values| {
                 let name = values.text("name").trim();
                 let name = name.strip_prefix("config.").unwrap_or(name);
+                if name.is_empty() {
+                    return Err("Enter the setting.");
+                }
                 if !is_setting_path(name) {
                     return Err(
-                        "Name the setting with words joined by dots, such as action_mailer.perform_caching.",
+                        "Setting takes words joined by dots, such as action_mailer.perform_caching.",
                     );
                 }
                 if existing.iter().any(|path| path == name) {
-                    return Err("The file sets that already. Edit it instead.");
+                    return Err("The file has that setting already. Edit it instead.");
                 }
                 let value = match known_setting(name) {
                     Some(known) => match &known.value {
@@ -1367,23 +1532,20 @@ impl ConfigEditor {
                     None => values.text("value").to_string(),
                 };
                 if value.is_empty() {
-                    return Err("Give it a value.");
+                    return Err("Enter the value.");
                 }
-                Ok(DialogCommand::Insert(format!(
-                    "{name}\n{value}\n{}",
-                    values.text("description")
+                Ok(DialogCommand::Insert(setting_code(
+                    name,
+                    Operator::Assign,
+                    &value,
+                    values.text("description"),
                 )))
             }),
         };
         let insert = self.edit_handler(cx, |text, config, built| {
-            let mut parts = built.splitn(3, '\n');
-            let name = parts.next()?;
-            let value = parts.next()?;
-            let description = parts.next().unwrap_or_default();
-            Some((
-                vec![addition_edit(text, config, name, value, description)],
-                name.to_string(),
-            ))
+            let (name, value, description) = parse_setting_code(built)?;
+            let edits = addition_edits(text, config, &name, &value, &description);
+            Some((edits, name))
         });
         self.open_dialog(spec, insert, window, cx);
     }
@@ -1418,8 +1580,14 @@ impl ConfigEditor {
     ) {
         self.select(Some(index), cx);
         let focus_handle = self.focus_handle.clone();
+        let commented = self
+            .selected_setting()
+            .is_some_and(ConfigSetting::is_commented);
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             menu.context(focus_handle)
+                .when(commented, |menu| {
+                    menu.action("Enable", EnableSetting.boxed_clone())
+                })
                 .action("Edit…", EditSetting.boxed_clone())
                 .separator()
                 .action("Show in Code", ShowSettingInCode.boxed_clone())
@@ -1517,15 +1685,24 @@ impl ConfigEditor {
         if setting.conditional {
             description = format!("In a condition. {description}");
         }
+        let commented = setting.is_commented();
+        if commented {
+            description = format!("Commented out. {description}");
+        }
         Self::columns([
             Label::new(setting.short_name().to_string())
                 .size(LabelSize::Small)
-                .color(Color::Accent)
+                .color(if commented {
+                    Color::Muted
+                } else {
+                    Color::Accent
+                })
                 .buffer_font(cx)
                 .truncate()
                 .into_any_element(),
             Label::new(value)
                 .size(LabelSize::Small)
+                .when(commented, |label| label.color(Color::Muted))
                 .buffer_font(cx)
                 .truncate()
                 .into_any_element(),
@@ -1624,7 +1801,7 @@ impl Render for ConfigEditor {
         let shown = self.shown_settings(cx);
         let searching = !self.search.read(cx).is_empty(cx);
         let message: Option<SharedString> = if self.config.is_none() {
-            Some("This file has no configuration block the visual editor can show. Switch to Code to change it.".into())
+            Some(self.unreadable_message(cx).into())
         } else if shown.is_empty() && searching {
             Some("No settings match the search.".into())
         } else if self.settings().is_empty() {
@@ -1657,16 +1834,43 @@ impl Render for ConfigEditor {
             .on_action(
                 cx.listener(|this, _: &menu::SelectPrevious, _, cx| this.select_offset(-1, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &menu::Confirm, window, cx| this.edit_selected(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.confirm(window, cx)))
+            .on_action(cx.listener(|this, _: &ConfirmSetting, window, cx| this.confirm(window, cx)))
             .on_action(
                 cx.listener(|this, _: &EditSetting, window, cx| this.edit_selected(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &EnableSetting, _, cx| this.enable_selected(cx)))
             .on_action(cx.listener(|this, _: &DeleteSetting, _, cx| this.delete_selected(cx)))
             .on_action(
                 cx.listener(|this, _: &ShowSettingInCode, window, cx| {
                     this.show_in_code(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| {
+                    buffer.undo(cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| {
+                    buffer.redo(cx);
+                });
+            }))
+            .on_action(
+                cx.listener(|this, _: &zed_actions::search::FocusSearch, window, cx| {
+                    window.focus(&this.search.focus_handle(cx), cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &editor::actions::Cancel, window, cx| {
+                    if this.search.focus_handle(cx).contains_focused(window, cx) {
+                        this.search
+                            .update(cx, |search, cx| search.set_text("", window, cx));
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    } else {
+                        cx.propagate();
+                    }
                 }),
             )
             .child(self.render_toolbar(cx))
@@ -1809,22 +2013,42 @@ end
         let paths = config
             .settings
             .iter()
-            .map(|setting| (setting.path.as_str(), setting.conditional))
+            .map(|setting| {
+                (
+                    setting.path.as_str(),
+                    setting.conditional,
+                    setting.is_commented(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             paths,
             [
-                ("enable_reloading", false),
-                ("action_controller.perform_caching", true),
-                ("public_file_server.headers", true),
-                ("action_controller.perform_caching", true),
-                ("cache_store", false),
-                ("action_mailer.default_url_options", false),
-                ("logger", false),
-                ("hosts", false),
-                ("force_ssl", false),
+                ("enable_reloading", false, false),
+                ("action_controller.perform_caching", true, false),
+                ("public_file_server.headers", true, false),
+                ("action_controller.perform_caching", true, false),
+                ("cache_store", false, false),
+                ("action_mailer.default_url_options", false, false),
+                ("i18n.raise_on_missing_translations", false, true),
+                (
+                    "generators.apply_rubocop_autocorrect_after_generate!",
+                    false,
+                    true
+                ),
+                ("logger", false, false),
+                ("hosts", false, false),
+                ("hosts", false, true),
+                ("force_ssl", false, false),
             ]
         );
+        let translations = setting(&config, "i18n.raise_on_missing_translations");
+        assert_eq!(
+            translations.description.as_deref(),
+            Some("Raises error for missing translations.")
+        );
+        assert_eq!(translations.value, "true");
+        assert_eq!(&DEVELOPMENT[translations.value_range.clone()], "true");
         // The lines of a value commented out aren't the next description.
         assert_eq!(
             setting(&config, "force_ssl").description.as_deref(),
@@ -1865,6 +2089,8 @@ end
             [
                 ("load_defaults", "8.1"),
                 ("autoload_lib", "ignore: %w[assets tasks]"),
+                ("time_zone", "\"Central Time (US & Canada)\""),
+                ("eager_load_paths", "Rails.root.join(\"extras\")"),
             ]
         );
         assert_eq!(
@@ -1975,5 +2201,136 @@ end
         assert!(is_config_path("config/environments/production.rb"));
         assert!(is_config_path("app/config/application.rb"));
         assert!(!is_config_path("config/initializers/cors.rb"));
+    }
+
+    #[test]
+    fn test_enable_commented_settings() {
+        let config = parse_config(DEVELOPMENT).expect("parses");
+        let translations = setting(&config, "i18n.raise_on_missing_translations");
+        let enabled = apply(DEVELOPMENT, translations.enable_edits());
+        assert!(enabled.contains(
+            "  # Raises error for missing translations.\n  config.i18n.raise_on_missing_translations = true\n"
+        ));
+        let hosts = config
+            .settings
+            .iter()
+            .find(|setting| setting.path == "hosts" && setting.is_commented())
+            .expect("the commented hosts are there");
+        let enabled = apply(DEVELOPMENT, hosts.enable_edits());
+        assert!(enabled.contains(
+            "  config.hosts = [\n    \"example.com\",     # Allow requests from example.com\n  ]\n"
+        ));
+
+        // Adding a setting that's commented out enables its line, keeping
+        // its comment, rather than adding another.
+        let edited = apply(
+            DEVELOPMENT,
+            addition_edits(
+                DEVELOPMENT,
+                &config,
+                "i18n.raise_on_missing_translations",
+                "false",
+                "",
+            ),
+        );
+        assert!(edited.contains(
+            "  # Raises error for missing translations.\n  config.i18n.raise_on_missing_translations = false\n"
+        ));
+        assert_eq!(edited.matches("raise_on_missing_translations").count(), 1);
+        let application = parse_config(APPLICATION).expect("parses");
+        let edited = apply(
+            APPLICATION,
+            addition_edits(
+                APPLICATION,
+                &application,
+                "time_zone",
+                "\"Lisbon\"",
+                "Where the app is",
+            ),
+        );
+        assert!(edited.contains("    # Where the app is\n    config.time_zone = \"Lisbon\"\n"));
+    }
+
+    #[test]
+    fn test_setting_code() {
+        let code = setting_code("cache_store", Operator::Assign, ":null_store", "No cache");
+        assert_eq!(code, "# No cache\nconfig.cache_store = :null_store");
+        assert_eq!(
+            parse_setting_code(&code),
+            Some((
+                "cache_store".to_string(),
+                ":null_store".to_string(),
+                "No cache".to_string()
+            ))
+        );
+        assert_eq!(
+            setting_code(
+                "autoload_lib",
+                Operator::Call { parentheses: true },
+                "ignore: %w[assets]",
+                ""
+            ),
+            "config.autoload_lib(ignore: %w[assets])"
+        );
+        assert_eq!(
+            parse_setting_code("config.load_defaults 8.1").map(|(_, value, _)| value),
+            Some("8.1".to_string())
+        );
+    }
+
+    #[test]
+    fn test_assets_initializer() {
+        let text = "# Be sure to restart your server when you modify this file.
+
+# Version of your assets, change this if you want to expire all your assets.
+Rails.application.config.assets.version = \"1.0\"
+
+# Add additional assets to the asset load path.
+# Rails.application.config.assets.paths << Emoji.images_path
+";
+        assert!(is_config_path("config/initializers/assets.rb"));
+        let config = parse_config(text).expect("parses");
+        let settings = config
+            .settings
+            .iter()
+            .map(|setting| {
+                (
+                    setting.path.as_str(),
+                    setting.value.as_str(),
+                    setting.is_commented(),
+                    setting.conditional,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            settings,
+            vec![
+                ("assets.version", "\"1.0\"", false, false),
+                ("assets.paths", "Emoji.images_path", true, false),
+            ]
+        );
+        assert_eq!(
+            config.settings[0].description.as_deref(),
+            Some("Version of your assets, change this if you want to expire all your assets.")
+        );
+
+        let edits = addition_edits(text, &config, "assets.prefix", "\"/static\"", "");
+        let mut added = text.to_string();
+        for (range, new_text) in edits.into_iter().rev() {
+            added.replace_range(range, &new_text);
+        }
+        assert!(
+            added
+                .ends_with("images_path\n\nRails.application.config.assets.prefix = \"/static\"\n")
+        );
+
+        let edits = addition_edits(text, &config, "assets.paths", "Emoji.images_path", "");
+        let mut enabled = text.to_string();
+        for (range, new_text) in edits.into_iter().rev() {
+            enabled.replace_range(range, &new_text);
+        }
+        assert!(enabled.contains(
+            "# Add additional assets to the asset load path.\nRails.application.config.assets.paths = Emoji.images_path\n"
+        ));
     }
 }

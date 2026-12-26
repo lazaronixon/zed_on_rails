@@ -11,7 +11,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    combo_box::select_box,
+    combo_box::combo_box,
     project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, ruby_string, words},
@@ -38,6 +38,15 @@ impl Storage {
         match self {
             Self::Integer => "An integer column; the values are numbered from 0 in this order.",
             Self::String => "A string column; each value is stored as its name.",
+        }
+    }
+
+    /// How a column of `column_type`, as in `t.string`, stores the values.
+    fn of_column(column_type: &str) -> Option<Self> {
+        match column_type {
+            "string" | "text" | "citext" => Some(Self::String),
+            "integer" | "bigint" | "smallint" => Some(Self::Integer),
+            _ => None,
         }
     }
 }
@@ -172,7 +181,8 @@ pub(crate) struct EnumDialog {
     content: ScrollingContent,
     name_input: Entity<InputField>,
     values_input: Entity<InputField>,
-    default_input: Entity<InputField>,
+    /// One of the values entered, or empty for none.
+    default: String,
     prefix_input: Entity<InputField>,
     suffix_input: Entity<InputField>,
     storage: Storage,
@@ -209,11 +219,11 @@ impl EnumDialog {
             }),
             editor,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             name_input: cx.new(|cx| InputField::new(window, cx, "status").tab_index(0)),
             values_input: cx
                 .new(|cx| InputField::new(window, cx, "draft published archived").tab_index(0)),
-            default_input: cx.new(|cx| InputField::new(window, cx, "draft").tab_index(0)),
+            default: defaults.default,
             prefix_input: cx.new(|cx| InputField::new(window, cx, "status").tab_index(0)),
             suffix_input: cx.new(|cx| InputField::new(window, cx, "status").tab_index(0)),
             storage: defaults.storage,
@@ -227,12 +237,25 @@ impl EnumDialog {
         }
     }
 
+    /// How the column stores the values: what its type says when the schema
+    /// has it, or what was picked.
+    fn storage(&self, cx: &App) -> (Storage, Option<String>) {
+        let name = self.name_input.read(cx).text(cx);
+        match self.facts.column_type(name.trim()) {
+            Some(column_type) => match Storage::of_column(column_type) {
+                Some(storage) => (storage, Some(column_type.to_string())),
+                None => (self.storage, None),
+            },
+            None => (self.storage, None),
+        }
+    }
+
     fn options(&self, cx: &App) -> EnumOptions {
         EnumOptions {
             name: self.name_input.read(cx).text(cx),
             values: self.values_input.read(cx).text(cx),
-            storage: self.storage,
-            default: self.default_input.read(cx).text(cx),
+            storage: self.storage(cx).0,
+            default: self.default.clone(),
             prefix: self.prefix,
             prefix_name: self.prefix_input.read(cx).text(cx),
             suffix: self.suffix,
@@ -287,11 +310,60 @@ impl EnumDialog {
                 }
             })
             .collect();
+        let values = words(&self.values_input.read(cx).text(cx))
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let default_entries = std::iter::once(String::new())
+            .chain(values)
+            .map(|value| {
+                let this = cx.weak_entity();
+                DropdownEntry {
+                    label: if value.is_empty() {
+                        "None".into()
+                    } else {
+                        value.clone().into()
+                    },
+                    on_select: Rc::new(move |_, cx| {
+                        this.update(cx, |this, cx| {
+                            this.default = value.clone();
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                }
+            })
+            .collect();
+        let (storage, column_type) = self.storage(cx);
+        let storage_row = match column_type {
+            Some(column_type) => settings_layout::row(
+                "Stored as",
+                Some(
+                    format!(
+                        "Follows the {column_type} column. {}",
+                        storage.description()
+                    )
+                    .into(),
+                ),
+                Label::new(storage.label()).color(Color::Muted),
+            ),
+            None => settings_layout::row(
+                "Stored as",
+                Some(storage.description().into()),
+                settings_layout::dropdown(
+                    "enum-storage",
+                    storage.label(),
+                    storage_entries,
+                    window,
+                    cx,
+                ),
+            ),
+        };
         let rows = vec![
             settings_layout::row(
                 "Attribute",
                 Some("The column that holds the value.".into()),
-                select_box(
+                combo_box(
                     "enum-attribute",
                     &self.name_input,
                     self.facts.items(Source::Columns),
@@ -302,24 +374,24 @@ impl EnumDialog {
             ),
             settings_layout::row(
                 "Values",
-                Some("Separated by spaces or commas.".into()),
+                Some("The names of the values, in order.".into()),
                 settings_layout::text_input(&self.values_input),
             ),
-            settings_layout::row(
-                "Stored as",
-                Some(self.storage.description().into()),
-                settings_layout::dropdown(
-                    "enum-storage",
-                    self.storage.label(),
-                    storage_entries,
-                    window,
-                    cx,
-                ),
-            ),
+            storage_row,
             settings_layout::row(
                 "Default",
                 Some("The value new records start with.".into()),
-                settings_layout::text_input(&self.default_input),
+                settings_layout::dropdown(
+                    "enum-default",
+                    if self.default.is_empty() {
+                        "None"
+                    } else {
+                        self.default.as_str()
+                    },
+                    default_entries,
+                    window,
+                    cx,
+                ),
             ),
         ];
         settings_layout::group("Enum", rows, cx)
@@ -336,7 +408,7 @@ impl EnumDialog {
         if self.prefix {
             rows.push(settings_layout::row(
                 "Prefix name",
-                Some("Leave it empty to use the attribute name.".into()),
+                Some("Leave empty to use the attribute name.".into()),
                 settings_layout::text_input(&self.prefix_input),
             ));
         }
@@ -350,7 +422,7 @@ impl EnumDialog {
         if self.suffix {
             rows.push(settings_layout::row(
                 "Suffix name",
-                Some("Leave it empty to use the attribute name.".into()),
+                Some("Leave empty to use the attribute name.".into()),
                 settings_layout::text_input(&self.suffix_input),
             ));
         }
@@ -409,33 +481,25 @@ impl Focusable for EnumDialog {
 
 impl Render for EnumDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let mut items = self.render_enum_section(window, cx);
         items.extend(self.render_options_section(cx));
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsEnumDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -452,9 +516,9 @@ impl Render for EnumDialog {
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
-                            )
+                            .start_slot::<Label>(error.map(|error| {
+                                Label::new(error).size(LabelSize::Small).color(Color::Error)
+                            }))
                             .end_slot(
                                 h_flex()
                                     .gap_1()
@@ -466,6 +530,7 @@ impl Render for EnumDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),
@@ -536,6 +601,13 @@ mod tests {
             .code(),
             Ok("enum :status, { draft: 0 }, validate: { allow_nil: true }".to_string())
         );
+    }
+
+    #[test]
+    fn test_storage_of_column() {
+        assert_eq!(Storage::of_column("string"), Some(Storage::String));
+        assert_eq!(Storage::of_column("bigint"), Some(Storage::Integer));
+        assert_eq!(Storage::of_column("jsonb"), None);
     }
 
     #[test]

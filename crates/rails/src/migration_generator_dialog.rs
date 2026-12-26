@@ -129,16 +129,18 @@ impl MigrationOptions {
             .any(|field| !field.name.trim().is_empty());
         match self.kind {
             MigrationKind::Custom if underscore(&self.name).is_empty() => {
-                Some("Enter the name of the migration.")
+                Some("Enter the migration's name.")
             }
             MigrationKind::Custom => None,
-            _ if underscore(&self.table).is_empty() => Some("Enter the name of the table."),
+            MigrationKind::CreateTable if underscore(&self.table).is_empty() => {
+                Some("Enter the table's name.")
+            }
+            _ if underscore(&self.table).is_empty() => Some("Pick the table."),
             MigrationKind::CreateJoinTable if underscore(&self.other_table).is_empty() => {
-                Some("Enter the name of the second table.")
+                Some("Pick the second table.")
             }
-            MigrationKind::AddColumns | MigrationKind::RemoveColumns if !has_fields => {
-                Some("Add at least one field.")
-            }
+            MigrationKind::AddColumns if !has_fields => Some("Enter a column's name."),
+            MigrationKind::RemoveColumns if !has_fields => Some("Pick a column to remove."),
             _ => None,
         }
     }
@@ -218,7 +220,9 @@ pub(crate) struct MigrationGeneratorDialog {
     timestamps: bool,
     pretend: bool,
     force: bool,
-    error: Option<SharedString>,
+    /// Whether the footer says why it can't run yet: once a field has
+    /// changed or Enter was pressed.
+    show_error: bool,
     facts: ProjectFacts,
     _load_facts: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -242,19 +246,23 @@ impl MigrationGeneratorDialog {
         let table_input = cx.new(|cx| InputField::new(window, cx, "users").tab_index(0));
         let other_table_input = cx.new(|cx| InputField::new(window, cx, "roles").tab_index(0));
         let fields = cx.new(|cx| FieldList::new(kind.fields_description(), window, cx));
-        let mut subscriptions = settings_layout::redraw_on_edit(
+        let mut subscriptions = settings_layout::on_edit(
             [&name_input, &table_input, &other_table_input],
+            |this: &mut Self| this.show_error = true,
             window,
             cx,
         );
-        subscriptions.push(cx.observe(&fields, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(&fields, |this, _, cx| {
+            this.show_error = true;
+            cx.notify()
+        }));
         Self {
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
             _subscriptions: subscriptions,
             workspace,
             focus_handle: cx.focus_handle(),
-            content: ScrollingContent::new(cx),
+            content: ScrollingContent::new(),
             kind,
             name_input,
             table_input,
@@ -263,17 +271,28 @@ impl MigrationGeneratorDialog {
             timestamps: defaults.timestamps,
             pretend: defaults.pretend,
             force: defaults.force,
-            error: None,
+            show_error: false,
         }
     }
 
     fn set_kind(&mut self, kind: MigrationKind, cx: &mut Context<Self>) {
         self.kind = kind;
-        self.error = None;
         self.fields.update(cx, |fields, cx| {
             fields.set_description(kind.fields_description(), cx)
         });
         cx.notify();
+    }
+
+    /// The columns of the table the migration removes columns from, or
+    /// `None` for any other kind.
+    fn removable_columns(&self, cx: &App) -> Option<Vec<String>> {
+        if self.kind != MigrationKind::RemoveColumns {
+            return None;
+        }
+        let table = underscore(&self.table_input.read(cx).text(cx));
+        // A controller's class names its table without singularizing it, so
+        // this reads the table's columns as they are.
+        Some(self.facts.columns_of_model(&format!("{table}Controller")))
     }
 
     fn options(&self, cx: &App) -> MigrationOptions {
@@ -308,8 +327,8 @@ impl MigrationGeneratorDialog {
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let arguments = match self.command(cx) {
             Ok(arguments) => arguments,
-            Err(error) => {
-                self.error = Some(error);
+            Err(_) => {
+                self.show_error = true;
                 cx.notify();
                 return;
             }
@@ -443,16 +462,20 @@ impl EventEmitter<DismissEvent> for MigrationGeneratorDialog {}
 impl ModalView for MigrationGeneratorDialog {}
 
 impl Focusable for MigrationGeneratorDialog {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.table_input.read(cx).focus_handle(cx)
     }
 }
 
 impl Render for MigrationGeneratorDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let removable_columns = self.removable_columns(cx);
+        self.fields.update(cx, |fields, cx| {
+            fields.set_removing_columns(removable_columns, cx)
+        });
         let command = self.command(cx);
         let can_run = command.is_ok();
-        let error = self.error.clone().filter(|_| !can_run);
+        let error = command.as_ref().err().cloned().filter(|_| self.show_error);
         let mut items = self.render_migration_section(window, cx);
         if self.kind.has_fields() {
             items.push(self.fields.clone().into_any_element());
@@ -470,23 +493,15 @@ impl Render for MigrationGeneratorDialog {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(44.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(
                 Modal::new(
@@ -497,16 +512,14 @@ impl Render for MigrationGeneratorDialog {
                     ModalHeader::new()
                         .headline("Generate Migration")
                         .description(
-                            "Creates a migration in db/migrate, with rails generate migration.",
+                            "Creates a migration in db/migrate, with bin/rails generate migration.",
                         )
                         .show_dismiss_button(true),
                 )
                 .children(items)
                 .footer(
                     ModalFooter::new()
-                        .start_slot::<Label>(
-                            error.map(|error| Label::new(error).color(Color::Error)),
-                        )
+                        .start_slot::<Label>(error.map(settings_layout::error_label))
                         .end_slot(
                             Button::new("generate", "Generate")
                                 .style(ButtonStyle::Subtle)
@@ -638,29 +651,39 @@ mod tests {
             fields: vec![field(" ", "string")],
             ..Default::default()
         };
-        assert_eq!(options.missing(), Some("Add at least one field."));
+        assert_eq!(options.missing(), Some("Enter a column's name."));
+
+        let options = MigrationOptions {
+            kind: MigrationKind::RemoveColumns,
+            table: "users".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(options.missing(), Some("Pick a column to remove."));
 
         let options = MigrationOptions {
             kind: MigrationKind::CreateJoinTable,
             table: "users".to_string(),
             ..Default::default()
         };
-        assert_eq!(
-            options.missing(),
-            Some("Enter the name of the second table.")
-        );
+        assert_eq!(options.missing(), Some("Pick the second table."));
 
         let options = MigrationOptions {
             kind: MigrationKind::Custom,
             table: "users".to_string(),
             ..Default::default()
         };
-        assert_eq!(options.missing(), Some("Enter the name of the migration."));
+        assert_eq!(options.missing(), Some("Enter the migration's name."));
 
         let options = MigrationOptions {
             kind: MigrationKind::CreateTable,
             ..Default::default()
         };
-        assert_eq!(options.missing(), Some("Enter the name of the table."));
+        assert_eq!(options.missing(), Some("Enter the table's name."));
+
+        let options = MigrationOptions {
+            kind: MigrationKind::AddColumns,
+            ..Default::default()
+        };
+        assert_eq!(options.missing(), Some("Pick the table."));
     }
 }

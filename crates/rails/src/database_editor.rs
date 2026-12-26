@@ -29,6 +29,8 @@ actions!(
     [
         /// Opens the dialog that edits the selected connection.
         EditConnection,
+        /// Opens the dialog that adds a database to an environment.
+        AddDatabase,
         /// Deletes the selected connection.
         DeleteConnection,
         /// Shows the code, with the cursor on the selected connection.
@@ -39,17 +41,27 @@ actions!(
 const INDENT: usize = 2;
 const DATABASE_GUIDE: &str =
     "https://guides.rubyonrails.org/configuring.html#configuring-a-database";
-const NO_MERGE: &str = "Nothing";
+const MULTIPLE_DATABASES_GUIDE: &str =
+    "https://guides.rubyonrails.org/active_record_multiple_databases.html";
+const NO_MERGE: &str = "None";
 const ADAPTERS: &[&str] = &["sqlite3", "postgresql", "mysql2", "trilogy"];
 /// The adapters that connect to a server, which the server settings are for.
 const SERVER_ADAPTERS: &[&str] = &["postgresql", "mysql2", "trilogy"];
 /// The adapter choice of a connection that has none.
 const NO_ADAPTER: &str = "Not set";
-/// Connection, Adapter, Host, Username, Max connections and Database.
-const COLUMN_COUNT: usize = 6;
-/// The widths of the columns before Database, which takes the rest of the row.
-const COLUMN_WIDTHS: [Pixels; COLUMN_COUNT - 1] =
-    [px(150.), px(110.), px(170.), px(140.), px(130.)];
+/// The databases Rails names in an environment with several, and a choice
+/// for one of another name.
+const DATABASE_NAMES: &[&str] = &["primary", "primary_replica", "cache", "queue", "cable"];
+const OTHER_DATABASE: &str = "Another name";
+const UNREADABLE: &str =
+    "database.yml holds YAML the visual editor can't show. Switch to Code to change it.";
+/// The widths of the columns before Database, which takes the rest of the
+/// row: Connection, Adapter, Host, Username and Max connections.
+const CONNECTION_WIDTH: Pixels = px(150.);
+const ADAPTER_WIDTH: Pixels = px(110.);
+const HOST_WIDTH: Pixels = px(170.);
+const USERNAME_WIDTH: Pixels = px(140.);
+const MAX_CONNECTIONS_WIDTH: Pixels = px(320.);
 
 /// A setting the connection dialog has a field for.
 struct SettingField {
@@ -73,6 +85,14 @@ const SETTING_FIELDS: &[SettingField] = &[
         number: false,
     },
     SettingField {
+        key: "url",
+        title: "URL",
+        description: "A URL with the connection's settings, such as <%= ENV[\"DATABASE_URL\"] %>. What it says wins over the settings here.",
+        placeholder: "<%= ENV[\"DATABASE_URL\"] %>",
+        server: false,
+        number: false,
+    },
+    SettingField {
         key: "host",
         title: "Host",
         description: "The server it connects to.",
@@ -83,7 +103,7 @@ const SETTING_FIELDS: &[SettingField] = &[
     SettingField {
         key: "port",
         title: "Port",
-        description: "The server's port. The adapter's own when empty.",
+        description: "The server's port. Leave empty for the adapter's own.",
         placeholder: "5432",
         server: true,
         number: true,
@@ -254,8 +274,12 @@ pub(crate) fn parse_yaml(text: &str) -> Option<Vec<YamlEntry>> {
             }
             // The next item of a list of mappings, less indented than the
             // keys of the item before it, which belongs to the list's key.
+            // YAML lets a list's dashes sit at its key's own indentation, as
+            // Dependabot writes `updates:`.
             (None, Some(_)) if trimmed.starts_with('-') => {
-                let Some(list) = lines.iter_mut().rev().find(|line| line.indent < indent) else {
+                let Some(list) = lines.iter_mut().rev().find(|line| {
+                    line.indent < indent || (line.indent == indent && line.value.is_empty())
+                }) else {
                     return None;
                 };
                 list.lines.end = offset;
@@ -636,6 +660,122 @@ fn environment_code(text: &str, name: &str, merged: Option<&str>, database: &str
     code
 }
 
+/// The optional columns the table shows.
+#[derive(Clone, Copy)]
+struct ShownColumns {
+    host: bool,
+    username: bool,
+}
+
+/// A database added to an environment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct NewDatabase {
+    name: String,
+    merged: Option<String>,
+    database: String,
+    migrations_paths: String,
+    replica: bool,
+}
+
+impl NewDatabase {
+    /// Its lines, its key at `indent`.
+    fn code(&self, indent: usize) -> String {
+        let key_indent = " ".repeat(indent);
+        let setting_indent = " ".repeat(indent + INDENT);
+        let mut code = format!("{key_indent}{}:\n", self.name);
+        if let Some(merged) = &self.merged {
+            code.push_str(&format!("{setting_indent}<<: *{merged}\n"));
+        }
+        for (key, value) in [
+            ("database", self.database.as_str()),
+            ("migrations_paths", self.migrations_paths.as_str()),
+        ] {
+            if !value.trim().is_empty() {
+                code.push_str(&format!(
+                    "{setting_indent}{key}: {}\n",
+                    yaml_scalar(value, None)
+                ));
+            }
+        }
+        if self.replica {
+            code.push_str(&format!("{setting_indent}replica: true\n"));
+        }
+        code
+    }
+}
+
+/// The edit that adds `database` to the environment `environment`. An
+/// environment with one database gets its settings moved under `primary:`,
+/// as Rails writes an environment with several.
+fn add_database_edit(
+    text: &str,
+    environment: &YamlEntry,
+    database: &NewDatabase,
+) -> Result<(Range<usize>, String), &'static str> {
+    let nested = environment
+        .databases()
+        .map(|(_, entry)| entry)
+        .collect::<Vec<_>>();
+    if nested.iter().any(|entry| entry.key == database.name) {
+        return Err("The environment has that database already. Edit it instead.");
+    }
+    let end = environment.lines.end;
+    let line_break = if end > 0 && text.as_bytes().get(end - 1) != Some(&b'\n') {
+        "\n"
+    } else {
+        ""
+    };
+    if let Some(first) = nested.first() {
+        return Ok((
+            end..end,
+            format!("{line_break}{}", database.code(first.indent)),
+        ));
+    }
+    let Some(first_setting) = environment.children.first() else {
+        return Ok((
+            end..end,
+            format!("{line_break}{}", database.code(environment.indent + INDENT)),
+        ));
+    };
+    if database.name == "primary" {
+        return Err("The environment's settings are its primary database already.");
+    }
+    let child_indent = first_setting.indent;
+    let body_start = entry_header_end(text, environment).min(end);
+    let body = text.get(body_start..end).unwrap_or_default();
+    let mut code = format!("{}primary:\n", " ".repeat(child_indent));
+    for line in body.split_inclusive('\n') {
+        if line.trim().is_empty() {
+            code.push_str(line);
+        } else {
+            code.push_str(&" ".repeat(INDENT));
+            code.push_str(line);
+        }
+    }
+    code.push_str(line_break);
+    code.push_str(&database.code(child_indent));
+    Ok((body_start..end, code))
+}
+
+/// Whether `name` can be an environment's or a database's key: letters,
+/// digits and underscores.
+fn is_key_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_')
+}
+
+/// The environments of `entries` a database can be added to: those that
+/// aren't only settings for others to merge in.
+fn environments(entries: &[YamlEntry]) -> Vec<&YamlEntry> {
+    entries
+        .iter()
+        .filter(|entry| entry.value.is_empty())
+        .filter(|entry| !(entry.anchor.is_some() && entry.merged().is_none()))
+        .collect()
+}
+
 // Opening the editor
 
 pub(crate) struct DatabaseVisualEditor;
@@ -895,6 +1035,7 @@ impl DatabaseEditor {
         &self,
         spec: OptionsSpec,
         insert: InsertHandler,
+        guide: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -905,7 +1046,7 @@ impl DatabaseEditor {
                     options_dialog::open_without_preview(
                         workspace,
                         spec,
-                        DATABASE_GUIDE.to_string(),
+                        guide.to_string(),
                         insert,
                         window,
                         cx,
@@ -919,13 +1060,21 @@ impl DatabaseEditor {
         let Some(connection) = self.selected_connection() else {
             return;
         };
-        let current = |key: &str| {
+        // The connection's own value of `key`, which its field holds.
+        let own = |key: &str| {
             connection
                 .setting(key)
+                .filter(|setting| setting.from.is_none())
                 .map(|setting| display_value(&setting.value))
                 .unwrap_or_default()
         };
-        let adapter = current("adapter");
+        // The value it takes from the settings it merges in, and where from.
+        let inherited = |key: &str| {
+            connection
+                .setting(key)
+                .and_then(|setting| Some((display_value(&setting.value), setting.from.clone()?)))
+        };
+        let adapter = own("adapter");
         let mut adapters = ADAPTERS
             .iter()
             .map(|adapter| adapter.to_string())
@@ -933,8 +1082,18 @@ impl DatabaseEditor {
         // An adapter of its own, such as postgis or one read from ERB, is
         // kept, and the server settings stay shown for it.
         let known_adapter = adapter.is_empty() || ADAPTERS.contains(&adapter.as_str());
+        // With no adapter of its own, the first choice keeps the one it
+        // inherits, if any.
+        let inherited_adapter = inherited("adapter");
+        let no_adapter = match &inherited_adapter {
+            Some((value, from)) => format!("{value}, from {from}"),
+            None => NO_ADAPTER.to_string(),
+        };
+        let inherits_server_adapter = inherited_adapter
+            .as_ref()
+            .is_some_and(|(value, _)| SERVER_ADAPTERS.contains(&value.as_str()));
         if adapter.is_empty() {
-            adapters.insert(0, NO_ADAPTER.to_string());
+            adapters.insert(0, no_adapter.clone());
         } else if !known_adapter {
             adapters.insert(0, adapter.clone());
         }
@@ -946,7 +1105,7 @@ impl DatabaseEditor {
                 adapters,
             )
             .initial(if adapter.is_empty() {
-                NO_ADAPTER.to_string()
+                no_adapter.clone()
             } else {
                 adapter
             }),
@@ -970,18 +1129,47 @@ impl DatabaseEditor {
             {
                 continue;
             }
+            // A value it inherits shows as the placeholder, and stays
+            // inherited while the field is left empty.
+            let (placeholder, description) = match inherited(file_key) {
+                Some((value, from)) => (
+                    SharedString::from(value.clone()),
+                    SharedString::from(format!(
+                        "{} Leave empty to use {value}, from {from}.",
+                        setting_field.description
+                    )),
+                ),
+                None => (
+                    SharedString::from(setting_field.placeholder),
+                    SharedString::from(setting_field.description),
+                ),
+            };
             let mut field = OptionField::text(
                 setting_field.key,
                 setting_field.title,
-                setting_field.description,
-                setting_field.placeholder,
+                description,
+                placeholder,
             )
-            .initial(current(file_key));
+            .initial(own(file_key));
             if setting_field.server && known_adapter {
-                field = field.shown_when("adapter", SERVER_ADAPTERS);
+                let no_adapter = no_adapter.clone();
+                field = field.shown_if("adapter", move |choice| {
+                    SERVER_ADAPTERS.contains(&choice)
+                        || (choice == no_adapter && inherits_server_adapter)
+                });
             }
             fields.push(field);
             keys.push((setting_field.key, file_key));
+        }
+        // A replica is one of several databases of its environment.
+        if connection.nested {
+            fields.push(OptionField::switch(
+                "replica",
+                "Replica",
+                "A read-only copy of another database, which Rails doesn't migrate.",
+                own("replica") == "true",
+            ));
+            keys.push(("replica", "replica"));
         }
         let numbers = SETTING_FIELDS
             .iter()
@@ -991,20 +1179,25 @@ impl DatabaseEditor {
         let spec = OptionsSpec {
             id: "rails-database-connection",
             title: format!("Edit {}", connection.title()).into(),
-            description: "Values it takes from the settings it merges in stay there until changed here. ERB such as <%= ENV[\"DB_HOST\"] %> is kept as written."
-                .into(),
+            description: "ERB such as <%= ENV[\"DB_HOST\"] %> is kept as written.".into(),
             run_label: "Save",
             fields,
             build: Rc::new(move |values| {
                 let mut changes = String::new();
                 for (field_key, file_key) in &keys {
-                    let value = if *field_key == "adapter" {
-                        match values.choice("adapter") {
-                            NO_ADAPTER => "",
+                    let value = match *field_key {
+                        "adapter" => match values.choice("adapter") {
+                            adapter if adapter == no_adapter => "",
                             adapter => adapter,
+                        },
+                        "replica" => {
+                            if values.switch("replica") {
+                                "true"
+                            } else {
+                                ""
+                            }
                         }
-                    } else {
-                        values.text(field_key).trim()
+                        _ => values.text(field_key).trim(),
                     };
                     let is_number = value.is_empty()
                         || value.starts_with("<%")
@@ -1030,15 +1223,12 @@ impl DatabaseEditor {
             let entry = entry_at(&entries, &path)?;
             Some(settings_edits(text, &entries, entry, &changes))
         });
-        self.open_dialog(spec, insert, window, cx);
+        self.open_dialog(spec, insert, DATABASE_GUIDE, window, cx);
     }
 
     fn add_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entries) = &self.entries else {
-            self.show_error(
-                "database.yml holds YAML the editor can't show. Change it in the code.",
-                cx,
-            );
+            self.show_error(UNREADABLE, cx);
             return;
         };
         let names = entries
@@ -1075,15 +1265,14 @@ impl DatabaseEditor {
             ],
             build: Rc::new(move |values| {
                 let name = values.text("name").trim();
-                if name.is_empty()
-                    || !name
-                        .chars()
-                        .all(|character| character.is_alphanumeric() || character == '_')
-                {
-                    return Err("Name the environment with letters, digits and underscores.");
+                if name.is_empty() {
+                    return Err("Enter the name.");
+                }
+                if !is_key_name(name) {
+                    return Err("Name takes letters, digits and underscores, such as staging.");
                 }
                 if names.iter().any(|existing| existing == name) {
-                    return Err("There is an environment with that name already.");
+                    return Err("The file has that environment already. Edit it instead.");
                 }
                 Ok(DialogCommand::Insert(format!(
                     "{name}\n{}\n{}",
@@ -1102,7 +1291,203 @@ impl DatabaseEditor {
                 environment_code(text, name, merged, database),
             )])
         });
-        self.open_dialog(spec, insert, window, cx);
+        self.open_dialog(spec, insert, DATABASE_GUIDE, window, cx);
+    }
+
+    fn add_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entries) = &self.entries else {
+            self.show_error(UNREADABLE, cx);
+            return;
+        };
+        // Each environment, with the databases it has when it has several.
+        let existing = environments(entries)
+            .into_iter()
+            .map(|entry| {
+                let databases = entry
+                    .databases()
+                    .map(|(_, database)| database.key.clone())
+                    .collect::<Vec<_>>();
+                (entry.key.clone(), databases)
+            })
+            .collect::<Vec<_>>();
+        let environments = existing
+            .iter()
+            .map(|(environment, _)| environment.clone())
+            .collect::<Vec<_>>();
+        if environments.is_empty() {
+            self.show_error("Add an environment first, with Add Environment.", cx);
+            return;
+        }
+        let selected_environment = self
+            .selected_connection()
+            .map(|connection| connection.environment)
+            .filter(|environment| environments.contains(environment))
+            .or_else(|| {
+                environments
+                    .iter()
+                    .find(|environment| *environment == "production")
+                    .cloned()
+            })
+            .or_else(|| environments.first().cloned())
+            .unwrap_or_default();
+        let mut merge_choices = Vec::new();
+        anchors(entries, &mut merge_choices);
+        let default_merge = merge_choices.first().cloned();
+        merge_choices.push(NO_MERGE.to_string());
+        let mut merge_field = OptionField::choice(
+            "merge",
+            "Inherits",
+            "The shared settings it starts from, such as the adapter.",
+            merge_choices,
+        );
+        if let Some(default_merge) = default_merge {
+            merge_field = merge_field.initial(default_merge);
+        }
+        let mut names = DATABASE_NAMES
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>();
+        names.push(OTHER_DATABASE.to_string());
+        let spec = OptionsSpec {
+            id: "rails-database-add-database",
+            title: "Add Database".into(),
+            description: "Adds a database to an environment, such as the cache or queue database Rails 8 uses in production.".into(),
+            run_label: "Add",
+            fields: vec![
+                OptionField::choice(
+                    "environment",
+                    "Environment",
+                    "The environment that uses it.",
+                    environments,
+                )
+                .initial(selected_environment),
+                OptionField::choice(
+                    "name",
+                    "Database",
+                    "What it's for. A primary_replica is a read-only copy of the primary database.",
+                    names,
+                )
+                .initial("cache"),
+                OptionField::text(
+                    "other_name",
+                    "Name",
+                    "The name the app connects to it by, such as analytics.",
+                    "analytics",
+                )
+                .shown_when("name", &[OTHER_DATABASE]),
+                OptionField::switch(
+                    "replica",
+                    "Replica",
+                    "A read-only copy of another database, which Rails doesn't migrate.",
+                    false,
+                )
+                .shown_when("name", &[OTHER_DATABASE]),
+                merge_field,
+                OptionField::text(
+                    "database",
+                    "Database name",
+                    "The database's name, or its file for SQLite.",
+                    "storage/production_cache.sqlite3",
+                ),
+                OptionField::text(
+                    "migrations_paths",
+                    "Migrations path",
+                    "Where its migrations are. Leave empty for db/<name>_migrate.",
+                    "db/cache_migrate",
+                )
+                .shown_if("name", |name| !matches!(name, "primary" | "primary_replica")),
+            ],
+            build: Rc::new(move |values| {
+                let name = match values.choice("name") {
+                    OTHER_DATABASE => values.text("other_name"),
+                    name => name,
+                };
+                if name.is_empty() {
+                    return Err("Enter the name.");
+                }
+                if !is_key_name(name) {
+                    return Err("Name takes letters, digits and underscores, such as analytics.");
+                }
+                let environment = values.choice("environment");
+                if let Some((_, databases)) = existing
+                    .iter()
+                    .find(|(existing_environment, _)| existing_environment == environment)
+                {
+                    if databases.iter().any(|database| database == name) {
+                        return Err("The environment has that database already. Edit it instead.");
+                    }
+                    if databases.is_empty() && name == "primary" {
+                        return Err("The environment's settings are its primary database already.");
+                    }
+                }
+                if values.text("database").is_empty() {
+                    return Err("Enter the database name.");
+                }
+                let replica = name == "primary_replica" || values.switch("replica");
+                let migrations_paths = match values.text("migrations_paths") {
+                    "" if name != "primary" && !replica => format!("db/{name}_migrate"),
+                    path => path.to_string(),
+                };
+                Ok(DialogCommand::Insert(
+                    [
+                        values.choice("environment"),
+                        name,
+                        values.choice("merge"),
+                        values.text("database"),
+                        &migrations_paths,
+                        if replica { "true" } else { "" },
+                    ]
+                    .join("\n"),
+                ))
+            }),
+        };
+        let version = self.buffer.read(cx).version();
+        let this = cx.weak_entity();
+        let insert: InsertHandler = Rc::new(move |built, _, cx| {
+            this.update(cx, |this, cx| {
+                if this.buffer.read(cx).version() != version {
+                    this.show_error(
+                        "database.yml changed while the dialog was open. Try again.",
+                        cx,
+                    );
+                    return;
+                }
+                let text = this.buffer.read(cx).text();
+                let parts = built.split('\n').collect::<Vec<_>>();
+                let [
+                    environment,
+                    name,
+                    merged,
+                    database,
+                    migrations_paths,
+                    replica,
+                ] = parts[..]
+                else {
+                    return;
+                };
+                let Some(entries) = parse_yaml(&text) else {
+                    return;
+                };
+                let Some(entry) = entries.iter().find(|entry| entry.key == environment) else {
+                    return;
+                };
+                let new_database = NewDatabase {
+                    name: name.to_string(),
+                    merged: (merged != NO_MERGE).then(|| merged.to_string()),
+                    database: database.to_string(),
+                    migrations_paths: migrations_paths.to_string(),
+                    replica: replica == "true",
+                };
+                match add_database_edit(&text, entry, &new_database) {
+                    Ok(edit) => this.buffer.update(cx, |buffer, cx| {
+                        buffer.edit([edit], None, cx);
+                    }),
+                    Err(error) => this.show_error(error, cx),
+                }
+            })
+            .log_err();
+        });
+        self.open_dialog(spec, insert, MULTIPLE_DATABASES_GUIDE, window, cx);
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
@@ -1154,6 +1539,7 @@ impl DatabaseEditor {
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             menu.context(focus_handle)
                 .action("Edit…", EditConnection.boxed_clone())
+                .action("Add Database…", AddDatabase.boxed_clone())
                 .separator()
                 .action("Show in Code", ShowConnectionInCode.boxed_clone())
                 .separator()
@@ -1185,6 +1571,14 @@ impl DatabaseEditor {
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
             .child(
+                Button::new("add-database", "Add Database")
+                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                    .tooltip(Tooltip::text(
+                        "Adds a database to an environment, such as a cache or queue database.",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.add_database(window, cx))),
+            )
+            .child(
                 Button::new("add-environment", "Add Environment")
                     .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
                     .tooltip(Tooltip::text("Adds an environment, such as staging."))
@@ -1193,34 +1587,49 @@ impl DatabaseEditor {
     }
 
     /// A row of the columns: all but Database at fixed widths, and Database
-    /// as wide as what's left.
-    fn columns(cells: [AnyElement; COLUMN_COUNT]) -> Div {
+    /// as wide as what's left. Host and Username show only when some
+    /// connection sets them, as SQLite ones don't.
+    fn columns(
+        columns: ShownColumns,
+        [name, adapter, host, username, max_connections, database]: [AnyElement; 6],
+    ) -> Div {
+        let cell = |cell: AnyElement, width: Option<Pixels>| {
+            let wrapper = div().min_w_0().overflow_x_hidden().px_2().child(cell);
+            match width {
+                Some(width) => wrapper.w(width).flex_none(),
+                None => wrapper.flex_1(),
+            }
+        };
         h_flex()
             .w_full()
-            .children(cells.into_iter().enumerate().map(|(column, cell)| {
-                let wrapper = div().min_w_0().overflow_x_hidden().px_2().child(cell);
-                match COLUMN_WIDTHS.get(column) {
-                    Some(width) => wrapper.w(*width).flex_none(),
-                    None => wrapper.flex_1(),
-                }
-            }))
+            .child(cell(name, Some(CONNECTION_WIDTH)))
+            .child(cell(adapter, Some(ADAPTER_WIDTH)))
+            .when(columns.host, |row| row.child(cell(host, Some(HOST_WIDTH))))
+            .when(columns.username, |row| {
+                row.child(cell(username, Some(USERNAME_WIDTH)))
+            })
+            .child(cell(max_connections, Some(MAX_CONNECTIONS_WIDTH)))
+            .child(cell(database, None))
     }
 
-    fn render_header(&self) -> AnyElement {
+    fn render_header(&self, columns: ShownColumns) -> AnyElement {
         let heading = |text: &'static str| {
             Label::new(text)
                 .size(LabelSize::Small)
                 .color(Color::Muted)
                 .into_any_element()
         };
-        Self::columns([
-            heading("Connection"),
-            heading("Adapter"),
-            heading("Host"),
-            heading("Username"),
-            heading("Max connections"),
-            heading("Database"),
-        ])
+        Self::columns(
+            columns,
+            [
+                heading("Connection"),
+                heading("Adapter"),
+                heading("Host"),
+                heading("Username"),
+                heading("Max connections"),
+                heading("Database"),
+            ],
+        )
         .py_0p5()
         .into_any_element()
     }
@@ -1244,7 +1653,12 @@ impl DatabaseEditor {
             .into_any_element()
     }
 
-    fn render_connection(&self, connection: &Connection, cx: &mut Context<Self>) -> AnyElement {
+    fn render_connection(
+        &self,
+        connection: &Connection,
+        columns: ShownColumns,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.theme().colors().clone();
         let selected = self.selected.as_ref() == Some(&connection.path);
         // A value it takes from the settings it merges in shows muted.
@@ -1271,14 +1685,24 @@ impl DatabaseEditor {
             .truncate()
             .into_any_element();
         let path = connection.path.clone();
-        Self::columns([
-            name,
-            cell("adapter", cx),
-            cell("host", cx),
-            cell("username", cx),
-            cell(connection.max_connections_key(), cx),
-            cell("database", cx),
-        ])
+        // A connection given by a URL shows it in place of its database.
+        let database =
+            if connection.setting("database").is_none() && connection.setting("url").is_some() {
+                cell("url", cx)
+            } else {
+                cell("database", cx)
+            };
+        Self::columns(
+            columns,
+            [
+                name,
+                cell("adapter", cx),
+                cell("host", cx),
+                cell("username", cx),
+                cell(connection.max_connections_key(), cx),
+                database,
+            ],
+        )
         .id(SharedString::from(format!(
             "connection-{:?}",
             connection.path
@@ -1365,11 +1789,16 @@ impl Render for DatabaseEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors().clone();
         let connections = self.connections();
+        let columns = ShownColumns {
+            host: connections
+                .iter()
+                .any(|connection| connection.setting("host").is_some()),
+            username: connections
+                .iter()
+                .any(|connection| connection.setting("username").is_some()),
+        };
         let message: Option<SharedString> = match &self.entries {
-            None => Some(
-                "database.yml holds YAML the visual editor can't show. Switch to Code to change it."
-                    .into(),
-            ),
+            None => Some(UNREADABLE.into()),
             Some(_) if connections.is_empty() => {
                 Some("No environments yet. Use Add Environment to add one.".into())
             }
@@ -1387,7 +1816,7 @@ impl Render for DatabaseEditor {
                     rows.push(self.render_environment(entry));
                 }
             }
-            rows.push(self.render_connection(connection, cx));
+            rows.push(self.render_connection(connection, columns, cx));
         }
         v_flex()
             .size_full()
@@ -1407,9 +1836,22 @@ impl Render for DatabaseEditor {
             .on_action(
                 cx.listener(|this, _: &EditConnection, window, cx| this.edit_selected(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &AddDatabase, window, cx| this.add_database(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &DeleteConnection, _, cx| this.delete_selected(cx)))
             .on_action(cx.listener(|this, _: &ShowConnectionInCode, window, cx| {
                 this.show_in_code(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| {
+                    buffer.undo(cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| {
+                    buffer.redo(cx);
+                });
             }))
             .child(self.render_toolbar(cx))
             .when(!connections.is_empty(), |this| {
@@ -1417,7 +1859,7 @@ impl Render for DatabaseEditor {
                     div()
                         .border_b_1()
                         .border_color(colors.border_variant)
-                        .child(self.render_header()),
+                        .child(self.render_header(columns)),
                 )
             })
             // The scrollbar goes on a wrapper rather than on the list: on the
@@ -1490,6 +1932,66 @@ production:
 
     fn entries() -> Vec<YamlEntry> {
         parse_yaml(RAILS_DATABASE).expect("the file parses")
+    }
+
+    #[test]
+    fn test_add_database() {
+        let entries = entries();
+        let queue = NewDatabase {
+            name: "queue".to_string(),
+            merged: Some("default".to_string()),
+            database: "storage/production_queue.sqlite3".to_string(),
+            migrations_paths: "db/queue_migrate".to_string(),
+            replica: false,
+        };
+        let edited = apply(
+            RAILS_DATABASE,
+            vec![add_database_edit(RAILS_DATABASE, &entries[3], &queue).expect("adds")],
+        );
+        assert!(edited.ends_with(
+            "    migrations_paths: db/cache_migrate\n  queue:\n    <<: *default\n    database: storage/production_queue.sqlite3\n    migrations_paths: db/queue_migrate\n"
+        ));
+        assert!(
+            add_database_edit(
+                RAILS_DATABASE,
+                &entries[3],
+                &NewDatabase {
+                    name: "cache".to_string(),
+                    ..queue
+                }
+            )
+            .is_err()
+        );
+
+        // An environment with one database gets its settings moved under
+        // primary.
+        let replica = NewDatabase {
+            name: "primary_replica".to_string(),
+            merged: Some("default".to_string()),
+            database: "storage/development.sqlite3".to_string(),
+            migrations_paths: String::new(),
+            replica: true,
+        };
+        let edited = apply(
+            RAILS_DATABASE,
+            vec![add_database_edit(RAILS_DATABASE, &entries[1], &replica).expect("adds")],
+        );
+        assert!(edited.contains(
+            "development:\n  primary:\n    <<: *default\n    database: storage/development.sqlite3\n  primary_replica:\n    <<: *default\n    database: storage/development.sqlite3\n    replica: true\n\n# Warning"
+        ));
+        let edited_entries = parse_yaml(&edited).expect("the file parses");
+        assert_eq!(
+            edited_entries[1]
+                .databases()
+                .map(|(_, database)| database.key.as_str())
+                .collect::<Vec<_>>(),
+            ["primary", "primary_replica"]
+        );
+        assert!(
+            environments(&entries)
+                .iter()
+                .all(|entry| entry.key != "default")
+        );
     }
 
     #[test]

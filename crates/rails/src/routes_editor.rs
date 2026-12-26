@@ -23,6 +23,9 @@ actions!(
     [
         /// Opens the dialog that edits the selected route.
         EditRoute,
+        /// Opens the dialog that adds a route inside the selected one, or
+        /// after it.
+        AddRoute,
         /// Moves the selected route above the one before it.
         MoveRouteUp,
         /// Moves the selected route below the one after it.
@@ -36,7 +39,7 @@ actions!(
 use language::{Buffer, BufferEvent, HighlightedText, Point};
 use lsp::LanguageServer;
 use project::{Project, lsp_store::OpenLspBufferHandle};
-use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, Tooltip, WithScrollbar as _, prelude::*};
 use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
 use workspace::{
@@ -45,7 +48,7 @@ use workspace::{
 };
 
 use crate::{
-    declarations::{self, Declaration},
+    declarations,
     options_dialog::{self, DialogCommand, InsertHandler, OptionField, OptionValues, OptionsSpec},
     project_facts::Source,
     validation_dialog::ruby_string,
@@ -1101,6 +1104,25 @@ fn entry_urls(entry: &RouteEntry, scope: &UrlScope, text: &str) -> (EntryUrls, U
     (result, inner)
 }
 
+/// Why a resource answers no URLs, which Rails allows without a warning.
+fn no_urls_reason(entry: &RouteEntry, text: &str) -> Option<&'static str> {
+    match entry.keyword.as_str() {
+        "resource"
+            if option_names(entry, "only", text)
+                .is_some_and(|only| only.iter().any(|action| action == "index")) =>
+        {
+            Some(
+                "It answers no URLs: a singular resource has no index action. \
+                 Use resources for one with an index.",
+            )
+        }
+        "resource" | "resources" => {
+            Some("It answers no URLs: its only: and except: leave out every action.")
+        }
+        _ => None,
+    }
+}
+
 // Structural edits
 
 /// The bytes an entry takes as whole lines: from the comments right above it
@@ -1830,6 +1852,10 @@ const NOT_SET: &str = "Not set";
 
 const ROUTING_GUIDE: &str = "https://guides.rubyonrails.org/routing.html";
 
+/// The key of the Add Route dialog's choice of kind, which no route field
+/// uses.
+const ROUTE_KIND: &str = "route_kind";
+
 const BRANCH_ERROR: &str =
     "An `else` or `elsif` belongs to its `if`. Move or delete the `if` instead.";
 
@@ -1873,12 +1899,43 @@ fn editable_properties(entry: &RouteEntry, text: &str) -> Vec<Property> {
         .collect()
 }
 
+/// The title of the field of the property `name`, as the dialogs that add
+/// routes title it.
+fn property_title(name: &'static str) -> &'static str {
+    match name {
+        "method" => "Verb",
+        "names" => "Resources",
+        "name" => "Name",
+        "path" => "Path",
+        "to" => "To",
+        "app" => "App",
+        "at" => "At",
+        "only" => "Only",
+        "except" => "Except",
+        "controller" => "Controller",
+        "action" => "Action",
+        "as" => "Helper name",
+        "module" => "Module",
+        "param" => "Parameter",
+        "shallow" => "Shallow",
+        "concerns" => "Concerns",
+        "on" => "On",
+        "via" => "Via",
+        "constraints" => "Constraints",
+        "defaults" => "Defaults",
+        "shallow_path" => "Shallow path",
+        "shallow_prefix" => "Shallow prefix",
+        _ => name,
+    }
+}
+
 fn edit_field(property: &Property) -> OptionField {
     let name = property.name;
     let description = property_description(name);
+    let title = property_title(name);
     match property.kind {
         PropertyKind::Boolean => {
-            OptionField::switch(name, name, description, property.display == "true")
+            OptionField::switch(name, title, description, property.display == "true")
         }
         PropertyKind::Choice(choices) => {
             let mut items = Vec::new();
@@ -1894,13 +1951,13 @@ fn edit_field(property: &Property) -> OptionField {
             } else {
                 property.display.clone()
             };
-            OptionField::choice(name, name, description, items).initial(initial)
+            OptionField::choice(name, title, description, items).initial(initial)
         }
         PropertyKind::Picks(choices) => {
-            OptionField::picks(name, name, description, Source::Fixed(choices), NOT_SET)
+            OptionField::picks(name, title, description, Source::Fixed(choices), NOT_SET)
                 .initial(names(&property.display).join(" "))
         }
-        _ => OptionField::text(name, name, description, "").initial(property.display.clone()),
+        _ => OptionField::text(name, title, description, "").initial(property.display.clone()),
     }
 }
 
@@ -2002,6 +2059,73 @@ fn edit_spec(entry: &RouteEntry, text: &str) -> Option<OptionsSpec> {
             )))
         }),
     })
+}
+
+/// The Add Route dialog: the kind of route, then the fields Insert Code
+/// asks for that kind, which change with it.
+fn add_route_spec() -> OptionsSpec {
+    let kinds = declarations::route_declarations().collect::<Vec<_>>();
+    let mut fields = vec![OptionField::choice(
+        ROUTE_KIND,
+        "Kind",
+        "The kind of route, such as resources for a model's pages or get for one URL.",
+        kinds.iter().map(|(name, _)| name.to_string()).collect(),
+    )];
+    for (name, declaration) in &kinds {
+        let name = *name;
+        fields.extend(
+            declaration
+                .fields()
+                .into_iter()
+                .map(|field| field.shown_within(ROUTE_KIND, move |kind| kind == name)),
+        );
+    }
+    OptionsSpec {
+        id: "rails-add-route",
+        title: "Add Route".into(),
+        description: "Adds a route inside the selected one when it has a block, after it otherwise, or at the end of the routes."
+            .into(),
+        run_label: "Add",
+        fields,
+        build: Rc::new(move |values| {
+            let kind = values.choice(ROUTE_KIND);
+            let (_, declaration) = kinds
+                .iter()
+                .find(|(name, _)| *name == kind)
+                .ok_or("Pick the kind.")?;
+            declaration.code(values).map(DialogCommand::Insert)
+        }),
+    }
+}
+
+/// The edit that writes `code` before the `end` that closes the routes, for
+/// when Ruby LSP can't say where the routes are: the last line that is only
+/// `end`, unindented, as `Rails.application.routes.draw do` closes.
+fn fallback_insertion(text: &str, code: &str) -> Insertion {
+    let mut offset = 0;
+    let mut last_end = None;
+    for line in text.split_inclusive('\n') {
+        if line.trim_end() == "end" {
+            last_end = Some(offset);
+        }
+        offset += line.len();
+    }
+    match last_end {
+        Some(at) => Insertion {
+            range: at..at,
+            text: format!("{}\n", indent_code(code, INDENT)),
+            statement_start: at + INDENT.len(),
+        },
+        None => {
+            let end = text.trim_end().len();
+            let before = if end == 0 { "" } else { "\n" };
+            Insertion {
+                range: end..end,
+                text: format!("{before}{}", code.trim_end_matches('\n')),
+                statement_start: end + before.len(),
+            }
+        }
+    }
 }
 
 // The view
@@ -2178,8 +2302,10 @@ impl RoutesEditor {
                     let waiting = this.update(cx, |this, cx| {
                         this.status = if given_up {
                             Status::Failed(
-                                "Ruby LSP isn't running for this file. Check that the ruby-lsp \
-                                 gem is installed and that Ruby LSP is enabled for Ruby."
+                                "Ruby LSP isn't running for this file, and the routes are read \
+                                 through it. Install the ruby-lsp gem with gem install ruby-lsp, \
+                                 check that Ruby LSP is enabled for Ruby in the settings, then \
+                                 use Try Again. Add Route still adds routes at the end."
                                     .into(),
                             )
                         } else {
@@ -2299,24 +2425,28 @@ impl RoutesEditor {
         }
     }
 
+    /// Writes `code` where `target` says, or, with `target` `None` because
+    /// Ruby LSP can't read the routes, at the end of the routes.
     fn insert_code(
         &mut self,
         version: &clock::Global,
-        target: &InsertTarget,
+        target: Option<&InsertTarget>,
         code: &str,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .current_routes(cx)
-            .filter(|_| self.buffer.read(cx).version() == *version);
-        let Some((text, routes)) = current else {
+        if self.buffer.read(cx).version() != *version {
             self.show_error(
                 "The routes changed while the dialog was open. Add the route again.".to_string(),
                 cx,
             );
             return;
+        }
+        let text = self.buffer.read(cx).text();
+        let insertion = match (target, self.current_routes(cx)) {
+            (Some(target), Some((_, routes))) => insert_edit(&text, routes, target, code),
+            _ => Ok(fallback_insertion(&text, code)),
         };
-        match insert_edit(&text, routes, target, code) {
+        match insertion {
             Ok(insertion) => {
                 self.added_at = Some(insertion.statement_start);
                 self.apply_edit(insertion.range, insertion.text, cx);
@@ -2325,17 +2455,16 @@ impl RoutesEditor {
         }
     }
 
-    /// Opens the Insert Code dialog of `declaration`, whose route goes where
-    /// the selection says.
-    fn add_route(
-        &mut self,
-        declaration: &'static Declaration,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Opens the Add Route dialog, whose route goes where the selection says,
+    /// or at the end of the routes while Ruby LSP can't read them.
+    fn add_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Where it goes is read from the routes as they are now, and only
         // holds while the file stays as it is.
-        if self.current_routes(cx).is_none() {
+        let target = self
+            .current_routes(cx)
+            .is_some()
+            .then(|| self.target_for(self.selected.as_deref()));
+        if target.is_none() && matches!(self.status, Status::Loading) {
             self.show_error(
                 "The routes are still being read. Try again in a moment.".to_string(),
                 cx,
@@ -2343,21 +2472,26 @@ impl RoutesEditor {
             return;
         }
         let version = self.buffer.read(cx).version();
-        let target = self.target_for(self.selected.as_deref());
         let this = cx.weak_entity();
         let insert: InsertHandler = Rc::new(move |code, _, cx| {
             this.update(cx, |this, cx| {
-                this.insert_code(&version, &target, &code, cx)
+                this.insert_code(&version, target.as_ref(), &code, cx)
             })
             .log_err();
         });
         let workspace = self.workspace.clone();
-        // A dialog with nothing to ask inserts right away, which updates this
-        // view, so it opens once this update is over.
+        let spec = add_route_spec();
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| {
-                    declaration.open_with(workspace, insert, window, cx)
+                    options_dialog::open_insert_with(
+                        workspace,
+                        spec,
+                        ROUTING_GUIDE.to_string(),
+                        insert,
+                        window,
+                        cx,
+                    )
                 })
                 .log_err();
         });
@@ -2601,25 +2735,6 @@ impl RoutesEditor {
                 .is_some_and(|index| movable(index))
     }
 
-    fn render_add_route(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.weak_entity();
-        PopoverMenu::new("add-route-menu")
-            .menu(move |window, cx| {
-                let this = this.clone();
-                Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    route_declaration_entries(menu, &this)
-                }))
-            })
-            .trigger(
-                Button::new("add-route", "Add Route")
-                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
-                    .tooltip(Tooltip::text(
-                        "Adds a route inside the selected one, or after it.",
-                    )),
-            )
-            .anchor(gpui::Anchor::TopRight)
-    }
-
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .gap_2()
@@ -2628,7 +2743,35 @@ impl RoutesEditor {
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
             .child(div().flex_1().min_w_0().child(self.search.clone()))
-            .child(self.render_add_route(cx))
+            .child(
+                Button::new("add-route", "Add Route")
+                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                    .tooltip(Tooltip::text(
+                        "Adds a route, such as resources :posts, inside the selected one or after it.",
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| this.add_route(window, cx))),
+            )
+    }
+
+    /// What the list offers while Ruby LSP can't read the routes: the code,
+    /// and another try.
+    fn render_failure_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .px_2()
+            .child(
+                Button::new("routes-show-code", "Show in Code")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_in_code(window, cx))),
+            )
+            .child(
+                Button::new("routes-try-again", "Try Again").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.status = Status::Loading;
+                        this.refresh(false, cx);
+                        cx.notify();
+                    },
+                )),
+            )
     }
 
     /// Selects the route at `path` and opens its menu at `position`.
@@ -2647,14 +2790,11 @@ impl RoutesEditor {
             .zip(self.routes.as_ref())
             .and_then(|(path, (_, routes))| entry_at(&routes.entries, path))
             .is_some_and(RouteEntry::is_branch);
-        let this = cx.weak_entity();
         let focus_handle = self.focus_handle.clone();
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             menu.context(focus_handle)
                 .action_disabled_when(is_branch, "Edit…", EditRoute.boxed_clone())
-                .submenu("Add Route", move |menu, _, _| {
-                    route_declaration_entries(menu, &this)
-                })
+                .action("Add Route…", AddRoute.boxed_clone())
                 .separator()
                 .action_disabled_when(!can_move_up, "Move Up", MoveRouteUp.boxed_clone())
                 .action_disabled_when(!can_move_down, "Move Down", MoveRouteDown.boxed_clone())
@@ -2717,8 +2857,14 @@ impl RoutesEditor {
             .when(!selected, |row| {
                 row.hover(|style| style.bg(colors.ghost_element_hover))
             })
+            // A route dropped on another goes inside it or right after it,
+            // which the accent line under it shows.
+            .border_b_2()
+            .border_color(gpui::transparent_black())
             .drag_over::<DraggedRoute>(|style, _, _, cx| {
-                style.bg(cx.theme().colors().drop_target_background)
+                style
+                    .bg(cx.theme().colors().drop_target_background)
+                    .border_color(cx.theme().colors().text_accent)
             })
             .on_mouse_down(
                 MouseButton::Right,
@@ -2783,9 +2929,26 @@ impl RoutesEditor {
     /// The URLs the selected route answers, in the columns of Rails' routes
     /// page.
     fn render_urls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let urls = self.urls_of(self.selected.as_deref()?)?;
+        let path = self.selected.as_deref()?;
+        let urls = self.urls_of(path)?;
         if urls.urls.is_empty() {
-            return None;
+            let entry = entry_at(&self.routes.as_ref()?.1.entries, path)?;
+            let reason = no_urls_reason(entry, &self.buffer.read(cx).text())?;
+            return Some(
+                h_flex()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border)
+                    .bg(cx.theme().colors().panel_background)
+                    .child(
+                        Label::new(reason)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            );
         }
         let colors = cx.theme().colors();
         let (border, border_variant, background) = (
@@ -2930,6 +3093,7 @@ impl Render for RoutesEditor {
             }
             _ => None,
         };
+        let failed = matches!(self.status, Status::Failed(_));
         let rows = rows
             .into_iter()
             .map(|(path, depth, entry)| self.render_row(path, depth, &entry, cx))
@@ -2952,31 +3116,67 @@ impl Render for RoutesEditor {
             .on_action(
                 cx.listener(|this, _: &EditRoute, window, cx| this.edit_selected(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &AddRoute, window, cx| this.add_route(window, cx)))
             .on_action(cx.listener(|this, _: &MoveRouteUp, _, cx| this.move_selected(-1, cx)))
             .on_action(cx.listener(|this, _: &MoveRouteDown, _, cx| this.move_selected(1, cx)))
             .on_action(cx.listener(|this, _: &DeleteRoute, _, cx| this.delete_selected(cx)))
             .on_action(
                 cx.listener(|this, _: &ShowRouteInCode, window, cx| this.show_in_code(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| {
+                    buffer.undo(cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| {
+                    buffer.redo(cx);
+                });
+            }))
+            .on_action(
+                cx.listener(|this, _: &zed_actions::search::FocusSearch, window, cx| {
+                    window.focus(&this.search.focus_handle(cx), cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &editor::actions::Cancel, window, cx| {
+                    if this.search.focus_handle(cx).contains_focused(window, cx) {
+                        this.search
+                            .update(cx, |search, cx| search.set_text("", window, cx));
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .child(self.render_toolbar(cx))
+            // The scrollbar goes on a wrapper rather than on the list: on the
+            // list it would scroll with the rows and count toward their height.
             .child(
-                v_flex()
-                    .id("structure")
+                div()
                     .flex_1()
                     .min_h_0()
-                    .py_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
-                    .children(rows)
-                    .when_some(message, |list, message| {
-                        list.child(
-                            div().p_2().child(
-                                Label::new(message)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                        )
-                    }),
+                    .child(
+                        v_flex()
+                            .id("structure")
+                            .size_full()
+                            .py_1()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .children(rows)
+                            .when_some(message, |list, message| {
+                                list.child(
+                                    div().p_2().child(
+                                        Label::new(message)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    ),
+                                )
+                            })
+                            .when(failed, |list| list.child(self.render_failure_actions(cx))),
+                    )
+                    .vertical_scrollbar_for(&self.scroll_handle, window, cx),
             )
             .children(self.render_urls(cx))
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
@@ -2989,22 +3189,6 @@ impl Render for RoutesEditor {
                 .with_priority(1)
             }))
     }
-}
-
-/// An entry for each kind of route Insert Code writes, which opens its
-/// dialog for a route added where the selection says.
-fn route_declaration_entries(
-    mut menu: ContextMenu,
-    this: &WeakEntity<RoutesEditor>,
-) -> ContextMenu {
-    for (name, declaration) in declarations::route_declarations() {
-        let this = this.clone();
-        menu = menu.entry(name, None, move |window, cx| {
-            this.update(cx, |this, cx| this.add_route(declaration, window, cx))
-                .log_err();
-        });
-    }
-    menu
 }
 
 #[cfg(test)]
@@ -3445,6 +3629,26 @@ end
         assert_eq!(line(&text, 3), "    namespace :admin do");
         assert_eq!(line(&text, 4), "    end");
         assert_eq!(line(&text, 5), "  end");
+
+        // Without Ruby LSP, a route goes before the `end` of the routes.
+        let insertion = fallback_insertion(TEXT, "namespace :api do\nend");
+        let text = apply(TEXT, vec![(insertion.range, insertion.text)]);
+        assert_eq!(line(&text, 6), "  namespace :api do");
+        assert_eq!(line(&text, 7), "  end");
+        assert_eq!(line(&text, 8), "end");
+        assert!(text[insertion.statement_start..].starts_with("namespace :api"));
+    }
+
+    #[test]
+    fn test_add_route_dialog() {
+        let spec = add_route_spec();
+        let kinds = declarations::route_declarations().count();
+        assert!(kinds > 1);
+        assert!(spec.fields.len() > kinds);
+        assert_eq!(spec.title.as_ref(), "Add Route");
+        assert_eq!(spec.run_label, "Add");
+        assert_eq!(property_title("as"), "Helper name");
+        assert_eq!(property_title("method"), "Verb");
     }
 
     #[test]
