@@ -274,8 +274,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Run Project", zed_actions::rails::Server),
                 MenuItem::action("Run Tests", zed_actions::rails::RunAllTests),
-                MenuItem::action("Run Test File", zed_actions::rails::RunTestFile),
-                MenuItem::action("Run Test at Cursor", zed_actions::rails::RunTestAtCursor),
                 MenuItem::separator(),
                 MenuItem::action("Generate…", zed_actions::rails::Generate),
                 MenuItem::action("Migrate", zed_actions::rails::DatabaseMigrate),
@@ -315,8 +313,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     MenuItem::submenu(Menu::new("Test").items([
                         MenuItem::action("Run Tests", zed_actions::rails::RunAllTests),
                         MenuItem::action("Run Tests…", zed_actions::rails::TestWithOptions),
-                        MenuItem::action("Run Test File", zed_actions::rails::RunTestFile),
-                        MenuItem::action("Run Test at Cursor", zed_actions::rails::RunTestAtCursor),
                         MenuItem::separator(),
                         MenuItem::action(
                             "Run Tests (Including System)",

@@ -107,10 +107,6 @@ pub(crate) enum TestScope {
     System,
     /// Every test, the system tests too.
     AllWithSystem,
-    /// One file, by its path in the project.
-    File(String),
-    /// The test at a line of a file, counted from 1.
-    Line(String, u32),
 }
 
 /// The program and arguments that run `scope` with `framework`.
@@ -131,8 +127,6 @@ pub(crate) fn test_command(
                 TestScope::All => owned(&["test"]),
                 TestScope::System => owned(&["test:system"]),
                 TestScope::AllWithSystem => owned(&["test:all"]),
-                TestScope::File(path) => vec!["test".to_string(), path.clone()],
-                TestScope::Line(path, line) => vec!["test".to_string(), format!("{path}:{line}")],
             },
         ),
         TestFramework::Rspec => {
@@ -141,8 +135,6 @@ pub(crate) fn test_command(
                 // RSpec runs the system specs with the others.
                 TestScope::All | TestScope::AllWithSystem => {}
                 TestScope::System => arguments.push("spec/system".to_string()),
-                TestScope::File(path) => arguments.push(path.clone()),
-                TestScope::Line(path, line) => arguments.push(format!("{path}:{line}")),
             }
             ("bundle", arguments)
         }
@@ -157,45 +149,6 @@ pub(crate) fn run_all_tests(
     cx: &mut Context<Workspace>,
 ) {
     run_tests(workspace, TestScope::All, window, cx);
-}
-
-/// Runs the test file open in the active editor, or the test at its cursor
-/// when `at_cursor`.
-pub(crate) fn run_active_test(
-    workspace: &mut Workspace,
-    at_cursor: bool,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let Some(editor) = workspace.active_item_as::<editor::Editor>(cx) else {
-        workspace.show_error("Open a test file to run its tests.".to_string(), cx);
-        return;
-    };
-    let (path, row) = editor.update(cx, |editor, cx| {
-        let path = editor
-            .buffer()
-            .read(cx)
-            .as_singleton()
-            .and_then(|buffer| buffer.read(cx).file().map(|file| file.path().clone()));
-        let snapshot = editor.display_snapshot(cx);
-        let row = editor
-            .selections
-            .newest::<language::Point>(&snapshot)
-            .head()
-            .row;
-        (path, row)
-    });
-    let Some(path) = path else {
-        workspace.show_error("Save the test file to run its tests.".to_string(), cx);
-        return;
-    };
-    let path = path.as_unix_str().to_string();
-    let scope = if at_cursor {
-        TestScope::Line(path, row + 1)
-    } else {
-        TestScope::File(path)
-    };
-    run_tests(workspace, scope, window, cx);
 }
 
 /// Runs the tests of `scope` with the project's test framework, in a terminal
@@ -310,19 +263,6 @@ mod tests {
         assert_eq!(
             test_command(TestFramework::Minitest, &TestScope::AllWithSystem),
             ("bin/rails", vec!["test:all".to_string()])
-        );
-        assert_eq!(
-            test_command(
-                TestFramework::Minitest,
-                &TestScope::Line("test/models/user_test.rb".to_string(), 12)
-            ),
-            (
-                "bin/rails",
-                vec![
-                    "test".to_string(),
-                    "test/models/user_test.rb:12".to_string()
-                ]
-            )
         );
         assert_eq!(
             test_command(TestFramework::Rspec, &TestScope::System),

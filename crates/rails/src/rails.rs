@@ -369,16 +369,6 @@ pub fn init(cx: &mut App) {
                     );
                 },
             )
-            .register_action(
-                |workspace, _: &zed_actions::rails::RunTestFile, window, cx| {
-                    test_tasks::run_active_test(workspace, false, window, cx);
-                },
-            )
-            .register_action(
-                |workspace, _: &zed_actions::rails::RunTestAtCursor, window, cx| {
-                    test_tasks::run_active_test(workspace, true, window, cx);
-                },
-            )
             .register_action(|workspace, _: &zed_actions::rails::Server, window, cx| {
                 start_server(workspace, window, cx);
             })

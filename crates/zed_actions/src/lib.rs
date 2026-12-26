@@ -498,10 +498,6 @@ pub mod rails {
             /// Runs the system tests with `rails test:system`, or `rspec spec/system` in RSpec
             /// projects.
             TestSystem,
-            /// Runs the tests of the file open in the editor, with `rails test` or `rspec`.
-            RunTestFile,
-            /// Runs the test at the editor's cursor, with `rails test` or `rspec`.
-            RunTestAtCursor,
             /// Opens the dialog that generates a model, with `rails generate model`.
             GenerateModel,
             /// Opens the dialog that generates a migration, with `rails generate migration`.
