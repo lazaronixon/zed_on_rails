@@ -67,8 +67,8 @@ const DURATION_UNITS: &[&str] = &["seconds", "minutes", "hours", "days"];
 enum FieldKind {
     Text {
         key: &'static str,
-        title: &'static str,
-        description: &'static str,
+        title: SharedString,
+        description: SharedString,
         placeholder: &'static str,
     },
     Switch {
@@ -222,14 +222,14 @@ impl OptionField {
 
     pub(crate) fn text(
         key: &'static str,
-        title: &'static str,
-        description: &'static str,
+        title: impl Into<SharedString>,
+        description: impl Into<SharedString>,
         placeholder: &'static str,
     ) -> Self {
         Self::new(FieldKind::Text {
             key,
-            title,
-            description,
+            title: title.into(),
+            description: description.into(),
             placeholder,
         })
     }
@@ -1179,8 +1179,8 @@ impl OptionsDialog {
                     description,
                     ..
                 } => settings_layout::row(
-                    *title,
-                    Some((*description).into()),
+                    title.clone(),
+                    Some(description.clone()),
                     match self.inputs.get(index).and_then(Option::as_ref) {
                         Some(input) => match field.suggestions {
                             Some((source, multiple, SelectKind::Filtered)) => select_box(

@@ -45,10 +45,11 @@ const ADAPTERS: &[&str] = &["sqlite3", "postgresql", "mysql2", "trilogy"];
 const SERVER_ADAPTERS: &[&str] = &["postgresql", "mysql2", "trilogy"];
 /// The adapter choice of a connection that has none.
 const NO_ADAPTER: &str = "Not set";
-/// Connection, Adapter, Host, Username and Database.
-const COLUMN_COUNT: usize = 5;
+/// Connection, Adapter, Host, Username, Max connections and Database.
+const COLUMN_COUNT: usize = 6;
 /// The widths of the columns before Database, which takes the rest of the row.
-const COLUMN_WIDTHS: [Pixels; COLUMN_COUNT - 1] = [px(150.), px(110.), px(170.), px(140.)];
+const COLUMN_WIDTHS: [Pixels; COLUMN_COUNT - 1] =
+    [px(150.), px(110.), px(170.), px(140.), px(130.)];
 
 /// A setting the connection dialog has a field for.
 struct SettingField {
@@ -153,7 +154,7 @@ pub(crate) struct YamlEntry {
     pub(crate) value: String,
     pub(crate) value_range: Range<usize>,
     /// Where its key starts.
-    start: usize,
+    pub(crate) start: usize,
     /// Its lines and those of the keys nested under it, from the start of its
     /// first line to the end of its last one, newline included.
     pub(crate) lines: Range<usize>,
@@ -169,14 +170,14 @@ pub(crate) struct YamlEntry {
 
 impl YamlEntry {
     /// The name of the settings it merges in with `<<: *name`.
-    fn merged(&self) -> Option<&str> {
+    pub(crate) fn merged(&self) -> Option<&str> {
         self.children
             .iter()
             .find(|child| child.key == "<<")
             .and_then(|merge| merge.value.strip_prefix('*'))
     }
 
-    fn is_mapping(&self) -> bool {
+    pub(crate) fn is_mapping(&self) -> bool {
         self.value.is_empty() && !self.children.is_empty()
     }
 
@@ -251,6 +252,16 @@ pub(crate) fn parse_yaml(text: &str) -> Option<Vec<YamlEntry>> {
                 previous.multiline = true;
                 comment_start = None;
             }
+            // The next item of a list of mappings, less indented than the
+            // keys of the item before it, which belongs to the list's key.
+            (None, Some(_)) if trimmed.starts_with('-') => {
+                let Some(list) = lines.iter_mut().rev().find(|line| line.indent < indent) else {
+                    return None;
+                };
+                list.lines.end = offset;
+                list.multiline = true;
+                comment_start = None;
+            }
             (None, _) => return None,
         }
     }
@@ -301,7 +312,10 @@ fn build_entries(
 
 /// The key, anchor and value of `key: &anchor value` at `start`, with where
 /// the value is.
-fn key_line(line: &str, start: usize) -> Option<(String, Option<String>, String, Range<usize>)> {
+pub(crate) fn key_line(
+    line: &str,
+    start: usize,
+) -> Option<(String, Option<String>, String, Range<usize>)> {
     if line.starts_with('-') {
         return None;
     }
@@ -406,7 +420,7 @@ pub(crate) fn yaml_scalar(value: &str, replaces: Option<&str>) -> String {
     }
 }
 
-fn entry_at<'a>(entries: &'a [YamlEntry], path: &[usize]) -> Option<&'a YamlEntry> {
+pub(crate) fn entry_at<'a>(entries: &'a [YamlEntry], path: &[usize]) -> Option<&'a YamlEntry> {
     let (first, rest) = path.split_first()?;
     let entry = entries.get(*first)?;
     if rest.is_empty() {
@@ -416,7 +430,10 @@ fn entry_at<'a>(entries: &'a [YamlEntry], path: &[usize]) -> Option<&'a YamlEntr
     }
 }
 
-fn entry_with_anchor<'a>(entries: &'a [YamlEntry], anchor: &str) -> Option<&'a YamlEntry> {
+pub(crate) fn entry_with_anchor<'a>(
+    entries: &'a [YamlEntry],
+    anchor: &str,
+) -> Option<&'a YamlEntry> {
     entries.iter().find_map(|entry| {
         if entry.anchor.as_deref() == Some(anchor) {
             Some(entry)
@@ -474,7 +491,7 @@ pub(crate) fn settings_of(entries: &[YamlEntry], entry: &YamlEntry) -> Vec<Setti
     settings
 }
 
-fn anchors(entries: &[YamlEntry], found: &mut Vec<String>) {
+pub(crate) fn anchors(entries: &[YamlEntry], found: &mut Vec<String>) {
     for entry in entries {
         if let Some(anchor) = &entry.anchor {
             found.push(anchor.clone());
@@ -567,7 +584,7 @@ fn settings_edits(
 }
 
 /// The end of the line `entry`'s key is on, newline included.
-fn entry_header_end(text: &str, entry: &YamlEntry) -> usize {
+pub(crate) fn entry_header_end(text: &str, entry: &YamlEntry) -> usize {
     text.get(entry.start..)
         .and_then(|rest| rest.find('\n'))
         .map_or(text.len(), |index| entry.start + index + 1)
@@ -575,7 +592,7 @@ fn entry_header_end(text: &str, entry: &YamlEntry) -> usize {
 
 /// The lines of `entry` and the comment right above it, which a deletion
 /// takes out.
-fn deletion_range(text: &str, entry: &YamlEntry) -> Range<usize> {
+pub(crate) fn deletion_range(text: &str, entry: &YamlEntry) -> Range<usize> {
     let start = entry.comment_start.min(entry.lines.start);
     let mut end = entry.lines.end;
     // A blank line on both sides would leave two in a row.
@@ -725,7 +742,7 @@ fn connections(entries: &[YamlEntry]) -> Vec<Connection> {
 }
 
 /// What the heading of the environment `entry` notes about it.
-fn environment_note(entry: &YamlEntry) -> Option<String> {
+pub(crate) fn environment_note(entry: &YamlEntry) -> Option<String> {
     match (&entry.anchor, entry.merged()) {
         (Some(_), None) => Some("Shared settings".to_string()),
         (_, Some(merged)) => Some(format!("Inherits {merged}")),
@@ -734,7 +751,7 @@ fn environment_note(entry: &YamlEntry) -> Option<String> {
 }
 
 /// Whether any key of `entries` merges in the settings shared as `anchor`.
-fn is_merged(entries: &[YamlEntry], anchor: &str) -> bool {
+pub(crate) fn is_merged(entries: &[YamlEntry], anchor: &str) -> bool {
     entries
         .iter()
         .any(|entry| entry.merged() == Some(anchor) || is_merged(&entry.children, anchor))
@@ -1201,6 +1218,7 @@ impl DatabaseEditor {
             heading("Adapter"),
             heading("Host"),
             heading("Username"),
+            heading("Max connections"),
             heading("Database"),
         ])
         .py_0p5()
@@ -1258,6 +1276,7 @@ impl DatabaseEditor {
             cell("adapter", cx),
             cell("host", cx),
             cell("username", cx),
+            cell(connection.max_connections_key(), cx),
             cell("database", cx),
         ])
         .id(SharedString::from(format!(

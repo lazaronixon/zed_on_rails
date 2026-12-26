@@ -13,8 +13,10 @@ mod database_editor;
 mod declarations;
 mod delegated_type_dialog;
 mod destroy_dialog;
+mod dockerfile_editor;
 mod encryption_dialog;
 mod enum_dialog;
+mod fixtures_editor;
 mod gemfile_editor;
 mod generator_form;
 mod kamal;
@@ -27,9 +29,12 @@ mod new_project;
 mod normalization_dialog;
 mod options_dialog;
 mod project_facts;
+mod puma_editor;
 mod rich_text_dialog;
 mod routes_dialog;
 mod routes_editor;
+mod ruby_calls_editor;
+mod schema_editor;
 mod scope_dialog;
 mod secure_password_dialog;
 mod secure_token_dialog;
@@ -39,6 +44,7 @@ mod store_dialog;
 mod test_tasks;
 mod token_for_dialog;
 mod validation_dialog;
+mod yaml_file_editor;
 
 use std::any::TypeId;
 use std::cell::RefCell;
@@ -268,6 +274,12 @@ pub fn init(cx: &mut App) {
     visual_editor::register(database_editor::DatabaseVisualEditor, cx);
     visual_editor::register(config_editor::ConfigVisualEditor, cx);
     visual_editor::register(locale_editor::LocaleVisualEditor, cx);
+    visual_editor::register(yaml_file_editor::YamlFileVisualEditor, cx);
+    visual_editor::register(puma_editor::PumaVisualEditor, cx);
+    visual_editor::register(ruby_calls_editor::RubyCallsVisualEditor, cx);
+    visual_editor::register(dockerfile_editor::DockerfileVisualEditor, cx);
+    visual_editor::register(schema_editor::SchemaVisualEditor, cx);
+    visual_editor::register(fixtures_editor::FixturesVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.

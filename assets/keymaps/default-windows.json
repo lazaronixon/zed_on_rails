@@ -1773,6 +1773,62 @@
     },
   },
   {
+    "context": "RailsYamlFileEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "yaml_file_editor::EditRow",
+      "backspace": "yaml_file_editor::DeleteRow",
+      "delete": "yaml_file_editor::DeleteRow",
+    },
+  },
+  {
+    "context": "RailsFixturesEditor && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "fixtures_editor::EditCell",
+      "right": "fixtures_editor::SelectNextCell",
+      "left": "fixtures_editor::SelectPreviousCell",
+      "backspace": "fixtures_editor::DeleteFixture",
+      "delete": "fixtures_editor::DeleteFixture",
+    },
+  },
+  {
+    "context": "RailsSchemaView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "schema_editor::ShowTableInCode",
+    },
+  },
+  {
+    "context": "RailsDockerfileEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "dockerfile_editor::EditInstruction",
+      "alt-up": "dockerfile_editor::MoveInstructionUp",
+      "alt-down": "dockerfile_editor::MoveInstructionDown",
+      "backspace": "dockerfile_editor::DeleteInstruction",
+      "delete": "dockerfile_editor::DeleteInstruction",
+    },
+  },
+  {
+    "context": "RailsRubyCallsEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "ruby_calls_editor::EditCall",
+      "backspace": "ruby_calls_editor::DeleteCall",
+      "delete": "ruby_calls_editor::DeleteCall",
+    },
+  },
+  {
+    "context": "RailsPumaEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "puma_editor::EditPumaSetting",
+      "backspace": "puma_editor::DeletePumaSetting",
+      "delete": "puma_editor::DeletePumaSetting",
+    },
+  },
+  {
     "context": "RailsConfigEditor && not_editing",
     "use_key_equivalents": true,
     "bindings": {
