@@ -392,10 +392,6 @@ pub mod rails {
             /// Lists the kinds of Rails code it can write, such as an Active Record validation or
             /// callback; picking one opens a dialog that inserts it at the cursor.
             InsertCode,
-            /// Opens the Routes Editor in a new tab: the routes of the routes file in the active
-            /// editor, or of `config/routes.rb`, as a tree with their URLs, where routes can be
-            /// added, edited, moved and deleted.
-            RoutesEditor,
             /// Starts `rails server` for the current Rails project, restarting it if it is already running.
             Server,
             /// Opens `rails console` for the current Rails project in a new terminal tab.

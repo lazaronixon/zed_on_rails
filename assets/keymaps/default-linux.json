@@ -1727,4 +1727,14 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    "context": "RailsRoutesEditor && not_editing",
+    "bindings": {
+      "enter": "routes_editor::EditRoute",
+      "alt-up": "routes_editor::MoveRouteUp",
+      "alt-down": "routes_editor::MoveRouteDown",
+      "backspace": "routes_editor::DeleteRoute",
+      "delete": "routes_editor::DeleteRoute",
+    },
+  },
 ]

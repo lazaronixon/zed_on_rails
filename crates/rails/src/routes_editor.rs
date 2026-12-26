@@ -11,19 +11,36 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use editor::{Editor, SelectionEffects, scroll::Autoscroll};
+use design_editor::DesignEditorProvider;
 use gpui::{
-    App, ClickEvent, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Render,
-    ScrollHandle, Subscription, Task, WeakEntity, Window,
+    Action as _, Anchor, App, ClickEvent, Context, DismissEvent, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, KeyContext, MouseButton, MouseDownEvent, Pixels, Render, ScrollHandle,
+    Subscription, Task, WeakEntity, Window, actions, anchored, deferred,
 };
+
+actions!(
+    routes_editor,
+    [
+        /// Opens the dialog that edits the selected route.
+        EditRoute,
+        /// Moves the selected route above the one before it.
+        MoveRouteUp,
+        /// Moves the selected route below the one after it.
+        MoveRouteDown,
+        /// Deletes the selected route.
+        DeleteRoute,
+        /// Shows the code, with the cursor on the selected route.
+        ShowRouteInCode,
+    ]
+);
 use language::{Buffer, BufferEvent, Point};
 use lsp::LanguageServer;
 use project::{Project, lsp_store::OpenLspBufferHandle};
-use ui::{ContextMenu, IconButton, PopoverMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 use ui_input::{ErasedEditorEvent, InputField};
-use util::{ResultExt as _, rel_path::RelPath};
+use util::ResultExt as _;
 use workspace::{
-    Workspace,
+    ItemHandle, Workspace,
     item::{Item, ItemEvent, SaveOptions},
 };
 
@@ -1769,95 +1786,41 @@ fn option_removal(text: &str, option: Range<usize>) -> Range<usize> {
 
 // Opening the editor
 
-/// The entry of a routes buffer that an editor shows, if it shows one:
-/// `config/routes.rb` or a file in `config/routes/`.
-pub(crate) fn routes_buffer(editor: &Editor, cx: &App) -> Option<Entity<Buffer>> {
-    let buffer = editor.buffer().read(cx).as_singleton()?;
-    let is_routes = is_routes_path(buffer.read(cx).file()?.path().as_unix_str());
-    is_routes.then_some(buffer)
-}
+/// The design editor of routes files, which they open in, in place of their
+/// code.
+pub(crate) struct RoutesDesignEditor;
 
-/// Opens the Routes Editor in a new tab: for the routes file the active editor
-/// shows, such as one in `config/routes/`, or else for the project's
-/// `config/routes.rb`.
-pub(crate) fn open(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    let buffer = workspace
-        .active_item_as::<Editor>(cx)
-        .and_then(|editor| routes_buffer(editor.read(cx), cx));
-    if let Some(buffer) = buffer {
-        open_tab(workspace, buffer, window, cx);
-        return;
+impl DesignEditorProvider for RoutesDesignEditor {
+    fn handles(&self, buffer: &Buffer, _cx: &App) -> bool {
+        buffer
+            .file()
+            .is_some_and(|file| is_routes_path(file.path().as_unix_str()))
     }
-    let project_path = RelPath::from_unix_str("config/routes.rb")
-        .ok()
-        .and_then(|routes| {
-            workspace
-                .project()
-                .read(cx)
-                .visible_worktrees(cx)
-                .find_map(|worktree| {
-                    let worktree = worktree.read(cx);
-                    worktree.entry_for_path(routes)?;
-                    Some(project::ProjectPath {
-                        worktree_id: worktree.id(),
-                        path: routes.into_arc(),
-                    })
-                })
-        });
-    match project_path {
-        Some(project_path) => open_path(workspace, project_path, window, cx),
-        None => workspace.show_error(
-            "This project has no config/routes.rb for the Routes Editor to open.".to_string(),
-            cx,
-        ),
-    }
-}
 
-/// Shows the routes file at `project_path` in the Routes Editor, in a new
-/// tab.
-fn open_path(
-    workspace: &mut Workspace,
-    project_path: project::ProjectPath,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let open = workspace
-        .project()
-        .update(cx, |project, cx| project.open_buffer(project_path, cx));
-    cx.spawn_in(window, async move |workspace, cx| {
-        let buffer = open.await?;
-        workspace.update_in(cx, |workspace, window, cx| {
-            open_tab(workspace, buffer, window, cx)
-        })
-    })
-    .detach_and_log_err(cx);
+    fn build(
+        &self,
+        workspace: &mut Workspace,
+        buffer: Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Box<dyn ItemHandle> {
+        let workspace_handle = cx.weak_entity();
+        let project = workspace.project().clone();
+        Box::new(cx.new(|cx| RoutesEditor::new(workspace_handle, project, buffer, window, cx)))
+    }
+
+    fn code_point(&self, design: &dyn ItemHandle, cx: &App) -> Option<Point> {
+        design
+            .downcast::<RoutesEditor>()?
+            .read(cx)
+            .selected_point(cx)
+    }
 }
 
 /// Whether the file at `path`, relative to its project, is a routes file:
 /// `config/routes.rb` or a file in `config/routes/`.
 pub(crate) fn is_routes_path(path: &str) -> bool {
     path.ends_with(".rb") && declarations::place_of(path) == Some(declarations::Place::Routes)
-}
-
-/// Adds the visual editor of `buffer` as a new tab of the active pane, or
-/// brings its tab forward when one is open.
-fn open_tab(
-    workspace: &mut Workspace,
-    buffer: Entity<Buffer>,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let existing = workspace
-        .items_of_type::<RoutesEditor>(cx)
-        .find(|view| view.read(cx).buffer == buffer);
-    if let Some(existing) = existing {
-        workspace.activate_item(&existing, true, true, window, cx);
-        return;
-    }
-    let workspace_handle = cx.weak_entity();
-    let project = workspace.project().clone();
-    let view = cx.new(|cx| RoutesEditor::new(workspace_handle, project, buffer, window, cx));
-    workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
 }
 
 // Editing a route
@@ -2095,6 +2058,8 @@ pub(crate) struct RoutesEditor {
     /// Filters the structure to the routes whose code, URLs, helpers or
     /// actions hold what's typed.
     search: Entity<InputField>,
+    /// The menu of the route right-clicked, where it was clicked.
+    context_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     refresh_task: Task<()>,
     /// Keeps the file open in Ruby LSP while the tab is open.
     _lsp_buffer: OpenLspBufferHandle,
@@ -2148,6 +2113,7 @@ impl RoutesEditor {
             search,
             refresh_task: Task::ready(()),
             _lsp_buffer: lsp_buffer,
+            context_menu: None,
             _subscriptions: vec![subscription, search_subscription],
         };
         this.refresh(false, cx);
@@ -2520,51 +2486,18 @@ impl RoutesEditor {
         self.selected = Some(moved);
     }
 
-    fn go_to_code(&mut self, path: &[usize], window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, routes)) = &self.routes else {
-            return;
-        };
-        let Some(entry) = entry_at(&routes.entries, path) else {
-            return;
-        };
+    /// Where the selected route starts in the code, which the code shows
+    /// when the tab switches to it.
+    fn selected_point(&self, cx: &App) -> Option<Point> {
+        let (version, routes) = self.routes.as_ref()?;
         let buffer = self.buffer.read(cx);
+        // Offsets from a tree of another version may point anywhere.
+        if buffer.version() != *version {
+            return None;
+        }
+        let entry = entry_at(&routes.entries, self.selected.as_deref()?)?;
         let snapshot = buffer.snapshot();
-        let offset = entry.range.start.min(snapshot.len());
-        let point = snapshot.offset_to_point(offset);
-        let project_path = buffer.file().map(|file| project::ProjectPath {
-            worktree_id: file.worktree_id(cx),
-            path: file.path().clone(),
-        });
-        let buffer = self.buffer.clone();
-        let workspace = self.workspace.clone();
-        // Showing the code tab deactivates this one, which updates this view,
-        // so it waits until this update is over.
-        window.defer(cx, move |window, cx| {
-            workspace
-                .update(cx, |workspace, cx| {
-                    let open_editor = workspace.items_of_type::<Editor>(cx).find(|editor| {
-                        editor.read(cx).buffer().read(cx).as_singleton().as_ref() == Some(&buffer)
-                    });
-                    if let Some(editor) = open_editor {
-                        workspace.activate_item(&editor, true, true, window, cx);
-                        select_point(&editor, point, window, cx);
-                        return;
-                    }
-                    let Some(project_path) = project_path else {
-                        return;
-                    };
-                    let open = workspace.open_path(project_path, None, true, window, cx);
-                    cx.spawn_in(window, async move |_, cx| {
-                        let item = open.await?;
-                        if let Some(editor) = item.downcast::<Editor>() {
-                            cx.update(|window, cx| select_point(&editor, point, window, cx))?;
-                        }
-                        anyhow::Ok(())
-                    })
-                    .detach_and_log_err(cx);
-                })
-                .log_err();
-        });
+        Some(snapshot.offset_to_point(entry.range.start.min(snapshot.len())))
     }
 
     /// The routes in the order they show, each with its path and depth.
@@ -2673,15 +2606,8 @@ impl RoutesEditor {
         PopoverMenu::new("add-route-menu")
             .menu(move |window, cx| {
                 let this = this.clone();
-                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    for (name, declaration) in declarations::route_declarations() {
-                        let this = this.clone();
-                        menu = menu.entry(name, None, move |window, cx| {
-                            this.update(cx, |this, cx| this.add_route(declaration, window, cx))
-                                .log_err();
-                        });
-                    }
-                    menu
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    route_declaration_entries(menu, &this)
                 }))
             })
             .trigger(
@@ -2695,7 +2621,6 @@ impl RoutesEditor {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.selected.is_some();
         h_flex()
             .gap_2()
             .px_2()
@@ -2704,51 +2629,71 @@ impl RoutesEditor {
             .border_color(cx.theme().colors().border_variant)
             .child(div().flex_1().min_w_0().child(self.search.clone()))
             .child(self.render_add_route(cx))
-            .child(
-                h_flex()
-                    .gap_0p5()
-                    .child(
-                        IconButton::new("edit", IconName::Pencil)
-                            .icon_size(IconSize::Small)
-                            .disabled(!selected)
-                            .tooltip(Tooltip::text("Edit"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.edit_selected(window, cx)),
-                            ),
-                    )
-                    .child(
-                        IconButton::new("move-up", IconName::ArrowUp)
-                            .icon_size(IconSize::Small)
-                            .disabled(!self.can_move(-1))
-                            .tooltip(Tooltip::text("Move Up"))
-                            .on_click(cx.listener(|this, _, _, cx| this.move_selected(-1, cx))),
-                    )
-                    .child(
-                        IconButton::new("move-down", IconName::ArrowDown)
-                            .icon_size(IconSize::Small)
-                            .disabled(!self.can_move(1))
-                            .tooltip(Tooltip::text("Move Down"))
-                            .on_click(cx.listener(|this, _, _, cx| this.move_selected(1, cx))),
-                    )
-                    .child(
-                        IconButton::new("go-to-code", IconName::Code)
-                            .icon_size(IconSize::Small)
-                            .disabled(!selected)
-                            .tooltip(Tooltip::text("Go to Code"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(path) = this.selected.clone() {
-                                    this.go_to_code(&path, window, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        IconButton::new("delete", IconName::Trash)
-                            .icon_size(IconSize::Small)
-                            .disabled(!selected)
-                            .tooltip(Tooltip::text("Delete"))
-                            .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx))),
-                    ),
-            )
+    }
+
+    /// Selects the route at `path` and opens its menu at `position`.
+    fn deploy_context_menu(
+        &mut self,
+        path: Vec<usize>,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(Some(path), cx);
+        let (can_move_up, can_move_down) = (self.can_move(-1), self.can_move(1));
+        let is_branch = self
+            .selected
+            .as_deref()
+            .zip(self.routes.as_ref())
+            .and_then(|(path, (_, routes))| entry_at(&routes.entries, path))
+            .is_some_and(RouteEntry::is_branch);
+        let this = cx.weak_entity();
+        let focus_handle = self.focus_handle.clone();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            menu.context(focus_handle)
+                .action_disabled_when(is_branch, "Edit…", EditRoute.boxed_clone())
+                .submenu("Add Route", move |menu, _, _| {
+                    route_declaration_entries(menu, &this)
+                })
+                .separator()
+                .action_disabled_when(!can_move_up, "Move Up", MoveRouteUp.boxed_clone())
+                .action_disabled_when(!can_move_down, "Move Down", MoveRouteDown.boxed_clone())
+                .separator()
+                .action("Show in Code", ShowRouteInCode.boxed_clone())
+                .separator()
+                .action_disabled_when(is_branch, "Delete", DeleteRoute.boxed_clone())
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let subscription =
+            cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+                if this
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|(menu, _, _)| menu.focus_handle(cx).contains_focused(window, cx))
+                {
+                    window.focus(&this.focus_handle, cx);
+                }
+                this.context_menu = None;
+                cx.notify();
+            });
+        self.context_menu = Some((menu, position, subscription));
+        cx.notify();
+    }
+
+    /// Shows the code in place of this design, with the cursor on the
+    /// selected route.
+    fn show_in_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let item_id = cx.entity_id();
+        // Showing the code takes this view out of its pane, which updates
+        // this view, so it waits until this update is over.
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    design_editor::show_code(workspace, item_id, window, cx);
+                })
+                .log_err();
+        });
     }
 
     fn render_row(
@@ -2782,6 +2727,16 @@ impl RoutesEditor {
             .drag_over::<DraggedRoute>(|style, _, _, cx| {
                 style.bg(cx.theme().colors().drop_target_background)
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let path = path.clone();
+                    move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.deploy_context_menu(path.clone(), event.position, window, cx);
+                    }
+                }),
+            )
             .on_click(cx.listener({
                 let path = path.clone();
                 move |this, event: &ClickEvent, window, cx| {
@@ -2900,18 +2855,6 @@ impl RoutesEditor {
     }
 }
 
-fn select_point(editor: &Entity<Editor>, point: Point, window: &mut Window, cx: &mut App) {
-    editor.update(cx, |editor, cx| {
-        editor.change_selections(
-            SelectionEffects::scroll(Autoscroll::center()),
-            window,
-            cx,
-            |selections| selections.select_ranges([point..point]),
-        );
-        window.focus(&editor.focus_handle(cx), cx);
-    });
-}
-
 impl EventEmitter<ItemEvent> for RoutesEditor {}
 
 impl Focusable for RoutesEditor {
@@ -2924,21 +2867,12 @@ impl Item for RoutesEditor {
     type Event = ItemEvent;
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        let name = self
-            .buffer
+        self.buffer
             .read(cx)
             .file()
             .map(|file| file.file_name(cx).to_string())
-            .unwrap_or_else(|| "routes.rb".to_string());
-        if name == "routes.rb" {
-            "Routes Editor".into()
-        } else {
-            format!("Routes Editor: {name}").into()
-        }
-    }
-
-    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::ListTree))
+            .unwrap_or_else(|| "routes.rb".to_string())
+            .into()
     }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
@@ -2970,14 +2904,15 @@ impl Item for RoutesEditor {
 }
 
 impl Render for RoutesEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors().clone();
-        let path = self
-            .buffer
-            .read(cx)
-            .file()
-            .map(|file| file.path().as_unix_str().to_string())
-            .unwrap_or_default();
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
+        key_context.add("RailsRoutesEditor");
+        // Keys such as Backspace act on the selected route only while the
+        // search isn't being typed in.
+        if !self.search.focus_handle(cx).contains_focused(window, cx) {
+            key_context.add("not_editing");
+        }
         let rows = self
             .shown_entries(cx)
             .into_iter()
@@ -3000,7 +2935,7 @@ impl Render for RoutesEditor {
             .collect::<Vec<_>>();
         v_flex()
             .size_full()
-            .key_context("RailsRoutesEditor")
+            .key_context(key_context)
             .track_focus(&self.focus_handle)
             .bg(colors.editor_background)
             .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| this.select_offset(1, cx)))
@@ -3010,13 +2945,14 @@ impl Render for RoutesEditor {
             .on_action(
                 cx.listener(|this, _: &menu::Confirm, window, cx| this.edit_selected(window, cx)),
             )
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(Label::new(path).size(LabelSize::Small).color(Color::Muted)),
+            .on_action(
+                cx.listener(|this, _: &EditRoute, window, cx| this.edit_selected(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MoveRouteUp, _, cx| this.move_selected(-1, cx)))
+            .on_action(cx.listener(|this, _: &MoveRouteDown, _, cx| this.move_selected(1, cx)))
+            .on_action(cx.listener(|this, _: &DeleteRoute, _, cx| this.delete_selected(cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowRouteInCode, window, cx| this.show_in_code(window, cx)),
             )
             .child(self.render_toolbar(cx))
             .child(
@@ -3039,7 +2975,32 @@ impl Render for RoutesEditor {
                     }),
             )
             .children(self.render_urls(cx))
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(Anchor::TopLeft)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }))
     }
+}
+
+/// An entry for each kind of route Insert Code writes, which opens its
+/// dialog for a route added where the selection says.
+fn route_declaration_entries(
+    mut menu: ContextMenu,
+    this: &WeakEntity<RoutesEditor>,
+) -> ContextMenu {
+    for (name, declaration) in declarations::route_declarations() {
+        let this = this.clone();
+        menu = menu.entry(name, None, move |window, cx| {
+            this.update(cx, |this, cx| this.add_route(declaration, window, cx))
+                .log_err();
+        });
+    }
+    menu
 }
 
 #[cfg(test)]

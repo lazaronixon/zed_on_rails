@@ -4927,6 +4927,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "design_editor"
+version = "0.1.0"
+dependencies = [
+ "collections",
+ "editor",
+ "gpui",
+ "language",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "dev_container"
 version = "0.1.0"
 dependencies = [
@@ -15231,6 +15244,7 @@ dependencies = [
  "anyhow",
  "clock",
  "db",
+ "design_editor",
  "editor",
  "fs",
  "futures 0.3.34",
@@ -23296,6 +23310,7 @@ dependencies = [
  "debug_adapter_extension",
  "debugger_tools",
  "debugger_ui",
+ "design_editor",
  "dev_container",
  "diagnostics",
  "edit_prediction",

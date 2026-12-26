@@ -259,6 +259,7 @@ fn refresh_project_tools(workspace: &Workspace, window: &mut Window, cx: &mut Co
 
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
+    design_editor::register(routes_editor::RoutesDesignEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.
@@ -785,7 +786,6 @@ fn register_more_rails_actions(workspace: &mut Workspace) {
     }
 
     register!(Destroy, command_picker::toggle_destroy_dialog);
-    register!(RoutesEditor, routes_editor::open);
     register!(TestAll, run(&["test:all"]));
     register!(TestSystem, run(&["test:system"]));
     register!(TestDatabase, run(&["test:db"]));
