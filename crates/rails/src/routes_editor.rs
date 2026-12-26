@@ -36,8 +36,6 @@ actions!(
 use language::{Buffer, BufferEvent, HighlightedText, Point};
 use lsp::LanguageServer;
 use project::{Project, lsp_store::OpenLspBufferHandle};
-use settings::Settings as _;
-use theme_settings::ThemeSettings;
 use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
@@ -2685,17 +2683,7 @@ impl RoutesEditor {
     /// Shows the code in place of this visual editor, with the cursor on the
     /// selected route.
     fn show_in_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let item_id = cx.entity_id();
-        // Showing the code takes this view out of its pane, which updates
-        // this view, so it waits until this update is over.
-        window.defer(cx, move |window, cx| {
-            workspace
-                .update(cx, |workspace, cx| {
-                    visual_editor::show_code(workspace, item_id, window, cx);
-                })
-                .log_err();
-        });
+        visual_editor::show_code_deferred(self.workspace.clone(), cx.entity_id(), window, cx);
     }
 
     fn render_row(
@@ -2717,6 +2705,9 @@ impl RoutesEditor {
         let keyword = SharedString::from(entry.keyword.clone());
         h_flex()
             .id(SharedString::from(format!("route-{path:?}")))
+            // Its details hide overflowing text, which would let the list
+            // shrink it and stop scrolling before the last routes.
+            .flex_none()
             .w_full()
             .gap_1p5()
             .py_0p5()
@@ -2885,23 +2876,8 @@ impl Item for RoutesEditor {
         ToolbarItemLocation::PrimaryLeft
     }
 
-    /// The file's path, as the code editor shows it, so it stays put when
-    /// the tab switches between the visual editor and the code.
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
-        let include_root = self.project.read(cx).visible_worktrees(cx).count() > 1;
-        let path = self
-            .buffer
-            .read(cx)
-            .snapshot()
-            .resolve_file_path(include_root, cx)?;
-        let font = ThemeSettings::get_global(cx).buffer_font.clone();
-        Some((
-            vec![HighlightedText {
-                text: path.into(),
-                highlights: Vec::new(),
-            }],
-            Some(font),
-        ))
+        visual_editor::file_breadcrumbs(&self.buffer, &self.project, cx)
     }
 
     fn is_dirty(&self, cx: &App) -> bool {

@@ -13,9 +13,13 @@ use collections::HashMap;
 use editor::Editor;
 use editor::{SelectionEffects, scroll::Autoscroll};
 use gpui::{
-    AnyWeakView, App, Context, Entity, EntityId, EventEmitter, Global, WeakEntity, Window, actions,
+    AnyWeakView, App, Context, Entity, EntityId, EventEmitter, Font, Global, WeakEntity, Window,
+    actions,
 };
-use language::{Buffer, Point};
+use language::{Buffer, HighlightedText, Point};
+use project::Project;
+use settings::Settings as _;
+use theme_settings::ThemeSettings;
 use ui::{
     ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple,
     prelude::*,
@@ -235,6 +239,46 @@ pub fn show_code(
         });
     }
     Some(replaced.editor)
+}
+
+/// Shows the code in place of the visual editor `visual_id` once the update
+/// in progress is over, since taking a view out of its pane updates it.
+pub fn show_code_deferred(
+    workspace: WeakEntity<Workspace>,
+    visual_id: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        workspace
+            .update(cx, |workspace, cx| {
+                show_code(workspace, visual_id, window, cx);
+            })
+            .log_err();
+    });
+}
+
+/// The breadcrumb of a visual editor of `buffer`: the file's path, as the
+/// code editor shows it, so it stays put when the tab switches between the
+/// visual editor and the code.
+pub fn file_breadcrumbs(
+    buffer: &Entity<Buffer>,
+    project: &Entity<Project>,
+    cx: &App,
+) -> Option<(Vec<HighlightedText>, Option<Font>)> {
+    let include_root = project.read(cx).visible_worktrees(cx).count() > 1;
+    let path = buffer
+        .read(cx)
+        .snapshot()
+        .resolve_file_path(include_root, cx)?;
+    let font = ThemeSettings::get_global(cx).buffer_font.clone();
+    Some((
+        vec![HighlightedText {
+            text: path.into(),
+            highlights: Vec::new(),
+        }],
+        Some(font),
+    ))
 }
 
 /// Puts `item` in the place of the item `replaced_id` in `pane`, focused.
