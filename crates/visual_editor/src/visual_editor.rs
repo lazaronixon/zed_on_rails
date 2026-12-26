@@ -1,8 +1,8 @@
-//! Opens a file that has a design editor, such as a Rails routes file, in
-//! that editor, and lets its tab switch between the design and the code with
-//! the Design and Code switch at the top of the tab.
+//! Opens a file that has a visual editor, such as a Rails routes file, in
+//! that editor, and lets its tab switch between the visual editor and the
+//! code with the Visual and Code switch at the top of the tab.
 //!
-//! Showing the design puts the design editor in the code editor's place in
+//! Showing the visual editor puts it in the code editor's place in
 //! the pane, and keeps the code editor, with its scroll position and
 //! selections, until the code shows again. Both edit the same buffer, so
 //! changes and undo history carry over.
@@ -16,27 +16,30 @@ use gpui::{
     AnyWeakView, App, Context, Entity, EntityId, EventEmitter, Global, WeakEntity, Window, actions,
 };
 use language::{Buffer, Point};
-use ui::{ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonSimple, prelude::*};
+use ui::{
+    ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple,
+    prelude::*,
+};
 use util::ResultExt as _;
 use workspace::{
     ItemHandle, Pane, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace,
 };
 
 actions!(
-    design_editor,
+    visual_editor,
     [
-        /// Switches the active file between its design and its code, for files
-        /// that have a design editor, such as a Rails routes file.
+        /// Switches the active file between its visual editor and its code, for files
+        /// that have a visual editor, such as a Rails routes file.
         Toggle
     ]
 );
 
-/// A kind of file with a design editor, such as a Rails routes file.
-pub trait DesignEditorProvider: 'static {
-    /// Whether it has a design editor for the file `buffer` holds.
+/// A kind of file with a visual editor, such as a Rails routes file.
+pub trait VisualEditorProvider: 'static {
+    /// Whether it has a visual editor for the file `buffer` holds.
     fn handles(&self, buffer: &Buffer, cx: &App) -> bool;
 
-    /// The design editor of `buffer`, which shows in place of its code.
+    /// The visual editor of `buffer`, which shows in place of its code.
     fn build(
         &self,
         workspace: &mut Workspace,
@@ -45,17 +48,17 @@ pub trait DesignEditorProvider: 'static {
         cx: &mut Context<Workspace>,
     ) -> Box<dyn ItemHandle>;
 
-    /// Where the code should show the selection of `design`, one of its
-    /// design editors, when the tab switches to the code.
-    fn code_point(&self, _design: &dyn ItemHandle, _cx: &App) -> Option<Point> {
+    /// Where the code should show the selection of `visual`, one of its
+    /// visual editors, when the tab switches to the code.
+    fn code_point(&self, _visual: &dyn ItemHandle, _cx: &App) -> Option<Point> {
         None
     }
 }
 
 #[derive(Default)]
-struct DesignEditors {
-    providers: Vec<Rc<dyn DesignEditorProvider>>,
-    /// The code editor each design editor took the place of, by the design
+struct VisualEditors {
+    providers: Vec<Rc<dyn VisualEditorProvider>>,
+    /// The code editor each visual editor took the place of, by the visual
     /// editor's item id, kept until the code shows again.
     replaced_code: HashMap<EntityId, ReplacedCode>,
     /// The code editors whose code was asked for, which stay code when they
@@ -64,44 +67,44 @@ struct DesignEditors {
 }
 
 struct ReplacedCode {
-    design: AnyWeakView,
+    visual: AnyWeakView,
     editor: Entity<Editor>,
-    provider: Rc<dyn DesignEditorProvider>,
+    provider: Rc<dyn VisualEditorProvider>,
 }
 
-impl Global for DesignEditors {}
+impl Global for VisualEditors {}
 
-impl DesignEditors {
-    /// Lets go of the code editors whose design editor or tab was closed.
+impl VisualEditors {
+    /// Lets go of the code editors whose visual editor or tab was closed.
     fn forget_closed(&mut self) {
         self.replaced_code
-            .retain(|_, replaced| replaced.design.upgrade().is_some());
+            .retain(|_, replaced| replaced.visual.upgrade().is_some());
         self.showing_code
             .retain(|_, editor| editor.upgrade().is_some());
     }
 }
 
 pub fn init(cx: &mut App) {
-    cx.default_global::<DesignEditors>();
+    cx.default_global::<VisualEditors>();
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         workspace.register_action(|workspace, _: &Toggle, window, cx| {
             let Some(item) = workspace.active_pane().read(cx).active_item() else {
                 return;
             };
-            if is_design_editor(item.item_id(), cx) {
+            if is_visual_editor(item.item_id(), cx) {
                 show_code(workspace, item.item_id(), window, cx);
             } else if let Some(editor) = item.act_as::<Editor>(cx)
-                && has_design_editor(editor.read(cx), cx)
+                && has_visual_editor(editor.read(cx), cx)
             {
-                show_design(workspace, &editor, window, cx);
+                show_visual(workspace, &editor, window, cx);
             } else {
-                workspace.show_error("This file has no design editor.".to_string(), cx);
+                workspace.show_error("This file has no visual editor.".to_string(), cx);
             }
         });
         let Some(window) = window else {
             return;
         };
-        // A file with a design editor opens in it.
+        // A file with a visual editor opens in it.
         cx.subscribe_in(
             &cx.entity(),
             window,
@@ -112,11 +115,11 @@ pub fn init(cx: &mut App) {
                 let Some(editor) = item.downcast::<Editor>() else {
                     return;
                 };
-                let opens_in_design = has_design_editor(editor.read(cx), cx)
-                    && !cx.try_global::<DesignEditors>().is_some_and(|editors| {
+                let opens_in_visual = has_visual_editor(editor.read(cx), cx)
+                    && !cx.try_global::<VisualEditors>().is_some_and(|editors| {
                         editors.showing_code.contains_key(&editor.entity_id())
                     });
-                if !opens_in_design {
+                if !opens_in_visual {
                     return;
                 }
                 // The pane that added it is still being updated.
@@ -124,7 +127,7 @@ pub fn init(cx: &mut App) {
                 window.defer(cx, move |window, cx| {
                     workspace
                         .update(cx, |workspace, cx| {
-                            show_design(workspace, &editor, window, cx);
+                            show_visual(workspace, &editor, window, cx);
                         })
                         .log_err();
                 });
@@ -135,38 +138,38 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// Adds a kind of file with a design editor.
-pub fn register(provider: impl DesignEditorProvider, cx: &mut App) {
-    cx.default_global::<DesignEditors>()
+/// Adds a kind of file with a visual editor.
+pub fn register(provider: impl VisualEditorProvider, cx: &mut App) {
+    cx.default_global::<VisualEditors>()
         .providers
         .push(Rc::new(provider));
 }
 
-fn provider_for(editor: &Editor, cx: &App) -> Option<Rc<dyn DesignEditorProvider>> {
+fn provider_for(editor: &Editor, cx: &App) -> Option<Rc<dyn VisualEditorProvider>> {
     let buffer = editor.buffer().read(cx).as_singleton()?;
     let buffer = buffer.read(cx);
-    cx.try_global::<DesignEditors>()?
+    cx.try_global::<VisualEditors>()?
         .providers
         .iter()
         .find(|provider| provider.handles(buffer, cx))
         .cloned()
 }
 
-/// Whether the file `editor` shows has a design editor.
-pub fn has_design_editor(editor: &Editor, cx: &App) -> bool {
+/// Whether the file `editor` shows has a visual editor.
+pub fn has_visual_editor(editor: &Editor, cx: &App) -> bool {
     provider_for(editor, cx).is_some()
 }
 
-/// Whether the item `item_id` is a design editor showing in place of code.
-pub fn is_design_editor(item_id: EntityId, cx: &App) -> bool {
-    cx.try_global::<DesignEditors>()
+/// Whether the item `item_id` is a visual editor showing in place of code.
+pub fn is_visual_editor(item_id: EntityId, cx: &App) -> bool {
+    cx.try_global::<VisualEditors>()
         .is_some_and(|editors| editors.replaced_code.contains_key(&item_id))
 }
 
-/// Shows the design editor of the file `editor` shows in its place, and
-/// returns it. `None` when the file has no design editor or `editor` isn't
+/// Shows the visual editor of the file `editor` shows in its place, and
+/// returns it. `None` when the file has no visual editor or `editor` isn't
 /// in a pane.
-pub fn show_design(
+pub fn show_visual(
     workspace: &mut Workspace,
     editor: &Entity<Editor>,
     window: &mut Window,
@@ -175,48 +178,48 @@ pub fn show_design(
     let provider = provider_for(editor.read(cx), cx)?;
     let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
     let pane = workspace.pane_for(editor)?;
-    let design = provider.build(workspace, buffer, window, cx);
-    let editors = cx.default_global::<DesignEditors>();
+    let visual = provider.build(workspace, buffer, window, cx);
+    let editors = cx.default_global::<VisualEditors>();
     editors.forget_closed();
     editors.showing_code.remove(&editor.entity_id());
     editors.replaced_code.insert(
-        design.item_id(),
+        visual.item_id(),
         ReplacedCode {
-            design: design.to_any_view().downgrade(),
+            visual: visual.to_any_view().downgrade(),
             editor: editor.clone(),
             provider,
         },
     );
-    replace_item(&pane, editor.item_id(), design.boxed_clone(), window, cx);
-    Some(design)
+    replace_item(&pane, editor.item_id(), visual.boxed_clone(), window, cx);
+    Some(visual)
 }
 
-/// Shows the code the design editor `design_id` took the place of in its
-/// place, with the cursor where the design's selection is, and returns the
+/// Shows the code the visual editor `visual_id` took the place of in its
+/// place, with the cursor where the visual editor's selection is, and returns the
 /// code's editor.
 pub fn show_code(
     workspace: &mut Workspace,
-    design_id: EntityId,
+    visual_id: EntityId,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<Entity<Editor>> {
-    let (pane, design) = workspace.panes().iter().find_map(|pane| {
-        let design = pane
+    let (pane, visual) = workspace.panes().iter().find_map(|pane| {
+        let visual = pane
             .read(cx)
             .items()
-            .find(|item| item.item_id() == design_id)?
+            .find(|item| item.item_id() == visual_id)?
             .boxed_clone();
-        Some((pane.clone(), design))
+        Some((pane.clone(), visual))
     })?;
-    let editors = cx.default_global::<DesignEditors>();
-    let replaced = editors.replaced_code.remove(&design_id)?;
+    let editors = cx.default_global::<VisualEditors>();
+    let replaced = editors.replaced_code.remove(&visual_id)?;
     editors
         .showing_code
         .insert(replaced.editor.entity_id(), replaced.editor.downgrade());
-    let point = replaced.provider.code_point(design.as_ref(), cx);
+    let point = replaced.provider.code_point(visual.as_ref(), cx);
     replace_item(
         &pane,
-        design_id,
+        visual_id,
         Box::new(replaced.editor.clone()),
         window,
         cx,
@@ -251,18 +254,18 @@ fn replace_item(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Showing {
-    Design,
+    Visual,
     Code,
 }
 
-/// The Design and Code switch at the top of a tab whose file has a design
+/// The Visual and Code switch at the top of a tab whose file has a visual
 /// editor.
-pub struct DesignEditorSwitch {
+pub struct VisualEditorSwitch {
     workspace: WeakEntity<Workspace>,
     active_item: Option<(Showing, Box<dyn ItemHandle>)>,
 }
 
-impl DesignEditorSwitch {
+impl VisualEditorSwitch {
     pub fn new(workspace: WeakEntity<Workspace>) -> Self {
         Self {
             workspace,
@@ -270,7 +273,7 @@ impl DesignEditorSwitch {
         }
     }
 
-    /// Shows the design or the code of the file in the active tab. It takes
+    /// Shows the visual editor or the code of the file in the active tab. It takes
     /// the switch as a weak handle and only reads it, because swapping the
     /// pane's items tells the switch the active item changed, which updates
     /// it.
@@ -286,9 +289,9 @@ impl DesignEditorSwitch {
                 Showing::Code => {
                     show_code(workspace, item.item_id(), window, cx);
                 }
-                Showing::Design => {
+                Showing::Visual => {
                     if let Some(editor) = item.act_as::<Editor>(cx) {
-                        show_design(workspace, &editor, window, cx);
+                        show_visual(workspace, &editor, window, cx);
                     }
                 }
             })
@@ -296,22 +299,22 @@ impl DesignEditorSwitch {
     }
 }
 
-impl EventEmitter<ToolbarItemEvent> for DesignEditorSwitch {}
+impl EventEmitter<ToolbarItemEvent> for VisualEditorSwitch {}
 
-impl ToolbarItemView for DesignEditorSwitch {
+impl ToolbarItemView for VisualEditorSwitch {
     fn set_active_pane_item(
         &mut self,
         active_pane_item: Option<&dyn ItemHandle>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
-        cx.default_global::<DesignEditors>().forget_closed();
+        cx.default_global::<VisualEditors>().forget_closed();
         self.active_item = active_pane_item.and_then(|item| {
-            if is_design_editor(item.item_id(), cx) {
-                return Some((Showing::Design, item.boxed_clone()));
+            if is_visual_editor(item.item_id(), cx) {
+                return Some((Showing::Visual, item.boxed_clone()));
             }
             let editor = item.act_as::<Editor>(cx)?;
-            has_design_editor(editor.read(cx), cx).then(|| (Showing::Code, item.boxed_clone()))
+            has_visual_editor(editor.read(cx), cx).then(|| (Showing::Code, item.boxed_clone()))
         });
         cx.notify();
         if self.active_item.is_some() {
@@ -322,13 +325,13 @@ impl ToolbarItemView for DesignEditorSwitch {
     }
 }
 
-impl Render for DesignEditorSwitch {
+impl Render for VisualEditorSwitch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some((showing, _)) = &self.active_item else {
             return div().into_any_element();
         };
         let selected_index = match showing {
-            Showing::Design => 0,
+            Showing::Visual => 0,
             Showing::Code => 1,
         };
         let this = cx.weak_entity();
@@ -340,7 +343,7 @@ impl Render for DesignEditorSwitch {
             .tooltip(move |_window, cx| {
                 ui::Tooltip::for_action(
                     match showing {
-                        Showing::Design => "Show Design",
+                        Showing::Visual => "Show Visual",
                         Showing::Code => "Show Code",
                     },
                     &Toggle,
@@ -348,16 +351,23 @@ impl Render for DesignEditorSwitch {
                 )
             })
         };
-        ToggleButtonGroup::single_row(
-            "design-editor-switch",
-            [
-                button("Design", Showing::Design),
-                button("Code", Showing::Code),
-            ],
-        )
-        .size(ToggleButtonGroupSize::Default)
-        .auto_width()
-        .selected_index(selected_index)
-        .into_any_element()
+        // The file's path follows in the same toolbar row, as far from the
+        // switch as the toolbar keeps it from the tab's edge.
+        div()
+            .pr(DynamicSpacing::Base08.rems(cx))
+            .child(
+                ToggleButtonGroup::single_row(
+                    "visual-editor-switch",
+                    [
+                        button("Visual", Showing::Visual),
+                        button("Code", Showing::Code),
+                    ],
+                )
+                .style(ToggleButtonGroupStyle::Filled)
+                .size(ToggleButtonGroupSize::Default)
+                .auto_width()
+                .selected_index(selected_index),
+            )
+            .into_any_element()
     }
 }

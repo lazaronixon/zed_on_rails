@@ -1,5 +1,5 @@
 [package]
-name = "design_editor"
+name = "visual_editor"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 workspace = true
 
 [lib]
-path = "src/design_editor.rs"
+path = "src/visual_editor.rs"
 doctest = false
 
 [dependencies]

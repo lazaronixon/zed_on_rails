@@ -259,7 +259,7 @@ fn refresh_project_tools(workspace: &Workspace, window: &mut Window, cx: &mut Co
 
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
-    design_editor::register(routes_editor::RoutesDesignEditor, cx);
+    visual_editor::register(routes_editor::RoutesVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.

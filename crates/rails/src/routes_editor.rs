@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use design_editor::DesignEditorProvider;
 use gpui::{
     Action as _, Anchor, App, ClickEvent, Context, DismissEvent, Entity, EntityId, EventEmitter,
-    FocusHandle, Focusable, KeyContext, MouseButton, MouseDownEvent, Pixels, Render, ScrollHandle,
-    Subscription, Task, WeakEntity, Window, actions, anchored, deferred,
+    FocusHandle, Focusable, Font, KeyContext, MouseButton, MouseDownEvent, Pixels, Render,
+    ScrollHandle, Subscription, Task, WeakEntity, Window, actions, anchored, deferred,
 };
+use visual_editor::VisualEditorProvider;
 
 actions!(
     routes_editor,
@@ -33,14 +33,16 @@ actions!(
         ShowRouteInCode,
     ]
 );
-use language::{Buffer, BufferEvent, Point};
+use language::{Buffer, BufferEvent, HighlightedText, Point};
 use lsp::LanguageServer;
 use project::{Project, lsp_store::OpenLspBufferHandle};
+use settings::Settings as _;
+use theme_settings::ThemeSettings;
 use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
 use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
 use workspace::{
-    ItemHandle, Workspace,
+    ItemHandle, ToolbarItemLocation, Workspace,
     item::{Item, ItemEvent, SaveOptions},
 };
 
@@ -1786,11 +1788,11 @@ fn option_removal(text: &str, option: Range<usize>) -> Range<usize> {
 
 // Opening the editor
 
-/// The design editor of routes files, which they open in, in place of their
+/// The visual editor of routes files, which they open in, in place of their
 /// code.
-pub(crate) struct RoutesDesignEditor;
+pub(crate) struct RoutesVisualEditor;
 
-impl DesignEditorProvider for RoutesDesignEditor {
+impl VisualEditorProvider for RoutesVisualEditor {
     fn handles(&self, buffer: &Buffer, _cx: &App) -> bool {
         buffer
             .file()
@@ -1809,8 +1811,8 @@ impl DesignEditorProvider for RoutesDesignEditor {
         Box::new(cx.new(|cx| RoutesEditor::new(workspace_handle, project, buffer, window, cx)))
     }
 
-    fn code_point(&self, design: &dyn ItemHandle, cx: &App) -> Option<Point> {
-        design
+    fn code_point(&self, visual: &dyn ItemHandle, cx: &App) -> Option<Point> {
+        visual
             .downcast::<RoutesEditor>()?
             .read(cx)
             .selected_point(cx)
@@ -2680,7 +2682,7 @@ impl RoutesEditor {
         cx.notify();
     }
 
-    /// Shows the code in place of this design, with the cursor on the
+    /// Shows the code in place of this visual editor, with the cursor on the
     /// selected route.
     fn show_in_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
@@ -2690,7 +2692,7 @@ impl RoutesEditor {
         window.defer(cx, move |window, cx| {
             workspace
                 .update(cx, |workspace, cx| {
-                    design_editor::show_code(workspace, item_id, window, cx);
+                    visual_editor::show_code(workspace, item_id, window, cx);
                 })
                 .log_err();
         });
@@ -2877,6 +2879,29 @@ impl Item for RoutesEditor {
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
         f(*event)
+    }
+
+    fn breadcrumb_location(&self, _cx: &App) -> ToolbarItemLocation {
+        ToolbarItemLocation::PrimaryLeft
+    }
+
+    /// The file's path, as the code editor shows it, so it stays put when
+    /// the tab switches between the visual editor and the code.
+    fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
+        let include_root = self.project.read(cx).visible_worktrees(cx).count() > 1;
+        let path = self
+            .buffer
+            .read(cx)
+            .snapshot()
+            .resolve_file_path(include_root, cx)?;
+        let font = ThemeSettings::get_global(cx).buffer_font.clone();
+        Some((
+            vec![HighlightedText {
+                text: path.into(),
+                highlights: Vec::new(),
+            }],
+            Some(font),
+        ))
     }
 
     fn is_dirty(&self, cx: &App) -> bool {
