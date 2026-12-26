@@ -26,6 +26,9 @@ pub(crate) enum Source {
     /// The public methods of the file, or the resource actions when it has
     /// none.
     Actions,
+    /// The methods a callback, a condition or a handler can name: those the
+    /// file defines and those it may inherit.
+    Methods,
     /// The columns of the file's model, or of a controller's resource.
     Columns,
     /// What a model's validations can name: its columns, associations and
@@ -75,6 +78,8 @@ pub(crate) struct ProjectFacts {
     /// The table of the file's model, or of a controller's resource.
     table: String,
     public_methods: Vec<String>,
+    /// Every method the file defines, public or not.
+    file_methods: Vec<String>,
     /// Attributes the file declares that have no column, such as those of
     /// `attr_accessor` or `has_secure_password`.
     virtual_attributes: Vec<String>,
@@ -82,6 +87,7 @@ pub(crate) struct ProjectFacts {
     typed_attributes: Vec<String>,
     file_associations: Vec<Association>,
     tables: HashMap<String, Vec<String>>,
+    column_types: HashMap<String, HashMap<String, String>>,
     models: Vec<String>,
     model_associations: HashMap<String, Vec<Association>>,
     /// Methods a class may inherit: those of the `application_*.rb` base
@@ -242,6 +248,7 @@ impl ProjectFacts {
         let table = explicit_table_name(text).unwrap_or_else(|| table_for_class(&class));
         Self {
             public_methods: public_methods(text),
+            file_methods: defined_methods(text),
             virtual_attributes: virtual_attributes(text),
             typed_attributes: typed_attributes(text),
             file_associations: associations(text),
@@ -256,7 +263,9 @@ impl ProjectFacts {
             let fs = fs.clone();
             async move { fs.load(&path).await.ok().unwrap_or_default() }
         };
-        self.tables = schema_tables(&load("db/schema.rb").await);
+        let schema = load("db/schema.rb").await;
+        self.tables = schema_tables(&schema);
+        self.column_types = schema_column_types(&schema);
         self.storage_services = yaml_top_keys(&load("config/storage.yml").await);
         self.databases = database_names(&load("config/database.yml").await);
 
@@ -331,6 +340,20 @@ impl ProjectFacts {
                 .map(|action| action.to_string())
                 .collect(),
             Source::Actions => owned(&self.public_methods),
+            Source::Methods => {
+                let mut methods = self
+                    .file_methods
+                    .iter()
+                    .filter(|method| !method.starts_with("self."))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for method in &self.inherited_methods {
+                    if !methods.contains(method) {
+                        methods.push(method.clone());
+                    }
+                }
+                methods
+            }
             Source::Columns => self.columns().to_vec(),
             Source::Attributes => {
                 let mut attributes = self.columns().to_vec();
@@ -396,6 +419,14 @@ impl ProjectFacts {
             .get(&self.table)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    /// The type of the column `name` of the file's model, as in `string`.
+    pub(crate) fn column_type(&self, name: &str) -> Option<&str> {
+        self.column_types
+            .get(&self.table)?
+            .get(name)
+            .map(String::as_str)
     }
 
     pub(crate) fn columns_of_model(&self, class: &str) -> Vec<String> {
@@ -648,8 +679,26 @@ fn associations(text: &str) -> Vec<Association> {
 
 /// The tables `db/schema.rb` creates, with their columns.
 fn schema_tables(schema: &str) -> HashMap<String, Vec<String>> {
+    schema_columns(schema)
+        .into_iter()
+        .map(|(table, columns)| {
+            let names = columns.into_iter().map(|(name, _)| name).collect();
+            (table, names)
+        })
+        .collect()
+}
+
+/// The types of the columns of each table, as in `string` for `t.string "email"`.
+fn schema_column_types(schema: &str) -> HashMap<String, HashMap<String, String>> {
+    schema_columns(schema)
+        .into_iter()
+        .map(|(table, columns)| (table, columns.into_iter().collect()))
+        .collect()
+}
+
+fn schema_columns(schema: &str) -> HashMap<String, Vec<(String, String)>> {
     let mut tables = HashMap::new();
-    let mut current: Option<(String, Vec<String>)> = None;
+    let mut current: Option<(String, Vec<(String, String)>)> = None;
     for line in schema.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("create_table ") {
@@ -660,11 +709,16 @@ fn schema_tables(schema: &str) -> HashMap<String, Vec<String>> {
                 tables.insert(name, columns);
             }
         } else if let Some((_, columns)) = current.as_mut()
-            && line.starts_with("t.")
-            && !line.starts_with("t.index")
+            && let Some(definition) = line.strip_prefix("t.")
+            && !definition.starts_with("index")
             && let Some(column) = quoted(line)
         {
-            columns.push(column);
+            let column_type = definition
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            columns.push((column, column_type));
         }
     }
     tables
@@ -915,6 +969,36 @@ end
                 "account_id".to_string(),
                 "created_at".to_string()
             ])
+        );
+        let types = schema_column_types(schema);
+        let users = types.get("users");
+        assert_eq!(
+            users
+                .and_then(|columns| columns.get("email"))
+                .map(String::as_str),
+            Some("string")
+        );
+        assert_eq!(
+            users
+                .and_then(|columns| columns.get("account_id"))
+                .map(String::as_str),
+            Some("bigint")
+        );
+    }
+
+    #[test]
+    fn test_methods_source() {
+        let mut facts = ProjectFacts::of_file(
+            "class Post < ApplicationRecord\n  def publish\n  end\n\n  def self.recent\n  end\n\n  private\n\n  def set_slug\n  end\nend\n",
+        );
+        facts.inherited_methods = vec!["publish".to_string(), "current_user".to_string()];
+        assert_eq!(
+            facts.items(Source::Methods),
+            vec![
+                "publish".to_string(),
+                "set_slug".to_string(),
+                "current_user".to_string()
+            ]
         );
     }
 

@@ -439,17 +439,17 @@ fn open_insert_code_picker(
 ) {
     let mut choices = vec![
         CommandChoice {
-            label: "Active Record Validations".to_string(),
+            label: "Active Record Validation".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(ValidationDialog::toggle),
         },
         CommandChoice {
-            label: "Active Record Callbacks".to_string(),
+            label: "Active Record Callback".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(CallbackDialog::toggle),
         },
         CommandChoice {
-            label: "Active Record Associations".to_string(),
+            label: "Active Record Association".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(AssociationDialog::toggle),
         },
@@ -504,17 +504,17 @@ fn open_insert_code_picker(
             run: ChoiceRun::OpenDialog(ComposedOfDialog::toggle),
         },
         CommandChoice {
-            label: "Active Model Attributes".to_string(),
+            label: "Active Model Attribute".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(AttributeDialog::toggle),
         },
         CommandChoice {
-            label: "Active Model Callbacks".to_string(),
+            label: "Active Model Define Model Callbacks".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(ModelCallbacksDialog::toggle),
         },
         CommandChoice {
-            label: "Active Model Validations".to_string(),
+            label: "Active Model Validation".to_string(),
             detail: String::new(),
             run: ChoiceRun::OpenDialog(ValidationDialog::toggle_active_model),
         },
@@ -555,6 +555,10 @@ fn open_insert_code_picker(
         return;
     }
     let recent = recent_insert_code(cx);
+    let names = choices
+        .iter()
+        .map(|choice| declarations::framework(&choice.label).2.to_string())
+        .collect::<Vec<_>>();
     let mut entries = choices
         .into_iter()
         .map(|choice| {
@@ -564,11 +568,20 @@ fn open_insert_code_picker(
                     .iter()
                     .position(|label| *label == choice.label)
                     .unwrap_or(usize::MAX),
+                declarations::common_rank(place, &choice.label),
                 framework_position,
                 name.to_string(),
             );
+            // Entries of two frameworks can share a name, such as Active
+            // Record's and Active Model's Validation in a model.
+            let shared_name = names.iter().filter(|other| *other == name).count() > 1;
+            let label = if shared_name {
+                format!("{name} ({framework})")
+            } else {
+                name.to_string()
+            };
             let shown = CommandChoice {
-                label: name.to_string(),
+                label,
                 detail: format!("{framework} · {}", declarations::methods(&choice.label)),
                 run: choice.run,
             };
@@ -3053,7 +3066,10 @@ impl PickerDelegate for CommandPickerDelegate {
     ) -> Task<()> {
         let typed = query.trim();
         let query = typed.to_lowercase();
-        self.matches = self
+        // Choices whose label matches come before those only their detail
+        // matches, so typing a name finds it before the entries that merely
+        // mention it.
+        let (label_matches, detail_matches): (Vec<_>, Vec<_>) = self
             .choices
             .iter()
             .enumerate()
@@ -3061,6 +3077,10 @@ impl PickerDelegate for CommandPickerDelegate {
                 choice.label.to_lowercase().contains(&query)
                     || choice.detail.to_lowercase().contains(&query)
             })
+            .partition(|(_, choice)| choice.label.to_lowercase().contains(&query));
+        self.matches = label_matches
+            .into_iter()
+            .chain(detail_matches)
             .map(|(index, _)| index)
             .collect();
         self.typed_choice = self

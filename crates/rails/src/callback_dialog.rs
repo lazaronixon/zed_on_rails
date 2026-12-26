@@ -11,9 +11,10 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    project_facts::ProjectFacts,
+    combo_box::combo_box,
+    project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
-    validation_dialog::{condition_option, is_identifier},
+    validation_dialog::{condition_option, is_identifier, words},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,9 +156,9 @@ pub enum RunOn {
 impl RunOn {
     fn label(self) -> &'static str {
         match self {
-            Self::Create => "On create",
-            Self::Update => "On update",
-            Self::Destroy => "On destroy",
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Destroy => "destroy",
         }
     }
 
@@ -173,12 +174,13 @@ impl RunOn {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallbackOptions {
     pub event: CallbackEvent,
+    /// The names of the methods the callback calls, separated by spaces.
     pub method_name: String,
     /// The `on:` values picked; none means the callback always runs.
     pub run_on: Vec<RunOn>,
-    /// A method name.
+    /// Method names or a lambda.
     pub if_condition: String,
-    /// A method name.
+    /// Method names or a lambda.
     pub unless_condition: String,
     /// Runs this callback before the ones declared earlier.
     pub prepend: bool,
@@ -187,14 +189,18 @@ pub struct CallbackOptions {
 impl CallbackOptions {
     /// The Ruby code for this callback, or what is missing to write it.
     pub fn code(&self) -> Result<String, &'static str> {
-        let method_name = self.method_name.trim().trim_start_matches(':');
-        if method_name.is_empty() {
+        let methods = words(&self.method_name);
+        if methods.is_empty() {
             return Err("Enter the name of the method.");
         }
-        if !is_identifier(method_name) {
+        if !methods.iter().all(|method| is_identifier(method)) {
             return Err("The method name must be a Ruby identifier.");
         }
-        let mut declaration = format!("{} :{method_name}", self.event.name());
+        let methods = methods
+            .iter()
+            .map(|method| format!(":{method}"))
+            .collect::<Vec<_>>();
+        let mut declaration = format!("{} {}", self.event.name(), methods.join(", "));
         let run_on: Vec<&str> = self
             .event
             .run_on_choices()
@@ -360,42 +366,97 @@ impl CallbackDialog {
                 ),
             ),
             settings_layout::row(
-                "Method name",
-                Some("The method the callback calls.".into()),
-                settings_layout::text_input(&self.method_name_input),
+                "Methods",
+                Some(
+                    "The methods the callback calls. Those the file lacks are added as private methods."
+                        .into(),
+                ),
+                combo_box(
+                    "callback-methods",
+                    &self.method_name_input,
+                    self.facts.items(Source::Methods),
+                    true,
+                    window,
+                    cx,
+                ),
             ),
         ];
         settings_layout::group("Callback", rows, cx)
     }
 
-    fn render_options_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_options_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let mut rows = Vec::new();
-        for run_on in self.event.run_on_choices() {
-            let set: fn(&mut Self, bool) = match run_on {
-                RunOn::Create => |this, value| this.set_run_on(RunOn::Create, value),
-                RunOn::Update => |this, value| this.set_run_on(RunOn::Update, value),
-                RunOn::Destroy => |this, value| this.set_run_on(RunOn::Destroy, value),
-            };
+        let run_on_choices = self.event.run_on_choices();
+        if !run_on_choices.is_empty() {
+            let picked = run_on_choices
+                .iter()
+                .filter(|run_on| self.run_on.contains(run_on))
+                .map(|run_on| SharedString::from(run_on.label()))
+                .collect::<Vec<_>>();
+            let this = cx.weak_entity();
             rows.push(settings_layout::row(
-                run_on.label(),
-                Some("Leave every On switch off to run it always.".into()),
-                settings_layout::switch(
-                    SharedString::from(format!("run-on-{}", run_on.label())),
-                    self.run_on.contains(run_on),
-                    cx.weak_entity(),
-                    set,
+                "On",
+                Some("The changes it runs for. Pick none to run it always.".into()),
+                settings_layout::multi_select(
+                    "callback-on",
+                    run_on_choices
+                        .iter()
+                        .map(|run_on| SharedString::from(run_on.label()))
+                        .collect(),
+                    &picked,
+                    "Always",
+                    Rc::new(move |label, _, cx| {
+                        let Some(run_on) = run_on_choices
+                            .iter()
+                            .find(|run_on| run_on.label() == label.as_ref())
+                        else {
+                            return;
+                        };
+                        this.update(cx, |this, cx| {
+                            let selected = !this.run_on.contains(run_on);
+                            this.set_run_on(*run_on, selected);
+                            cx.notify();
+                        })
+                        .log_err();
+                    }),
+                    window,
+                    cx,
                 ),
             ));
         }
         rows.push(settings_layout::row(
             "If",
-            Some("A method. The callback only runs when it returns true.".into()),
-            settings_layout::text_input(&self.if_input),
+            Some(
+                "Methods, or a lambda such as -> { published? }. The callback only runs when they return true. Leave empty to always run."
+                    .into(),
+            ),
+            combo_box(
+                "callback-if",
+                &self.if_input,
+                self.facts.items(Source::Methods),
+                true,
+                window,
+                cx,
+            ),
         ));
         rows.push(settings_layout::row(
             "Unless",
-            Some("A method. The callback is skipped when it returns true.".into()),
-            settings_layout::text_input(&self.unless_input),
+            Some(
+                "Methods, or a lambda. The callback is skipped when they return true. Leave empty to always run."
+                    .into(),
+            ),
+            combo_box(
+                "callback-unless",
+                &self.unless_input,
+                self.facts.items(Source::Methods),
+                true,
+                window,
+                cx,
+            ),
         ));
         rows.push(settings_layout::row(
             "Prepend",
@@ -420,33 +481,25 @@ impl Focusable for CallbackDialog {
 
 impl Render for CallbackDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let mut items = self.render_callback_section(window, cx);
-        items.extend(self.render_options_section(cx));
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        items.extend(self.render_options_section(window, cx));
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsCallbackDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -463,9 +516,9 @@ impl Render for CallbackDialog {
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
-                            )
+                            .start_slot::<Label>(error.map(|error| {
+                                Label::new(error).size(LabelSize::Small).color(Color::Error)
+                            }))
                             .end_slot(
                                 h_flex()
                                     .gap_1()
@@ -477,6 +530,7 @@ impl Render for CallbackDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),
@@ -553,7 +607,19 @@ mod tests {
                 ..callback(CallbackEvent::BeforeSave, "normalize_email")
             }
             .code(),
-            Err("If and Unless take a method name.")
+            Err("If and Unless take method names or a lambda.")
+        );
+    }
+
+    #[test]
+    fn test_several_methods() {
+        assert_eq!(
+            CallbackOptions {
+                if_condition: "-> { email_changed? }".to_string(),
+                ..callback(CallbackEvent::BeforeSave, "normalize_email strip_name")
+            }
+            .code(),
+            Ok("before_save :normalize_email, :strip_name, if: -> { email_changed? }".to_string())
         );
     }
 

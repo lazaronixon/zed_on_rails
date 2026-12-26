@@ -1,7 +1,7 @@
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -9,6 +9,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::combo_box,
+    project_facts::{ProjectFacts, Source},
     settings_layout::{self, ScrollingContent},
     validation_dialog::{is_identifier, method_option, words},
 };
@@ -80,6 +82,8 @@ pub(crate) struct NestedAttributesDialog {
     allow_destroy: bool,
     update_only: bool,
     error: Option<SharedString>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl NestedAttributesDialog {
@@ -99,6 +103,10 @@ impl NestedAttributesDialog {
 
     fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            }),
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -147,12 +155,23 @@ impl NestedAttributesDialog {
             .log_err();
     }
 
-    fn render_nested_attributes_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_nested_attributes_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let rows = vec![
             settings_layout::row(
                 "Associations",
-                Some("Separated by spaces or commas.".into()),
-                settings_layout::text_input(&self.associations_input),
+                Some("The associations whose attributes the record accepts.".into()),
+                combo_box(
+                    "nested-associations",
+                    &self.associations_input,
+                    self.facts.items(Source::FileAssociations),
+                    true,
+                    window,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Allow destroy",
@@ -167,14 +186,23 @@ impl NestedAttributesDialog {
             settings_layout::row(
                 "Reject if",
                 Some(
-                    "Optional. all_blank, or a method that takes the attributes and returns true to skip them."
+                    "all_blank, or a method that takes the attributes and returns true to skip them. Leave empty to accept every record."
                         .into(),
                 ),
-                settings_layout::text_input(&self.reject_if_input),
+                combo_box(
+                    "nested-reject-if",
+                    &self.reject_if_input,
+                    std::iter::once("all_blank".to_string())
+                        .chain(self.facts.items(Source::Methods))
+                        .collect(),
+                    false,
+                    window,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Limit",
-                Some("Optional. The most records accepted at once.".into()),
+                Some("The most records accepted at once. Leave empty for no limit.".into()),
                 settings_layout::text_input(&self.limit_input),
             ),
             settings_layout::row(
@@ -188,7 +216,7 @@ impl NestedAttributesDialog {
                 ),
             ),
         ];
-        settings_layout::group("Nested Attributes", rows, cx)
+        settings_layout::group("Nested attributes", rows, cx)
     }
 }
 
@@ -203,33 +231,25 @@ impl Focusable for NestedAttributesDialog {
 }
 
 impl Render for NestedAttributesDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
-        let items = self.render_nested_attributes_section(cx);
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
+        let items = self.render_nested_attributes_section(window, cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsNestedAttributesDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -249,7 +269,11 @@ impl Render for NestedAttributesDialog {
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
+                                error.map(|error| {
+                                    Label::new(error)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error)
+                                }),
                             )
                             .end_slot(
                                 h_flex()
@@ -262,6 +286,7 @@ impl Render for NestedAttributesDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),

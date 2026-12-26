@@ -182,16 +182,18 @@ pub(crate) fn places(label: &str) -> &'static [Place] {
 /// shown beside it so it can be found by the method's name.
 pub(crate) fn methods(label: &str) -> &'static str {
     match label {
-        "Active Record Validations" => "validates · validate · validates_associated",
-        "Active Record Callbacks" => {
+        "Active Record Validation" => {
+            "validates · validate · validates_associated · validates_with · validates_each"
+        }
+        "Active Record Callback" => {
             "before_validation · after_validation · before_save · around_save · after_save · \
              before_create · around_create · after_create · before_update · around_update · \
              after_update · before_destroy · around_destroy · after_destroy · after_commit · \
              after_create_commit · after_update_commit · after_save_commit · \
              after_destroy_commit · after_rollback · after_initialize · after_find · after_touch"
         }
-        "Active Record Associations" => "belongs_to · has_many · has_one · has_and_belongs_to_many",
-        "Active Record Scope" => "scope",
+        "Active Record Association" => "belongs_to · has_many · has_one · has_and_belongs_to_many",
+        "Active Record Scope" => "scope · default_scope",
         "Active Record Enum" => "enum",
         "Active Record Secure Token" => "has_secure_token",
         "Active Record Encryption" => "encrypts",
@@ -201,9 +203,9 @@ pub(crate) fn methods(label: &str) -> &'static str {
         "Active Record Store" => "store · store_accessor",
         "Active Record Delegated Type" => "delegated_type",
         "Active Record Composed Of" => "composed_of",
-        "Active Model Attributes" => "attribute",
-        "Active Model Callbacks" => "define_model_callbacks",
-        "Active Model Validations" => "validates · validate",
+        "Active Model Attribute" => "attribute",
+        "Active Model Define Model Callbacks" => "define_model_callbacks",
+        "Active Model Validation" => "validates · validate · validates_with · validates_each",
         "Active Model Secure Password" => "has_secure_password",
         "Active Model Normalization" => "normalizes",
         "Active Storage Attachment" => "has_one_attached · has_many_attached",
@@ -224,7 +226,7 @@ pub(crate) fn methods(label: &str) -> &'static str {
              cattr_writer · thread_mattr_accessor · thread_cattr_accessor"
         }
         "Active Support Concern" => "extend ActiveSupport::Concern · included · class_methods",
-        "Active Support Callbacks" => "define_callbacks · set_callback · skip_callback",
+        "Active Support Define Callbacks" => "define_callbacks · set_callback · skip_callback",
         "Active Support Rescue From" => "rescue_from",
         "Active Support Current Attributes" => "attribute · before_reset · resets",
         "Active Support Deprecate" => "deprecate",
@@ -237,7 +239,6 @@ pub(crate) fn methods(label: &str) -> &'static str {
         "Active Record Implicit Order Column" => "self.implicit_order_column",
         "Active Record Locking Column" => "self.locking_column",
         "Active Record Strict Loading by Default" => "self.strict_loading_by_default",
-        "Active Record Default Scope" => "default_scope",
         "Active Record Readonly Attributes" => "attr_readonly",
         "Active Record Alias Attribute" => "alias_attribute",
         "Active Record Filter Attributes" => "self.filter_attributes",
@@ -249,11 +250,12 @@ pub(crate) fn methods(label: &str) -> &'static str {
             "attribute_method_prefix · attribute_method_suffix · attribute_method_affix · \
              define_attribute_methods"
         }
-        "Action Controller Callbacks" => {
+        "Action Controller Callback" => {
             "before_action · after_action · around_action · prepend_before_action · \
              prepend_after_action · prepend_around_action · skip_before_action · \
              skip_after_action · skip_around_action"
         }
+        "Action Controller Allow Unauthenticated Access" => "allow_unauthenticated_access",
         "Action Controller Forgery Protection" => "protect_from_forgery · skip_forgery_protection",
         "Action Controller Helper Method" => "helper_method",
         "Action Controller Helper" => "helper · clear_helpers",
@@ -271,26 +273,26 @@ pub(crate) fn methods(label: &str) -> &'static str {
         "Importmap Pin" => "pin",
         "Importmap Pin All From" => "pin_all_from",
         "Action Mailer Default" => "default",
-        "Action Mailer Callbacks" => {
+        "Action Mailer Callback" => {
             "before_action · after_action · around_action · before_deliver · after_deliver · \
              around_deliver"
         }
         "Active Job Queue" => "queue_as · queue_with_priority",
         "Active Job Retry On" => "retry_on",
         "Active Job Discard On" => "discard_on",
-        "Active Job Callbacks" => {
+        "Active Job Callback" => {
             "before_enqueue · after_enqueue · around_enqueue · before_perform · after_perform · \
              around_perform · after_discard"
         }
         "Solid Queue Limits Concurrency" => "limits_concurrency",
         "Action Cable Identified By" => "identified_by",
-        "Action Cable Callbacks" => {
+        "Action Cable Callback" => {
             "before_subscribe · after_subscribe · before_unsubscribe · after_unsubscribe · \
              before_command · after_command · around_command"
         }
         "Action Cable Periodically" => "periodically",
         "Action Mailbox Routing" => "routing",
-        "Action Mailbox Callbacks" => "before_processing · after_processing · around_processing",
+        "Action Mailbox Callback" => "before_processing · after_processing · around_processing",
         "Routes Resources" => "resources · resource",
         "Routes Namespace" => "namespace",
         "Routes Scope" => "scope",
@@ -313,9 +315,116 @@ pub(crate) fn methods(label: &str) -> &'static str {
         "Stimulus Value Changed Callback" => "valueChanged",
         "Stimulus Outlet Callbacks" => "outletConnected · outletDisconnected",
         "Stimulus Action" => "data-action",
-        "Stimulus Loading" => "static shouldLoad · static afterLoad",
+        "Stimulus Loading Callbacks" => "static shouldLoad · static afterLoad",
         _ => "",
     }
+}
+
+/// The Insert Code entries used most in each kind of file, most used first,
+/// by their names without the framework; Insert Code lists them before the
+/// rest.
+const COMMON: &[(Place, &[&str])] = &[
+    (
+        Place::Model,
+        &[
+            "Association",
+            "Validation",
+            "Callback",
+            "Scope",
+            "Enum",
+            "Attachment",
+            "Rich Text",
+            "Normalization",
+            "Secure Password",
+            "Delegate",
+            "Broadcast",
+            "Encryption",
+            "Store",
+            "Serialize",
+        ],
+    ),
+    (
+        Place::Controller,
+        &[
+            "Callback",
+            "Rescue From",
+            "Allow Unauthenticated Access",
+            "Rate Limit",
+            "Allow Browser",
+            "Layout",
+            "Helper Method",
+        ],
+    ),
+    (Place::Mailer, &["Default", "Callback", "Layout", "Helper"]),
+    (
+        Place::Job,
+        &[
+            "Queue",
+            "Retry On",
+            "Discard On",
+            "Limits Concurrency",
+            "Callback",
+        ],
+    ),
+    (
+        Place::Channel,
+        &["Callback", "Periodically", "Identified By"],
+    ),
+    (Place::Mailbox, &["Routing", "Callback"]),
+    (
+        Place::Routes,
+        &[
+            "Resources",
+            "Root",
+            "Route",
+            "Namespace",
+            "Scope",
+            "Mount",
+            "Redirect",
+            "Concern",
+        ],
+    ),
+    (
+        Place::Stimulus,
+        &[
+            "Targets",
+            "Values",
+            "Lifecycle Callbacks",
+            "Action",
+            "Classes",
+            "Outlets",
+        ],
+    ),
+    (Place::Importmap, &["Pin", "Pin All From"]),
+    (
+        Place::Plain,
+        &[
+            "Attribute Accessors",
+            "Include Module",
+            "Delegate",
+            "Visibility",
+            "Attribute",
+            "Validation",
+        ],
+    ),
+];
+
+/// Where the Insert Code entry labeled `label` comes in the entries used
+/// most in a file of kind `place`; after all of them when it isn't one.
+pub(crate) fn common_rank(place: Place, label: &str) -> usize {
+    let (_, framework_name, name) = framework(label);
+    let common = COMMON
+        .iter()
+        .find(|(common_place, _)| *common_place == place)
+        .map_or(&[][..], |(_, names)| *names);
+    // In a model, Active Model's validations come after Active Record's.
+    if place == Place::Model && framework_name == "Active Model" && name == "Validation" {
+        return common.len();
+    }
+    common
+        .iter()
+        .position(|common_name| *common_name == name)
+        .unwrap_or(common.len())
 }
 
 pub(crate) struct Declaration {
@@ -498,15 +607,17 @@ fn condition_fields() -> [OptionField; 2] {
         OptionField::text(
             "if",
             "If",
-            "A method. It only applies when the method returns true. Leave empty to always apply.",
+            "Methods, or a lambda such as -> { published? }; it only applies when they return true. Leave empty to always apply.",
             "admin?",
-        ),
+        )
+        .suggest(Source::Methods, true),
         OptionField::text(
             "unless",
             "Unless",
-            "A method. It's skipped when the method returns true. Leave empty to always apply.",
+            "Methods, or a lambda such as -> { draft? }; it's skipped when they return true. Leave empty to always apply.",
             "",
-        ),
+        )
+        .suggest(Source::Methods, true),
     ]
 }
 
@@ -533,8 +644,8 @@ fn kind_field(kinds: &[&str], description: &'static str) -> OptionField {
     OptionField::choice("kind", "Kind", description, choices(kinds))
 }
 
-fn methods_field(description: &'static str) -> OptionField {
-    OptionField::text("methods", "Methods", description, "set_record")
+fn methods_field(description: &'static str, placeholder: &'static str) -> OptionField {
+    OptionField::text("methods", "Methods", description, placeholder).suggest(Source::Methods, true)
 }
 
 /// A callback declaration: a kind, the methods it calls, and the options
@@ -542,7 +653,7 @@ fn methods_field(description: &'static str) -> OptionField {
 fn callback_code(values: &OptionValues, with_actions: bool) -> Code {
     let methods = names(
         values.text("methods"),
-        "Name the methods the callback calls.",
+        "Enter the methods the callback calls.",
     )?;
     let mut arguments = symbols(&methods);
     if with_actions {
@@ -569,12 +680,7 @@ fn attribute_accessors_fields() -> Vec<OptionField> {
             &["attr_accessor", "attr_reader", "attr_writer"],
             "A reader and a writer, only a reader, or only a writer.",
         ),
-        OptionField::text(
-            "names",
-            "Attributes",
-            "Names separated by spaces or commas.",
-            "name email",
-        ),
+        OptionField::text("names", "Attributes", "The names to declare.", "name email"),
     ]
 }
 
@@ -589,12 +695,7 @@ fn module_inclusion_fields() -> Vec<OptionField> {
             &["include", "extend", "prepend"],
             "Instance methods, class methods, or methods that run before the class's own.",
         ),
-        OptionField::text(
-            "modules",
-            "Modules",
-            "Module names separated by spaces or commas.",
-            "Comparable",
-        ),
+        OptionField::text("modules", "Modules", "The modules to add.", "Comparable"),
     ]
 }
 
@@ -608,8 +709,8 @@ fn module_inclusion_code(values: &OptionValues) -> Code {
 
 fn alias_fields() -> Vec<OptionField> {
     vec![
-        OptionField::text("new", "New Name", "The name to add.", "full_name"),
-        OptionField::text("old", "Existing Name", "The name it stands for.", "name"),
+        OptionField::text("new", "New name", "The name to add.", "full_name"),
+        OptionField::text("old", "Existing name", "The name it stands for.", "name"),
     ]
 }
 
@@ -625,7 +726,7 @@ fn alias_code(method: &'static str) -> impl Fn(&OptionValues) -> Code {
         )?;
         match (new.as_slice(), old.as_slice()) {
             ([new], [old]) => Ok(format!("{method} :{new}, :{old}")),
-            _ => Err("Type one name in each field."),
+            _ => Err("Enter one name in each field."),
         }
     }
 }
@@ -651,24 +752,25 @@ fn visibility_fields() -> Vec<OptionField> {
         OptionField::text(
             "names",
             "Methods",
-            "Separated by spaces or commas. Leave empty to apply to the methods defined after it.",
+            "The methods it applies to. Leave empty to apply to the methods defined after it.",
             "",
         )
+        .suggest(Source::Methods, true)
         .shown_when(
             "kind",
             &["private", "protected", "public", "module_function"],
         ),
         OptionField::text(
             "class_methods",
-            "Class Methods",
-            "Separated by spaces or commas.",
+            "Class methods",
+            "The class methods it applies to.",
             "build",
         )
         .shown_when("kind", &["private_class_method", "public_class_method"]),
         OptionField::text(
             "constants",
             "Constants",
-            "The constants to make private, separated by spaces or commas.",
+            "The constants to make private.",
             "DEFAULTS",
         )
         .shown_when("kind", &["private_constant"]),
@@ -680,17 +782,17 @@ fn visibility_code(values: &OptionValues) -> Code {
     if kind == "private_constant" {
         let constants = constants(
             values.text("constants"),
-            "Name the constants to make private.",
+            "Enter the constants to make private.",
         )?;
         return Ok(call(kind, symbols(&constants)));
     }
     if kind.ends_with("_class_method") {
-        let names = names(values.text("class_methods"), "Name the class methods.")?;
+        let names = names(values.text("class_methods"), "Enter the class methods.")?;
         return Ok(call(kind, symbols(&names)));
     }
     let names = optional_names(values.text("names"), "Names must be method names.")?;
     if names.is_empty() && kind.ends_with("_class_method") {
-        return Err("Name the class methods.");
+        return Err("Enter the class methods.");
     }
     Ok(call(kind, symbols(&names)))
 }
@@ -704,7 +806,7 @@ fn delegate_fields() -> Vec<OptionField> {
         OptionField::text(
             "delegated",
             "Methods",
-            "The methods to forward, separated by spaces or commas.",
+            "The methods to forward.",
             "name email",
         ),
         OptionField::text(
@@ -717,18 +819,18 @@ fn delegate_fields() -> Vec<OptionField> {
             "prefix_kind",
             "Prefix",
             "What goes before the delegated methods' names.",
-            choices(&["None", "Target's Name", "Custom"]),
+            choices(&["None", "Target's name", "Custom"]),
         ),
         OptionField::text(
             "prefix",
-            "Custom Prefix",
+            "Custom prefix",
             "The methods are named prefix_method.",
             "author",
         )
         .shown_when("prefix_kind", &["Custom"]),
         OptionField::switch(
             "allow_nil",
-            "Allow Nil",
+            "Allow nil",
             "Return nil instead of raising when the target is nil.",
             false,
         ),
@@ -752,11 +854,11 @@ fn delegation_target(text: &str) -> Result<String, &'static str> {
 }
 
 fn delegate_code(values: &OptionValues) -> Code {
-    let methods = names(values.text("delegated"), "Name the methods to delegate.")?;
+    let methods = names(values.text("delegated"), "Enter the methods to delegate.")?;
     let mut arguments = symbols(&methods);
     arguments.push(format!("to: {}", delegation_target(values.text("to"))?));
     match values.choice("prefix_kind") {
-        "Target's Name" => arguments.push("prefix: true".to_string()),
+        "Target's name" => arguments.push("prefix: true".to_string()),
         "Custom" => match values.text("prefix").trim_start_matches(':') {
             prefix if is_identifier(prefix) => arguments.push(format!("prefix: :{prefix}")),
             _ => return Err("The prefix must be a Ruby identifier, such as author."),
@@ -782,7 +884,7 @@ fn delegate_missing_to_fields() -> Vec<OptionField> {
         ),
         OptionField::switch(
             "allow_nil",
-            "Allow Nil",
+            "Allow nil",
             "Return nil instead of raising when the target is nil.",
             false,
         ),
@@ -808,22 +910,17 @@ fn default_field() -> OptionField {
 
 fn class_attribute_fields() -> Vec<OptionField> {
     vec![
-        OptionField::text(
-            "names",
-            "Attributes",
-            "Names separated by spaces or commas.",
-            "settings",
-        ),
+        OptionField::text("names", "Attributes", "The names to declare.", "settings"),
         default_field(),
         OptionField::switch(
             "instance_reader",
-            "Instance Reader",
+            "Instance reader",
             "Let instances read the value.",
             true,
         ),
         OptionField::switch(
             "instance_writer",
-            "Instance Writer",
+            "Instance writer",
             "Let instances set their own value.",
             true,
         ),
@@ -873,16 +970,11 @@ fn module_attribute_fields() -> Vec<OptionField> {
             ],
             "An attribute shared by the module or class and everything that inherits it; thread_ ones hold a value per thread.",
         ),
-        OptionField::text(
-            "names",
-            "Attributes",
-            "Names separated by spaces or commas.",
-            "logger",
-        ),
+        OptionField::text("names", "Attributes", "The names to declare.", "logger"),
         default_field(),
         OptionField::switch(
             "instance",
-            "Instance Methods",
+            "Instance methods",
             "Let instances read or set the value too.",
             true,
         ),
@@ -914,19 +1006,19 @@ fn concern_fields() -> Vec<OptionField> {
     vec![
         OptionField::switch(
             "included",
-            "Included Block",
+            "Included block",
             "Code that runs in the class that includes the concern.",
             true,
         ),
         OptionField::switch(
             "class_methods",
-            "Class Methods Block",
+            "Class methods block",
             "Methods the including class gets as class methods.",
             true,
         ),
         OptionField::switch(
             "prepended",
-            "Prepended Block",
+            "Prepended block",
             "Code that runs in the class that prepends the concern.",
             false,
         ),
@@ -961,7 +1053,7 @@ fn callbacks_fields() -> Vec<OptionField> {
             "When the method runs.",
             choices(&["before", "after", "around"]),
         ),
-        methods_field("The methods to run or skip, separated by spaces or commas."),
+        methods_field("The methods to run or skip.", "normalize_name"),
     ]
     .into_iter()
     .chain(condition_fields())
@@ -979,14 +1071,14 @@ fn callbacks_fields() -> Vec<OptionField> {
 
 fn callbacks_code(values: &OptionValues) -> Code {
     let kind = values.choice("kind");
-    let events = names(values.text("events"), "Name the callback events.")?;
+    let events = names(values.text("events"), "Enter the callback events.")?;
     if kind == "define_callbacks" {
         return Ok(call(kind, symbols(&events)));
     }
     let [event] = events.as_slice() else {
-        return Err("Name one callback event.");
+        return Err("Enter one callback event.");
     };
-    let methods = names(values.text("methods"), "Name the methods.")?;
+    let methods = names(values.text("methods"), "Enter the methods.")?;
     let mut arguments = vec![format!(":{event}"), format!(":{}", values.choice("timing"))];
     arguments.extend(symbols(&methods));
     arguments.extend(conditions(values)?);
@@ -998,7 +1090,7 @@ fn rescue_from_fields() -> Vec<OptionField> {
         OptionField::text(
             "exceptions",
             "Exceptions",
-            "Exception classes separated by spaces or commas.",
+            "The exception classes to handle.",
             "ActiveRecord::RecordNotFound",
         ),
         OptionField::text(
@@ -1006,7 +1098,8 @@ fn rescue_from_fields() -> Vec<OptionField> {
             "Handler",
             "The method that handles them.",
             "not_found",
-        ),
+        )
+        .suggest(Source::Methods, false),
     ]
 }
 
@@ -1033,7 +1126,7 @@ fn current_attributes_fields() -> Vec<OptionField> {
         OptionField::text(
             "names",
             "Attributes",
-            "Names separated by spaces or commas.",
+            "The names to declare.",
             "user account",
         )
         .shown_when("kind", &["attribute"]),
@@ -1044,7 +1137,7 @@ fn current_attributes_fields() -> Vec<OptionField> {
             "",
         )
         .shown_when("kind", &["attribute"]),
-        methods_field("The methods to run, separated by spaces or commas.")
+        methods_field("The methods to run.", "reset_time_zone")
             .shown_when("kind", &["before_reset", "resets"]),
     ]
 }
@@ -1052,7 +1145,7 @@ fn current_attributes_fields() -> Vec<OptionField> {
 fn current_attributes_code(values: &OptionValues) -> Code {
     let kind = values.choice("kind");
     if kind != "attribute" {
-        let methods = names(values.text("methods"), "Name the methods to run.")?;
+        let methods = names(values.text("methods"), "Enter the methods to run.")?;
         return Ok(call(kind, symbols(&methods)));
     }
     let names = names(values.text("names"), "Attributes must be Ruby identifiers.")?;
@@ -1066,7 +1159,7 @@ fn current_attributes_code(values: &OptionValues) -> Code {
 
 fn deprecate_fields() -> Vec<OptionField> {
     vec![
-        methods_field("The methods to warn about, separated by spaces or commas."),
+        methods_field("The methods to warn about.", "old_method"),
         OptionField::text(
             "deprecator",
             "Deprecator",
@@ -1077,10 +1170,10 @@ fn deprecate_fields() -> Vec<OptionField> {
 }
 
 fn deprecate_code(values: &OptionValues) -> Code {
-    let methods = names(values.text("methods"), "Name the methods to deprecate.")?;
+    let methods = names(values.text("methods"), "Enter the methods to deprecate.")?;
     let deprecator = values.text("deprecator");
     if deprecator.is_empty() {
-        return Err("Name the deprecator.");
+        return Err("Enter the deprecator.");
     }
     let mut arguments = symbols(&methods);
     arguments.push(format!("deprecator: {deprecator}"));
@@ -1099,7 +1192,7 @@ fn with_options_fields() -> Vec<OptionField> {
 fn with_options_code(values: &OptionValues) -> Code {
     let options = values.text("options");
     if options.is_empty() {
-        return Err("Type the shared options.");
+        return Err("Enter the shared options.");
     }
     Ok(block(format!("with_options {options}"), ""))
 }
@@ -1108,7 +1201,7 @@ fn with_options_code(values: &OptionValues) -> Code {
 
 fn column_field(placeholder: &'static str) -> OptionField {
     OptionField::text("column", "Column", "The column name.", placeholder)
-        .select(Source::Columns, false)
+        .suggest(Source::Columns, false)
 }
 
 fn column(values: &OptionValues) -> Result<&str, &'static str> {
@@ -1119,7 +1212,7 @@ fn column(values: &OptionValues) -> Result<&str, &'static str> {
     .as_slice()
     {
         [column] => Ok(column),
-        _ => Err("Type one column."),
+        _ => Err("Enter one column."),
     }
 }
 
@@ -1131,14 +1224,14 @@ fn table_name_fields() -> Vec<OptionField> {
             "The table the model reads and writes.",
             "legacy_posts",
         )
-        .select(Source::Tables, false),
+        .suggest(Source::Tables, false),
     ]
 }
 
 fn table_name_code(values: &OptionValues) -> Code {
     let table = values.text("table");
     if table.is_empty() || table.contains(char::is_whitespace) {
-        return Err("Type the table name.");
+        return Err("Enter the table name.");
     }
     Ok(format!("self.table_name = {}", ruby_string(table)))
 }
@@ -1151,7 +1244,7 @@ fn primary_key_fields() -> Vec<OptionField> {
             "The primary key column, or several for a composite key.",
             "uuid",
         )
-        .select(Source::Columns, true),
+        .suggest(Source::Columns, true),
     ]
 }
 
@@ -1176,7 +1269,7 @@ fn ignored_columns_fields() -> Vec<OptionField> {
             "Columns the model ignores, such as ones about to be dropped.",
             "category",
         )
-        .select(Source::Columns, true),
+        .suggest(Source::Columns, true),
     ]
 }
 
@@ -1193,14 +1286,16 @@ fn abstract_class_fields() -> Vec<OptionField> {
     vec![
         OptionField::text(
             "writing",
-            "Writing Database",
+            "Writing database",
             "The database in config/database.yml it writes to. Leave both empty for no connects_to.",
             "primary",
         )
+        // connects_to only takes the names config/database.yml defines, the
+        // same file this short list is read from.
         .dropdown(Source::Databases, false),
         OptionField::text(
             "reading",
-            "Reading Database",
+            "Reading database",
             "The database it reads from, such as a replica.",
             "primary_replica",
         )
@@ -1272,42 +1367,13 @@ fn strict_loading_code(_: &OptionValues) -> Code {
     Ok("self.strict_loading_by_default = true".to_string())
 }
 
-fn default_scope_fields() -> Vec<OptionField> {
-    vec![
-        OptionField::text(
-            "scope",
-            "Scope",
-            "The query every lookup starts from.",
-            "where(archived: false)",
-        ),
-        OptionField::switch(
-            "all_queries",
-            "All Queries",
-            "Apply it to updates and deletes of loaded records too.",
-            false,
-        ),
-    ]
-}
-
-fn default_scope_code(values: &OptionValues) -> Code {
-    let scope = values.text("scope");
-    if scope.is_empty() {
-        return Err("Type the scope's query.");
-    }
-    if values.switch("all_queries") {
-        Ok(format!("default_scope(all_queries: true) {{ {scope} }}"))
-    } else {
-        Ok(format!("default_scope {{ {scope} }}"))
-    }
-}
-
 fn readonly_attributes_fields() -> Vec<OptionField> {
     vec![
         columns_field(
             "Attributes that can be set when the record is created but never updated.",
             "slug",
         )
-        .select(Source::Columns, true),
+        .suggest(Source::Columns, true),
     ]
 }
 
@@ -1407,9 +1473,10 @@ fn attribute_methods_fields() -> Vec<OptionField> {
         OptionField::text(
             "attributes",
             "Attributes",
-            "The attributes that get the methods, separated by spaces or commas.",
+            "The attributes that get the methods.",
             "name",
         )
+        .suggest(Source::Attributes, true)
         .shown_when("kind", &["define_attribute_methods"]),
     ]
 }
@@ -1431,10 +1498,10 @@ fn attribute_methods_code(values: &OptionValues) -> Code {
             ruby_string(suffix)
         )),
         "define_attribute_methods" => {
-            let attributes = names(values.text("attributes"), "Name the attributes.")?;
+            let attributes = names(values.text("attributes"), "Enter the attributes.")?;
             Ok(call(kind, symbols(&attributes)))
         }
-        _ => Err("Type the prefix or suffix of the pattern."),
+        _ => Err("Enter the prefix or suffix of the pattern."),
     }
 }
 
@@ -1456,14 +1523,14 @@ fn controller_callbacks_fields() -> Vec<OptionField> {
             ],
             "When the methods run around each action, or which inherited callback to skip.",
         ),
-        methods_field("The methods to run or skip, separated by spaces or commas."),
+        methods_field("The methods to run or skip.", "set_post"),
     ];
     fields.extend(only_except_fields());
     fields.extend(condition_fields());
     fields.push(
         OptionField::switch(
             "raise",
-            "Raise if Missing",
+            "Raise if missing",
             "Raise when no such callback was added.",
             true,
         )
@@ -1530,12 +1597,21 @@ fn forgery_protection_code(values: &OptionValues) -> Code {
 
 fn helper_method_fields() -> Vec<OptionField> {
     vec![methods_field(
-        "Controller methods views can call, separated by spaces or commas.",
+        "Controller methods views can call.",
+        "current_user",
     )]
 }
 
+fn allow_unauthenticated_access_fields() -> Vec<OptionField> {
+    only_except_fields().into()
+}
+
+fn allow_unauthenticated_access_code(values: &OptionValues) -> Code {
+    Ok(call("allow_unauthenticated_access", only_except(values)?))
+}
+
 fn helper_method_code(values: &OptionValues) -> Code {
-    let methods = names(values.text("methods"), "Name the methods.")?;
+    let methods = names(values.text("methods"), "Enter the methods.")?;
     Ok(call("helper_method", symbols(&methods)))
 }
 
@@ -1555,10 +1631,10 @@ fn helper_fields() -> Vec<OptionField> {
         OptionField::text(
             "helpers",
             "Helpers",
-            "Modules, or helper names such as posts, separated by spaces or commas.",
+            "Modules, or helper names such as posts.",
             "posts",
         )
-        .dropdown(Source::Helpers, true)
+        .suggest(Source::Helpers, true)
         .shown_when("which", &["Named"]),
     ]
 }
@@ -1572,7 +1648,7 @@ fn helper_code(values: &OptionValues) -> Code {
     }
     let helpers = words(values.text("helpers"));
     if helpers.is_empty() {
-        return Err("Name the helpers.");
+        return Err("Enter the helpers.");
     }
     let mut arguments = Vec::new();
     for helper in helpers {
@@ -1595,10 +1671,10 @@ fn layout_fields() -> Vec<OptionField> {
             "layout_kind",
             "Layout",
             "A layout by name, a method that picks one per request, or no layout.",
-            choices(&["Layout", "Method", "No Layout"]),
+            choices(&["Layout", "Method", "No layout"]),
         ),
         OptionField::text("layout", "Name", "A layout in app/views/layouts.", "admin")
-            .dropdown(Source::Layouts, false)
+            .suggest(Source::Layouts, false)
             .shown_when("layout_kind", &["Layout"]),
         OptionField::text(
             "method",
@@ -1606,6 +1682,7 @@ fn layout_fields() -> Vec<OptionField> {
             "A method that returns the layout's name.",
             "pick_layout",
         )
+        .suggest(Source::Methods, false)
         .shown_when("layout_kind", &["Method"]),
     ];
     fields.extend(only_except_fields());
@@ -1614,13 +1691,13 @@ fn layout_fields() -> Vec<OptionField> {
 
 fn layout_code(values: &OptionValues) -> Code {
     let layout = match values.choice("layout_kind") {
-        "No Layout" => "false".to_string(),
+        "No layout" => "false".to_string(),
         "Method" => match values.text("method").trim_start_matches(':') {
             method if is_identifier(method) => format!(":{method}"),
             _ => return Err("The method must be a Ruby identifier, such as pick_layout."),
         },
         _ => match values.text("layout") {
-            "" => return Err("Name the layout."),
+            "" => return Err("Enter the layout."),
             name => ruby_string(name),
         },
     };
@@ -1658,7 +1735,7 @@ fn basic_authentication_code(values: &OptionValues) -> Code {
     let name = values.text("name");
     let password = values.text("password");
     if name.is_empty() || password.is_empty() {
-        return Err("Type the name and the password.");
+        return Err("Enter the name and the password.");
     }
     let mut arguments = vec![format!("name: {name}"), format!("password: {password}")];
     let realm = values.text("realm");
@@ -1688,13 +1765,15 @@ fn rate_limit_fields() -> Vec<OptionField> {
             "By",
             "A method that returns whom requests are counted by. Leave empty for the IP address.",
             "rate_limit_key",
-        ),
+        )
+        .suggest(Source::Methods, false),
         OptionField::text(
             "with",
-            "When Exceeded",
+            "When exceeded",
             "A method that responds once the limit is hit. Leave empty for 429 Too Many Requests.",
             "redirect_to_busy",
-        ),
+        )
+        .suggest(Source::Methods, false),
         OptionField::text(
             "name",
             "Name",
@@ -1720,7 +1799,7 @@ fn rate_limit_code(values: &OptionValues) -> Code {
         arguments.extend(method_option(
             key,
             values.text(key),
-            "By and When Exceeded take a method name.",
+            "By and When exceeded take a method name.",
         )?);
     }
     let name = values.text("name");
@@ -1756,10 +1835,11 @@ fn allow_browser_fields() -> Vec<OptionField> {
         .shown_when("versions", &["Custom"]),
         OptionField::text(
             "block",
-            "When Blocked",
+            "When blocked",
             "A method that responds to older browsers. Leave empty for the 406 page.",
             "handle_outdated_browser",
-        ),
+        )
+        .suggest(Source::Methods, false),
     ];
     fields.extend(only_except_fields());
     fields
@@ -1775,7 +1855,7 @@ fn allow_browser_code(values: &OptionValues) -> Code {
     arguments.extend(method_option(
         "block",
         values.text("block"),
-        "When Blocked takes a method name.",
+        "When blocked takes a method name.",
     )?);
     arguments.extend(only_except(values)?);
     Ok(call("allow_browser", arguments))
@@ -1806,39 +1886,43 @@ fn browser_versions(rows: &[Vec<String>]) -> Result<String, &'static str> {
 
 fn wrap_parameters_fields() -> Vec<OptionField> {
     vec![
-        OptionField::switch(
-            "off",
-            "Turn Off",
-            "Stop wrapping parameters for this controller.",
-            false,
+        OptionField::choice(
+            "mode",
+            "Mode",
+            "Change how parameters are wrapped, or stop wrapping them for this controller.",
+            choices(&["Wrap", "Turn off"]),
         ),
         OptionField::text(
             "name",
             "Key",
             "The key the parameters are wrapped in. Leave empty for the model's name.",
             "person",
-        ),
+        )
+        .shown_when("mode", &["Wrap"]),
         OptionField::text(
             "include",
             "Include",
             "Only these parameters. Leave empty for the model's attributes.",
             "",
         )
-        .suggest(Source::Columns, true),
+        .suggest(Source::Columns, true)
+        .shown_when("mode", &["Wrap"]),
         OptionField::text("exclude", "Exclude", "Parameters to leave out.", "")
-            .suggest(Source::Columns, true),
+            .suggest(Source::Columns, true)
+            .shown_when("mode", &["Wrap"]),
         OptionField::picks(
             "format",
             "Formats",
             "Request formats to wrap. Pick none for json.",
             Source::Fixed(&["json", "xml", "url_encoded_form", "multipart_form"]),
             "json",
-        ),
+        )
+        .shown_when("mode", &["Wrap"]),
     ]
 }
 
 fn wrap_parameters_code(values: &OptionValues) -> Code {
-    if values.switch("off") {
+    if values.choice("mode") == "Turn off" {
         return Ok("wrap_parameters false".to_string());
     }
     let mut arguments = Vec::new();
@@ -1846,7 +1930,7 @@ fn wrap_parameters_code(values: &OptionValues) -> Code {
     match name.as_slice() {
         [] => {}
         [name] => arguments.push(format!(":{name}")),
-        _ => return Err("Type one key."),
+        _ => return Err("Enter one key."),
     }
     for key in ["include", "exclude", "format"] {
         let parameters = optional_names(values.text(key), "Names must be Ruby identifiers.")?;
@@ -1877,7 +1961,7 @@ fn flash_types_code(values: &OptionValues) -> Code {
 fn form_builder_fields() -> Vec<OptionField> {
     vec![OptionField::text(
         "builder",
-        "Form Builder",
+        "Form builder",
         "The class form_with uses in this controller's views.",
         "AdminFormBuilder",
     )]
@@ -1940,31 +2024,34 @@ const PERMISSIONS_FEATURES: &[&str] = &[
 
 fn policy_fields(directives: &[&str], sources: &'static [&'static str]) -> Vec<OptionField> {
     let mut fields = vec![
-        OptionField::switch(
-            "off",
-            "Turn Off",
-            "Send no policy header for these actions.",
-            false,
+        OptionField::choice(
+            "mode",
+            "Mode",
+            "Change the policy for these actions, or send no policy header for them.",
+            choices(&["Set", "Turn off"]),
         ),
         OptionField::choice(
             "directive",
             "Directive",
             "What the policy sets.",
             choices(directives),
-        ),
+        )
+        .shown_when("mode", &["Set"]),
         OptionField::picks(
             "sources",
             "Allow",
             "Where it's allowed from.",
             Source::Fixed(sources),
             "None",
-        ),
+        )
+        .shown_when("mode", &["Set"]),
         OptionField::text(
             "hosts",
-            "Other Origins",
-            "Origins it's also allowed from, separated by spaces.",
+            "Other origins",
+            "Other origins it's allowed from, such as https://cdn.example.com.",
             "https://cdn.example.com",
-        ),
+        )
+        .shown_when("mode", &["Set"]),
     ];
     fields.extend(only_except_fields());
     fields
@@ -1972,7 +2059,7 @@ fn policy_fields(directives: &[&str], sources: &'static [&'static str]) -> Vec<O
 
 fn policy_code(method: &'static str, values: &OptionValues) -> Code {
     let filters = only_except(values)?;
-    if values.switch("off") {
+    if values.choice("mode") == "Turn off" {
         let mut arguments = vec!["false".to_string()];
         arguments.extend(filters);
         return Ok(call(method, arguments));
@@ -1984,7 +2071,7 @@ fn policy_code(method: &'static str, values: &OptionValues) -> Code {
         .collect::<Vec<_>>();
     sources.extend(values.text("hosts").split_whitespace().map(ruby_string));
     if sources.is_empty() {
-        return Err("Check where it's allowed from, or type an origin.");
+        return Err("Pick where it's allowed from, or enter an origin.");
     }
     let opening = if filters.is_empty() {
         method.to_string()
@@ -2026,7 +2113,7 @@ fn etag_fields() -> Vec<OptionField> {
 fn etag_code(values: &OptionValues) -> Code {
     let value = values.text("value");
     if value.is_empty() {
-        return Err("Type the value.");
+        return Err("Enter the value.");
     }
     Ok(format!("etag {{ {value} }}"))
 }
@@ -2061,7 +2148,7 @@ pub(crate) fn pin_fields() -> Vec<OptionField> {
 pub(crate) fn pin_code(values: &OptionValues) -> Code {
     let name = values.text("name");
     if name.is_empty() {
-        return Err("Type the module's name.");
+        return Err("Enter the module's name.");
     }
     let mut code = format!("pin {}", ruby_string(name));
     let to = values.text("to");
@@ -2100,7 +2187,7 @@ pub(crate) fn pin_all_from_fields() -> Vec<OptionField> {
 pub(crate) fn pin_all_from_code(values: &OptionValues) -> Code {
     let folder = values.text("folder");
     if folder.is_empty() {
-        return Err("Type the folder.");
+        return Err("Enter the folder.");
     }
     let mut code = format!("pin_all_from {}", ruby_string(folder));
     let under = values.text("under");
@@ -2123,10 +2210,15 @@ fn mailer_default_fields() -> Vec<OptionField> {
             "The sender of every email.",
             "notifications@example.com",
         ),
-        OptionField::text("reply_to", "Reply To", "Where replies go.", ""),
+        OptionField::text(
+            "reply_to",
+            "Reply to",
+            "Where replies go. Leave empty for the sender.",
+            "",
+        ),
         OptionField::list(
             "headers",
-            "Other Headers",
+            "Other headers",
             "Values every email gets unless the mailer sets its own. A value starting with -> is Ruby code run for each email.",
             "Add Header",
             vec![
@@ -2193,7 +2285,7 @@ fn mailer_callbacks_fields() -> Vec<OptionField> {
             ],
             "Around building each email, or around delivering it.",
         ),
-        methods_field("The methods to run, separated by spaces or commas."),
+        methods_field("The methods to run.", "set_recipient"),
     ];
     // Only the action callbacks take actions; the delivery ones run for
     // every email.
@@ -2243,9 +2335,9 @@ fn queue_code(values: &OptionValues) -> Code {
     .trim_start_matches(':');
     if value.is_empty() {
         return Err(if kind == "queue_as" {
-            "Type the queue."
+            "Enter the queue."
         } else {
-            "Type the priority."
+            "Enter the priority."
         });
     }
     if kind == "queue_as" && is_identifier(value) {
@@ -2261,7 +2353,7 @@ fn exceptions_field() -> OptionField {
     OptionField::text(
         "exceptions",
         "Exceptions",
-        "Exception classes separated by spaces or commas.",
+        "The exception classes to handle.",
         "Net::OpenTimeout",
     )
 }
@@ -2287,7 +2379,7 @@ fn retry_on_fields() -> Vec<OptionField> {
             "wait_kind",
             "Wait",
             "How long before each retry.",
-            choices(&["3 Seconds", "Polynomially Longer", "Duration", "Lambda"]),
+            choices(&["3 seconds", "Polynomially longer", "Duration", "Lambda"]),
         ),
         OptionField::duration("wait_duration", "Duration", "The delay.", "5.seconds")
             .shown_when("wait_kind", &["Duration"]),
@@ -2304,8 +2396,13 @@ fn retry_on_fields() -> Vec<OptionField> {
             "How many times the job runs before the error is raised.",
             choices(&["5", "Custom", "Unlimited"]),
         ),
-        OptionField::text("attempts", "Custom Attempts", "A number.", "10")
-            .shown_when("attempts_kind", &["Custom"]),
+        OptionField::text(
+            "attempts",
+            "Custom attempts",
+            "How many times the job runs.",
+            "10",
+        )
+        .shown_when("attempts_kind", &["Custom"]),
         OptionField::text(
             "queue",
             "Queue",
@@ -2325,13 +2422,13 @@ fn retry_on_fields() -> Vec<OptionField> {
 fn retry_on_code(values: &OptionValues) -> Code {
     let mut arguments = exception_arguments(values)?;
     match values.choice("wait_kind") {
-        "Polynomially Longer" => arguments.push("wait: :polynomially_longer".to_string()),
+        "Polynomially longer" => arguments.push("wait: :polynomially_longer".to_string()),
         "Duration" => match values.text("wait_duration") {
             wait if is_duration(wait) => arguments.push(format!("wait: {wait}")),
             _ => return Err("The delay must be a whole number."),
         },
         "Lambda" => match values.text("wait") {
-            "" => return Err("Type the lambda."),
+            "" => return Err("Enter the lambda."),
             wait => arguments.push(format!("wait: {}", lambda(wait))),
         },
         _ => {}
@@ -2390,7 +2487,7 @@ fn job_callbacks_fields() -> Vec<OptionField> {
             ],
             "Around putting the job on its queue, around running it, or once it's discarded.",
         ),
-        methods_field("The methods to run, separated by spaces or commas."),
+        methods_field("The methods to run.", "log_start"),
     ];
     fields.extend(condition_fields());
     fields
@@ -2423,12 +2520,12 @@ fn limits_concurrency_fields() -> Vec<OptionField> {
         OptionField::text(
             "group",
             "Group",
-            "Lets jobs of different classes share the limit.",
+            "Lets jobs of different classes share the limit. Leave empty for this job's own.",
             "",
         ),
         OptionField::choice(
             "on_conflict",
-            "On Conflict",
+            "On conflict",
             "Wait for a free slot, or drop the job.",
             choices(&["block", "discard"]),
         ),
@@ -2438,7 +2535,7 @@ fn limits_concurrency_fields() -> Vec<OptionField> {
 fn limits_concurrency_code(values: &OptionValues) -> Code {
     let key = values.text("key");
     if key.is_empty() {
-        return Err("Type the key.");
+        return Err("Enter the key.");
     }
     let mut arguments = Vec::new();
     match values.text("to") {
@@ -2470,7 +2567,7 @@ fn identified_by_fields() -> Vec<OptionField> {
     vec![OptionField::text(
         "names",
         "Identifiers",
-        "What identifies the connection, separated by spaces or commas.",
+        "What identifies the connection.",
         "current_user",
     )]
 }
@@ -2497,7 +2594,7 @@ fn cable_callbacks_fields() -> Vec<OptionField> {
             ],
             "Channel subscription callbacks, or connection callbacks around each command.",
         ),
-        methods_field("The methods to run, separated by spaces or commas."),
+        methods_field("The methods to run.", "stream_updates"),
     ];
     fields.extend(condition_fields());
     fields
@@ -2514,7 +2611,8 @@ fn periodically_fields() -> Vec<OptionField> {
             "Method",
             "The method to call while subscribed.",
             "transmit_progress",
-        ),
+        )
+        .suggest(Source::Methods, false),
         OptionField::duration("every", "Every", "How often to call it.", "3.seconds"),
     ]
 }
@@ -2564,7 +2662,7 @@ fn mailbox_routing_fields() -> Vec<OptionField> {
             "The mailbox that processes the email.",
             "replies",
         )
-        .dropdown(Source::Mailboxes, false),
+        .suggest(Source::Mailboxes, false),
     ]
 }
 
@@ -2574,7 +2672,7 @@ fn mailbox_routing_code(values: &OptionValues) -> Code {
         "The mailbox must be a name such as replies.",
     )?;
     let [mailbox] = mailbox.as_slice() else {
-        return Err("Type one mailbox.");
+        return Err("Enter one mailbox.");
     };
     match values.choice("match") {
         "All" => Ok(format!("routing all: :{mailbox}")),
@@ -2585,7 +2683,7 @@ fn mailbox_routing_code(values: &OptionValues) -> Code {
             _ => Err("The pattern must be a /regexp/ or a lambda."),
         },
         _ => match values.text("address") {
-            "" => Err("Type the address."),
+            "" => Err("Enter the address."),
             address => Ok(format!("routing {} => :{mailbox}", ruby_string(address))),
         },
     }
@@ -2597,7 +2695,7 @@ fn mailbox_callbacks_fields() -> Vec<OptionField> {
             &["before_processing", "after_processing", "around_processing"],
             "When the methods run around processing each email.",
         ),
-        methods_field("The methods to run, separated by spaces or commas."),
+        methods_field("The methods to run.", "require_sender"),
     ];
     fields.extend(condition_fields());
     fields
@@ -2615,12 +2713,8 @@ fn resources_fields() -> Vec<OptionField> {
             &["resources", "resource"],
             "Routes for a collection with ids, or for a single resource without ids.",
         ),
-        OptionField::text(
-            "names",
-            "Resources",
-            "Names separated by spaces or commas.",
-            "posts",
-        ),
+        OptionField::text("names", "Resources", "The resources to route to.", "posts")
+            .suggest(Source::Tables, true),
     ];
     fields.extend(only_except_fields());
     fields.extend([
@@ -2636,12 +2730,7 @@ fn resources_fields() -> Vec<OptionField> {
             "The URL segment. Leave empty for the resource's name.",
             "",
         ),
-        OptionField::text(
-            "concerns",
-            "Concerns",
-            "Route concerns to add, separated by spaces or commas.",
-            "",
-        ),
+        OptionField::text("concerns", "Concerns", "Route concerns to add.", ""),
         OptionField::switch(
             "shallow",
             "Shallow",
@@ -2650,7 +2739,7 @@ fn resources_fields() -> Vec<OptionField> {
         ),
         OptionField::switch(
             "nested",
-            "Nested Block",
+            "Nested block",
             "Open a block for nested routes.",
             false,
         ),
@@ -2719,7 +2808,7 @@ fn scope_fields() -> Vec<OptionField> {
         ),
         OptionField::text(
             "as",
-            "Name Prefix",
+            "Name prefix",
             "The route name prefix. Leave empty for none.",
             "admin",
         ),
@@ -2756,7 +2845,7 @@ fn root_fields() -> Vec<OptionField> {
 fn endpoint(text: &str) -> Result<&str, &'static str> {
     match text.split_once('#') {
         Some((controller, action)) if !controller.is_empty() && is_identifier(action) => Ok(text),
-        _ => Err("Type controller#action, such as posts#index."),
+        _ => Err("Enter controller#action, such as posts#index."),
     }
 }
 
@@ -2797,7 +2886,7 @@ fn route_fields() -> Vec<OptionField> {
             "on",
             "On",
             "Inside resources: a route for each record, or for the collection.",
-            choices(&["none", "member", "collection"]),
+            choices(&["None", "member", "collection"]),
         ),
     ]
     .into_iter()
@@ -2825,10 +2914,10 @@ fn route_code(values: &OptionValues) -> Code {
     let verb = values.choice("verb");
     let path = values.text("path");
     if path.is_empty() {
-        return Err("Type the path.");
+        return Err("Enter the path.");
     }
     let on = values.choice("on");
-    let mut arguments = vec![if on != "none" && is_identifier(path) {
+    let mut arguments = vec![if on != "None" && is_identifier(path) {
         format!(":{path}")
     } else {
         ruby_string(path)
@@ -2841,7 +2930,7 @@ fn route_code(values: &OptionValues) -> Code {
     if let [name] = name.as_slice() {
         arguments.push(format!("as: :{name}"));
     }
-    if on != "none" {
+    if on != "None" {
         arguments.push(format!("on: :{on}"));
     }
     if verb == "match" {
@@ -2888,7 +2977,7 @@ fn redirect_code(values: &OptionValues) -> Code {
     let path = values.text("path");
     let target = values.text("target");
     if path.is_empty() || target.is_empty() {
-        return Err("Type the path and the target.");
+        return Err("Enter the path and the target.");
     }
     let mut redirect = vec![ruby_string(target)];
     // 301 is what redirect sends without a status.
@@ -2925,7 +3014,7 @@ fn mount_code(values: &OptionValues) -> Code {
     let app = values.text("app");
     let at = values.text("at");
     if app.is_empty() || at.is_empty() {
-        return Err("Type the app and the path.");
+        return Err("Enter the app and the path.");
     }
     let mut code = format!("mount {app} => {}", ruby_string(at));
     let name = optional_names(values.text("as"), "The name must be a Ruby identifier.")?;
@@ -2979,7 +3068,7 @@ fn direct_code(values: &OptionValues) -> Code {
     let name = names(values.text("name"), "The name must be a Ruby identifier.")?;
     let url = values.text("url");
     if url.is_empty() {
-        return Err("Type the URL.");
+        return Err("Enter the URL.");
     }
     Ok(block(call("direct", symbols(&name)), url))
 }
@@ -3008,7 +3097,7 @@ fn resolve_code(values: &OptionValues) -> Code {
     }
     let route = values.text("route");
     if route.is_empty() {
-        return Err("Type the route.");
+        return Err("Enter the route.");
     }
     Ok(format!("resolve({}) {{ {route} }}", ruby_string(class)))
 }
@@ -3039,7 +3128,7 @@ fn route_block_fields() -> Vec<OptionField> {
 fn route_block_code(method: &'static str, values: &OptionValues) -> Code {
     let options = values.text("options");
     if options.is_empty() {
-        return Err("Type the options.");
+        return Err("Enter the options.");
     }
     Ok(block(format!("{method} {options}"), ""))
 }
@@ -3137,7 +3226,7 @@ fn targets_fields() -> Vec<OptionField> {
     vec![OptionField::text(
         "names",
         "Targets",
-        "Names separated by spaces or commas, each read with this.nameTarget.",
+        "The target names, each read with this.nameTarget.",
         "name output",
     )]
 }
@@ -3221,7 +3310,7 @@ fn classes_fields() -> Vec<OptionField> {
     vec![OptionField::text(
         "names",
         "Classes",
-        "Logical names separated by spaces or commas, each read with this.nameClass.",
+        "The logical class names, each read with this.nameClass.",
         "loading active",
     )]
 }
@@ -3238,7 +3327,7 @@ fn outlets_fields() -> Vec<OptionField> {
     vec![OptionField::text(
         "identifiers",
         "Outlets",
-        "Identifiers of other controllers, separated by spaces or commas.",
+        "Identifiers of other controllers.",
         "search-results",
     )]
 }
@@ -3335,7 +3424,10 @@ fn target_callbacks_fields() -> Vec<OptionField> {
 }
 
 fn target_callbacks_code(values: &OptionValues) -> Code {
-    let target = javascript_name(values.text("target"), "Type one target name, such as item.")?;
+    let target = javascript_name(
+        values.text("target"),
+        "Enter one target name, such as item.",
+    )?;
     connection_callbacks(values, &format!("{target}Target"), "element")
 }
 
@@ -3349,7 +3441,7 @@ fn value_changed_fields() -> Vec<OptionField> {
 }
 
 fn value_changed_code(values: &OptionValues) -> Code {
-    let value = javascript_name(values.text("value"), "Type one value name, such as url.")?;
+    let value = javascript_name(values.text("value"), "Enter one value name, such as url.")?;
     Ok(method(format!("{value}ValueChanged(value, previousValue)")))
 }
 
@@ -3365,7 +3457,7 @@ fn outlet_callbacks_fields() -> Vec<OptionField> {
 fn outlet_callbacks_code(values: &OptionValues) -> Code {
     let outlet = values.text("outlet").trim_matches('"');
     if !is_identifier_name(outlet) {
-        return Err("Type one outlet identifier, such as search-results.");
+        return Err("Enter one outlet identifier, such as search-results.");
     }
     let name = camelize(outlet);
     if name.contains(['-', '_']) {
@@ -3386,7 +3478,10 @@ fn action_fields() -> Vec<OptionField> {
 }
 
 fn action_code(values: &OptionValues) -> Code {
-    let name = javascript_name(values.text("name"), "Type one method name, such as toggle.")?;
+    let name = javascript_name(
+        values.text("name"),
+        "Enter one method name, such as toggle.",
+    )?;
     Ok(method(format!("{name}(event)")))
 }
 
@@ -3434,7 +3529,7 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
     },
     Declaration {
         label: "Ruby Include Module",
-        title: "Insert Module Inclusion",
+        title: "Insert Include Module",
         description: "Adds include, extend or prepend at the cursor.",
         documentation: "https://docs.ruby-lang.org/en/master/Module.html#method-i-include",
         fields: module_inclusion_fields,
@@ -3497,8 +3592,8 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
         build: concern_code,
     },
     Declaration {
-        label: "Active Support Callbacks",
-        title: "Insert Callbacks",
+        label: "Active Support Define Callbacks",
+        title: "Insert Define Callbacks",
         description: "Adds Active Support define_callbacks, set_callback or skip_callback at the cursor.",
         documentation: "classes/ActiveSupport/Callbacks/ClassMethods.html",
         fields: callbacks_fields,
@@ -3601,14 +3696,6 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
         build: strict_loading_code,
     },
     Declaration {
-        label: "Active Record Default Scope",
-        title: "Insert Default Scope",
-        description: "Adds an Active Record default_scope at the cursor.",
-        documentation: "classes/ActiveRecord/Scoping/Default/ClassMethods.html",
-        fields: default_scope_fields,
-        build: default_scope_code,
-    },
-    Declaration {
         label: "Active Record Readonly Attributes",
         title: "Insert Readonly Attributes",
         description: "Adds an Active Record attr_readonly at the cursor.",
@@ -3634,7 +3721,7 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
     },
     Declaration {
         label: "Active Model Module",
-        title: "Insert Active Model Module",
+        title: "Insert Module",
         description: "Includes or extends an Active Model module.",
         documentation: "classes/ActiveModel.html",
         fields: active_model_module_fields,
@@ -3649,12 +3736,20 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
         build: attribute_methods_code,
     },
     Declaration {
-        label: "Action Controller Callbacks",
-        title: "Insert Controller Callback",
+        label: "Action Controller Callback",
+        title: "Insert Callback",
         description: "Adds before_action or a related callback at the cursor.",
         documentation: "classes/AbstractController/Callbacks/ClassMethods.html",
         fields: controller_callbacks_fields,
         build: controller_callbacks_code,
+    },
+    Declaration {
+        label: "Action Controller Allow Unauthenticated Access",
+        title: "Insert Allow Unauthenticated Access",
+        description: "Lets visitors who haven't signed in reach the controller's actions, with the authentication Rails generates.",
+        documentation: "https://guides.rubyonrails.org/security.html#authentication",
+        fields: allow_unauthenticated_access_fields,
+        build: allow_unauthenticated_access_code,
     },
     Declaration {
         label: "Action Controller Forgery Protection",
@@ -3786,15 +3881,15 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
     },
     Declaration {
         label: "Action Mailer Default",
-        title: "Insert Mailer Default",
+        title: "Insert Default",
         description: "Adds default headers for a mailer's emails.",
         documentation: "classes/ActionMailer/Base.html",
         fields: mailer_default_fields,
         build: mailer_default_code,
     },
     Declaration {
-        label: "Action Mailer Callbacks",
-        title: "Insert Mailer Callback",
+        label: "Action Mailer Callback",
+        title: "Insert Callback",
         description: "Adds a mailer action or delivery callback at the cursor.",
         documentation: "classes/ActionMailer/Callbacks/ClassMethods.html",
         fields: mailer_callbacks_fields,
@@ -3825,8 +3920,8 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
         build: discard_on_code,
     },
     Declaration {
-        label: "Active Job Callbacks",
-        title: "Insert Job Callback",
+        label: "Active Job Callback",
+        title: "Insert Callback",
         description: "Adds an Active Job callback at the cursor.",
         documentation: "classes/ActiveJob/Callbacks/ClassMethods.html",
         fields: job_callbacks_fields,
@@ -3849,8 +3944,8 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
         build: identified_by_code,
     },
     Declaration {
-        label: "Action Cable Callbacks",
-        title: "Insert Action Cable Callback",
+        label: "Action Cable Callback",
+        title: "Insert Callback",
         description: "Adds an Action Cable channel or connection callback at the cursor.",
         documentation: "classes/ActionCable/Channel/Callbacks/ClassMethods.html",
         fields: cable_callbacks_fields,
@@ -3866,15 +3961,15 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
     },
     Declaration {
         label: "Action Mailbox Routing",
-        title: "Insert Mailbox Routing",
+        title: "Insert Routing",
         description: "Routes incoming emails to a mailbox.",
         documentation: "classes/ActionMailbox/Routing/ClassMethods.html",
         fields: mailbox_routing_fields,
         build: mailbox_routing_code,
     },
     Declaration {
-        label: "Action Mailbox Callbacks",
-        title: "Insert Mailbox Callback",
+        label: "Action Mailbox Callback",
+        title: "Insert Callback",
         description: "Adds an Action Mailbox processing callback at the cursor.",
         documentation: "classes/ActionMailbox/Callbacks/ClassMethods.html",
         fields: mailbox_callbacks_fields,
@@ -3938,7 +4033,7 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
     },
     Declaration {
         label: "Routes Concern",
-        title: "Insert Route Concern",
+        title: "Insert Concern",
         description: "Adds a concern that resources can share.",
         documentation: "classes/ActionDispatch/Routing/Mapper/Concerns.html",
         fields: concern_route_fields,
@@ -4057,7 +4152,7 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
         build: action_code,
     },
     Declaration {
-        label: "Stimulus Loading",
+        label: "Stimulus Loading Callbacks",
         title: "Insert Loading Callbacks",
         description: "Adds static shouldLoad or afterLoad to the controller.",
         documentation: "https://stimulus.hotwired.dev/reference/controllers#registering-controllers-manually",
@@ -4177,10 +4272,10 @@ mod tests {
 
     #[test]
     fn test_framework() {
-        let (record, record_framework, record_name) = framework("Active Record Associations");
+        let (record, record_framework, record_name) = framework("Active Record Association");
         assert_eq!(
             (record_framework, record_name),
-            ("Active Record", "Associations")
+            ("Active Record", "Association")
         );
         let (ruby, ruby_framework, ruby_name) = framework("Ruby Visibility");
         assert_eq!((ruby_framework, ruby_name), ("Ruby", "Visibility"));
@@ -4204,12 +4299,63 @@ mod tests {
                 declaration.label
             );
         }
-        assert!(methods("Active Record Callbacks").contains("before_destroy"));
+        assert!(methods("Active Record Callback").contains("before_destroy"));
+        assert!(methods("Active Record Scope").contains("default_scope"));
+    }
+
+    #[test]
+    fn test_common_rank() {
+        assert_eq!(common_rank(Place::Model, "Active Record Association"), 0);
+        assert!(
+            common_rank(Place::Model, "Active Record Validation")
+                < common_rank(Place::Model, "Active Record Enum")
+        );
+        assert!(
+            common_rank(Place::Model, "Active Record Validation")
+                < common_rank(Place::Model, "Active Model Validation")
+        );
+        assert!(
+            common_rank(Place::Controller, "Action Controller Callback")
+                < common_rank(Place::Controller, "Action Controller ETag")
+        );
+        assert_eq!(common_rank(Place::Routes, "Routes Resources"), 0);
+        assert_eq!(
+            common_rank(Place::Config, "Routes Resources"),
+            common_rank(Place::Config, "Ruby Visibility")
+        );
+        // The names of the entries with a dialog of their own.
+        let dedicated = [
+            "Validation",
+            "Callback",
+            "Association",
+            "Scope",
+            "Enum",
+            "Attachment",
+            "Rich Text",
+            "Normalization",
+            "Secure Password",
+            "Broadcast",
+            "Encryption",
+            "Store",
+            "Serialize",
+            "Attribute",
+        ];
+        for (_, names) in COMMON {
+            for name in *names {
+                assert!(
+                    DECLARATIONS
+                        .iter()
+                        .any(|declaration| framework(declaration.label).2 == *name)
+                        || dedicated.contains(name),
+                    "{name} is no Insert Code entry"
+                );
+            }
+        }
     }
 
     #[test]
     fn test_places() {
-        assert_eq!(places("Active Record Validations"), &[Place::Model]);
+        assert_eq!(places("Active Record Validation"), &[Place::Model]);
         assert_eq!(places("Turbo Broadcast"), &[Place::Model]);
         assert_eq!(places("Active Job Retry On"), &[Place::Job]);
         assert_eq!(places("Routes Resources"), &[Place::Routes]);
@@ -4226,7 +4372,7 @@ mod tests {
             &[Place::Controller]
         );
         assert_eq!(places("Stimulus Targets"), &[Place::Stimulus]);
-        assert!(places("Active Model Attributes").contains(&Place::Plain));
+        assert!(places("Active Model Attribute").contains(&Place::Plain));
         assert!(!places("Active Record Scope").contains(&Place::Plain));
         assert_eq!(places("Active Support Current Attributes"), &[Place::Plain]);
         for declaration in DECLARATIONS {
@@ -4383,7 +4529,7 @@ mod tests {
         );
         assert_eq!(
             visibility_code(&values(&[choice("kind", "private_class_method")])),
-            Err("Name the class methods.")
+            Err("Enter the class methods.")
         );
     }
 
@@ -4393,7 +4539,7 @@ mod tests {
             delegate_code(&values(&[
                 text("delegated", "name email"),
                 text("to", ":user"),
-                choice("prefix_kind", "Target's Name"),
+                choice("prefix_kind", "Target's name"),
                 switch("allow_nil", true),
                 switch("private", false),
             ])),
@@ -4496,13 +4642,6 @@ mod tests {
             )
         );
         assert_eq!(
-            default_scope_code(&values(&[
-                text("scope", "where(archived: false)"),
-                switch("all_queries", true),
-            ])),
-            Ok("default_scope(all_queries: true) { where(archived: false) }".to_string())
-        );
-        assert_eq!(
             locking_column_code(&values(&[text("column", "version")])),
             Ok("self.locking_column = :version".to_string())
         );
@@ -4543,7 +4682,7 @@ mod tests {
         );
         assert_eq!(
             layout_code(&values(&[
-                choice("layout_kind", "No Layout"),
+                choice("layout_kind", "No layout"),
                 text("only", "show")
             ])),
             Ok("layout false, only: :show".to_string())
@@ -4594,7 +4733,7 @@ mod tests {
         );
         assert_eq!(
             content_security_policy_code(&values(&[
-                switch("off", false),
+                choice("mode", "Set"),
                 choice("directive", "script_src"),
                 text("sources", "self https"),
                 text("hosts", "https://cdn.example.com"),
@@ -4603,10 +4742,29 @@ mod tests {
         );
         assert_eq!(
             content_security_policy_code(&values(&[
-                switch("off", false),
+                choice("mode", "Set"),
                 choice("directive", "script_src"),
             ])),
-            Err("Check where it's allowed from, or type an origin.")
+            Err("Pick where it's allowed from, or enter an origin.")
+        );
+        assert_eq!(
+            content_security_policy_code(&values(&[
+                choice("mode", "Turn off"),
+                text("only", "show"),
+            ])),
+            Ok("content_security_policy false, only: :show".to_string())
+        );
+        assert_eq!(
+            wrap_parameters_code(&values(&[choice("mode", "Turn off")])),
+            Ok("wrap_parameters false".to_string())
+        );
+        assert_eq!(
+            allow_unauthenticated_access_code(&values(&[text("only", "index show")])),
+            Ok("allow_unauthenticated_access only: %i[ index show ]".to_string())
+        );
+        assert_eq!(
+            allow_unauthenticated_access_code(&values(&[])),
+            Ok("allow_unauthenticated_access".to_string())
         );
         assert_eq!(
             helper_code(&values(&[choice("kind", "helper"), choice("which", "All")])),
@@ -4648,7 +4806,7 @@ mod tests {
         assert_eq!(
             retry_on_code(&values(&[
                 text("exceptions", "Net::OpenTimeout"),
-                choice("wait_kind", "Polynomially Longer"),
+                choice("wait_kind", "Polynomially longer"),
                 choice("attempts_kind", "Custom"),
                 text("attempts", "10"),
             ])),
@@ -4740,7 +4898,7 @@ mod tests {
                 text("path", "photos/:id"),
                 text("to", "photos#show"),
                 text("as", "photo"),
-                choice("on", "none"),
+                choice("on", "None"),
             ])),
             Ok("get \"photos/:id\", to: \"photos#show\", as: :photo".to_string())
         );
@@ -4754,7 +4912,7 @@ mod tests {
         );
         assert_eq!(
             root_code(&values(&[text("to", "posts")])),
-            Err("Type controller#action, such as posts#index.")
+            Err("Enter controller#action, such as posts#index.")
         );
         assert_eq!(
             redirect_code(&values(&[
@@ -4775,7 +4933,7 @@ mod tests {
             route_code(&values(&[
                 choice("verb", "match"),
                 text("path", "photos"),
-                choice("on", "none"),
+                choice("on", "None"),
                 switch("get", true),
                 switch("post", true),
             ])),
@@ -4785,7 +4943,7 @@ mod tests {
             route_code(&values(&[
                 choice("verb", "match"),
                 text("path", "photos"),
-                choice("on", "none"),
+                choice("on", "None"),
             ])),
             Err("Turn on the HTTP methods match takes.")
         );
