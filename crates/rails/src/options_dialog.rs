@@ -30,6 +30,9 @@ pub(crate) struct OptionField {
     /// The choice or text field, by key, and the values of it under which
     /// this field shows; it always shows when `None`.
     shown_when: Option<(&'static str, ShownWhen)>,
+    /// A second condition the field shows under, besides `shown_when`, such
+    /// as the kind picked in a dialog that holds the fields of several.
+    shown_within: Option<(&'static str, ShownWhen)>,
     /// For a text field drawn as a select: where its items come from, whether
     /// it holds several of them, and the kind of select.
     suggestions: Option<(Source, bool, SelectKind)>,
@@ -69,7 +72,7 @@ enum FieldKind {
         key: &'static str,
         title: SharedString,
         description: SharedString,
-        placeholder: &'static str,
+        placeholder: SharedString,
     },
     Switch {
         key: &'static str,
@@ -120,6 +123,7 @@ impl OptionField {
         Self {
             kind,
             shown_when: None,
+            shown_within: None,
             suggestions: None,
             initial: None,
             placeholder_from: None,
@@ -224,13 +228,13 @@ impl OptionField {
         key: &'static str,
         title: impl Into<SharedString>,
         description: impl Into<SharedString>,
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
     ) -> Self {
         Self::new(FieldKind::Text {
             key,
             title: title.into(),
             description: description.into(),
-            placeholder,
+            placeholder: placeholder.into(),
         })
     }
 
@@ -289,6 +293,17 @@ impl OptionField {
         condition: impl Fn(&str) -> bool + 'static,
     ) -> Self {
         self.shown_when = Some((key, Rc::new(condition)));
+        self
+    }
+
+    /// Shows this field only while the choice field `key` has `condition`
+    /// met, as well as under its own `shown_when`; hidden, it holds no value.
+    pub(crate) fn shown_within(
+        mut self,
+        key: &'static str,
+        condition: impl Fn(&str) -> bool + 'static,
+    ) -> Self {
+        self.shown_within = Some((key, Rc::new(condition)));
         self
     }
 
@@ -656,20 +671,25 @@ impl OptionsDialog {
     /// Whether the field at `index` shows, given the choices made so far. A
     /// field that depends on a hidden choice field is hidden too.
     fn is_shown(&self, index: usize, cx: &App) -> bool {
-        let Some((key, condition)) = self
-            .spec
-            .fields
-            .get(index)
-            .and_then(|field| field.shown_when.as_ref())
-        else {
-            return true;
+        let Some(field) = self.spec.fields.get(index) else {
+            return false;
         };
+        [&field.shown_within, &field.shown_when]
+            .into_iter()
+            .flatten()
+            .all(|(key, condition)| self.condition_holds(index, key, condition, cx))
+    }
+
+    /// Whether the value of the shown field `key`, other than the field at
+    /// `index`, meets `condition`. Several fields may have the same key, each
+    /// for a different choice of another field; the shown one counts.
+    fn condition_holds(&self, index: usize, key: &str, condition: &ShownWhen, cx: &App) -> bool {
         self.spec
             .fields
             .iter()
             .enumerate()
-            .find(|(choice_index, field)| field.key() == *key && *choice_index != index)
-            .filter(|(choice_index, _)| self.is_shown(*choice_index, cx))
+            .filter(|(choice_index, field)| field.key() == key && *choice_index != index)
+            .find(|(choice_index, _)| self.is_shown(*choice_index, cx))
             .and_then(|(choice_index, field)| match &field.kind {
                 FieldKind::Choice { choices, .. } => self
                     .selections

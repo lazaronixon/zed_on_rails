@@ -29,10 +29,10 @@ use crate::options_dialog::{self, DialogCommand, InsertHandler, OptionField, Opt
 actions!(
     locale_editor,
     [
-        /// Opens the dialog that changes the selected translation.
+        /// Starts editing the selected translation in its row.
         EditTranslation,
-        /// Removes the selected translation from the file.
-        RemoveTranslation,
+        /// Deletes the selected translation from the file.
+        DeleteTranslation,
         /// Shows the code, with the cursor on the selected translation.
         ShowTranslationInCode,
     ]
@@ -402,7 +402,7 @@ fn set_translation_edit(
     if missing.is_empty() {
         if last.multiline {
             return Err(format!(
-                "{key} goes on over several lines. Change it in the code."
+                "{key} goes on over several lines. Switch to Code to change it."
             ));
         }
         if !last.children.is_empty() {
@@ -676,11 +676,26 @@ impl LocaleEditor {
             .log_err();
     }
 
+    fn file_name(&self, cx: &App) -> String {
+        self.buffer
+            .read(cx)
+            .file()
+            .and_then(|file| file.path().file_name().map(|name| name.to_string()))
+            .unwrap_or_else(|| "The file".to_string())
+    }
+
+    fn unreadable_message(&self, cx: &App) -> String {
+        format!(
+            "{} holds YAML the visual editor can't show. Switch to Code to change it.",
+            self.file_name(cx)
+        )
+    }
+
     /// Sets the translation of `key` in `locale` to `value`, or removes it
     /// for an empty `value`, in the file as it is now.
     fn set_translation(&mut self, locale: &str, key: &str, value: &str, cx: &mut Context<Self>) {
         let Some(entries) = self.entries.as_deref() else {
-            self.show_error("The file holds YAML the visual editor can't change.", cx);
+            self.show_error(self.unreadable_message(cx), cx);
             return;
         };
         let edit = if value.trim().is_empty() {
@@ -734,7 +749,7 @@ impl LocaleEditor {
         if row.multiline {
             self.show_error(
                 format!(
-                    "{} goes on over several lines. Change it in the code.",
+                    "{} goes on over several lines. Switch to Code to change it.",
                     row.key
                 ),
                 cx,
@@ -770,7 +785,7 @@ impl LocaleEditor {
     }
 
     /// Ends the inline edit, writing what was typed when `save`. An emptied
-    /// translation is removed from the file.
+    /// translation is left as it was: Delete takes a translation out.
     fn finish_editing(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = self.editing.take() else {
             return;
@@ -784,10 +799,25 @@ impl LocaleEditor {
             .iter()
             .find(|row| row.locale == editing.locale && row.key == editing.key)
             .is_some_and(|row| row.value == value);
-        if save && !unchanged {
+        if save && !unchanged && !value.trim().is_empty() {
             self.set_translation(&editing.locale, &editing.key, &value, cx);
         }
         cx.notify();
+    }
+
+    /// Escape: ends the inline edit without saving, or clears the search and
+    /// goes back to the list.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.finish_editing(false, window, cx);
+        } else if self.search.focus_handle(cx).contains_focused(window, cx) {
+            self.search
+                .update(cx, |search, cx| search.set_text("", window, cx));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
     }
 
     fn is_editing(&self, row: &Translation) -> bool {
@@ -796,7 +826,7 @@ impl LocaleEditor {
             .is_some_and(|editing| editing.locale == row.locale && editing.key == row.key)
     }
 
-    fn remove_selected(&mut self, cx: &mut Context<Self>) {
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.selected_row().cloned() else {
             return;
         };
@@ -843,17 +873,18 @@ impl LocaleEditor {
             ],
             build: Rc::new(move |values| {
                 let key = values.text("key");
+                if key.is_empty() {
+                    return Err("Enter the key.");
+                }
                 if !is_translation_key(key) {
-                    return Err(
-                        "Name the key with words joined by dots, such as users.index.title.",
-                    );
+                    return Err("Key takes words joined by dots, such as users.index.title.");
                 }
                 if existing.iter().any(|existing| existing == key) {
-                    return Err("The file has that key already. Edit it from the table.");
+                    return Err("The file has that key already. Edit it instead.");
                 }
                 let translation = values.text("translation");
                 if translation.is_empty() {
-                    return Err("Give it a translation.");
+                    return Err("Enter the translation.");
                 }
                 Ok(DialogCommand::Insert(format!("{key}\n{translation}")))
             }),
@@ -895,9 +926,10 @@ impl LocaleEditor {
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             menu.context(focus_handle)
                 .action("Edit", EditTranslation.boxed_clone())
+                .separator()
                 .action("Show in Code", ShowTranslationInCode.boxed_clone())
                 .separator()
-                .action("Remove", RemoveTranslation.boxed_clone())
+                .action("Delete", DeleteTranslation.boxed_clone())
         });
         window.focus(&menu.focus_handle(cx), cx);
         let subscription =
@@ -1133,10 +1165,7 @@ impl Render for LocaleEditor {
         let shown = self.shown_rows(cx);
         let searching = !self.search.read(cx).is_empty(cx);
         let message: Option<SharedString> = if self.entries.is_none() {
-            Some(
-                "The file holds YAML the visual editor can't show. Switch to Code to change it."
-                    .into(),
-            )
+            Some(self.unreadable_message(cx).into())
         } else if self.locales.is_empty() {
             Some("The file has no locale at its top, such as en:. Add one in the code.".into())
         } else if shown.is_empty() && searching {
@@ -1183,17 +1212,32 @@ impl Render for LocaleEditor {
                     this.edit_selected(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
-                if this.editing.is_some() {
-                    this.finish_editing(false, window, cx);
-                } else {
-                    cx.propagate();
-                }
+            .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.cancel(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &editor::actions::Cancel, window, cx| {
+                    this.cancel(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| {
+                    buffer.undo(cx);
+                });
             }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| {
+                    buffer.redo(cx);
+                });
+            }))
+            .on_action(
+                cx.listener(|this, _: &zed_actions::search::FocusSearch, window, cx| {
+                    this.finish_editing(true, window, cx);
+                    window.focus(&this.search.focus_handle(cx), cx);
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &EditTranslation, window, cx| this.edit_selected(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &RemoveTranslation, _, cx| this.remove_selected(cx)))
+            .on_action(cx.listener(|this, _: &DeleteTranslation, _, cx| this.delete_selected(cx)))
             .on_action(cx.listener(|this, _: &ShowTranslationInCode, window, cx| {
                 this.show_in_code(window, cx)
             }))
