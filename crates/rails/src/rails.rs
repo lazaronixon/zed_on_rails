@@ -9,6 +9,7 @@ mod command_picker;
 mod composed_of_dialog;
 mod config_editor;
 mod controller_generator_dialog;
+mod credentials_editor;
 mod database_editor;
 mod declarations;
 mod delegated_type_dialog;
@@ -18,7 +19,10 @@ mod encryption_dialog;
 mod enum_dialog;
 mod fixtures_editor;
 mod gemfile_editor;
+mod gemfile_lock_editor;
 mod generator_form;
+mod github_editor;
+mod gitignore_editor;
 mod kamal;
 mod locale_editor;
 mod migration_generator_dialog;
@@ -282,6 +286,10 @@ pub fn init(cx: &mut App) {
     visual_editor::register(ruby_version_editor::RubyVersionVisualEditor, cx);
     visual_editor::register(schema_editor::SchemaVisualEditor, cx);
     visual_editor::register(fixtures_editor::FixturesVisualEditor, cx);
+    visual_editor::register(github_editor::GithubVisualEditor, cx);
+    visual_editor::register(gemfile_lock_editor::GemfileLockVisualEditor, cx);
+    visual_editor::register(credentials_editor::CredentialsVisualEditor, cx);
+    visual_editor::register(gitignore_editor::GitignoreVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.

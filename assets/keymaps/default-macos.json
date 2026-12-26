@@ -1858,6 +1858,37 @@
     },
   },
   {
+    "context": "RailsCredentialsEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "credentials_editor::EditCredential",
+      "backspace": "credentials_editor::DeleteCredential",
+      "delete": "credentials_editor::DeleteCredential",
+    },
+  },
+  {
+    "context": "RailsGitignoreEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "gitignore_editor::EditPattern",
+      "backspace": "gitignore_editor::DeletePattern",
+      "delete": "gitignore_editor::DeletePattern",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsGithubFileEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "github_editor::EditRow",
+      "backspace": "github_editor::DeleteRow",
+      "delete": "github_editor::DeleteRow",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+    },
+  },
+  {
     "context": "RailsYamlFileEditor",
     "use_key_equivalents": true,
     "bindings": {
@@ -1893,6 +1924,20 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "schema_editor::ShowTableInCode",
+    },
+  },
+  {
+    "context": "RailsGemfileLockView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-f": "gemfile_lock_editor::FocusSearch",
+    },
+  },
+  {
+    "context": "RailsGemfileLockView && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "gemfile_lock_editor::ShowGemInCode",
     },
   },
   {

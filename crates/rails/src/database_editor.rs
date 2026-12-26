@@ -274,8 +274,12 @@ pub(crate) fn parse_yaml(text: &str) -> Option<Vec<YamlEntry>> {
             }
             // The next item of a list of mappings, less indented than the
             // keys of the item before it, which belongs to the list's key.
+            // YAML lets a list's dashes sit at its key's own indentation, as
+            // Dependabot writes `updates:`.
             (None, Some(_)) if trimmed.starts_with('-') => {
-                let Some(list) = lines.iter_mut().rev().find(|line| line.indent < indent) else {
+                let Some(list) = lines.iter_mut().rev().find(|line| {
+                    line.indent < indent || (line.indent == indent && line.value.is_empty())
+                }) else {
                     return None;
                 };
                 list.lines.end = offset;
