@@ -2073,45 +2073,218 @@ const MISE_TOOLS: &[(&str, &str)] = &[
     ("pnpm", "For jsbundling-rails with pnpm"),
 ];
 
-/// Picks a common tool, or takes a typed `tool@version`, and adds it to the
-/// project's mise.toml with `mise use`.
-pub(crate) fn toggle_mise_use_picker(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let arguments = |tool: &str| {
-        let mut arguments = vec!["use".to_string()];
-        arguments.extend(split_command_line(tool.trim()));
-        arguments
-    };
-    let choices = MISE_TOOLS
-        .iter()
-        .map(|(tool, detail)| CommandChoice {
-            run: ChoiceRun::MiseCommand(arguments(tool)),
-            label: tool.to_string(),
-            detail: format!("mise use · {detail}"),
-        })
-        .collect();
-    let workspace_handle = cx.weak_entity();
-    workspace.toggle_modal(window, cx, |window, cx| {
-        CommandPicker::new(
-            "Pick a tool, or type one with its version, as in ruby@3.4… (mise use)",
-            choices,
-            Some(Box::new(move |tool: &str| CommandChoice {
-                label: tool.to_string(),
-                detail: "mise use".to_string(),
-                run: ChoiceRun::MiseCommand(arguments(tool)),
-            })),
-            workspace_handle,
-            window,
-            cx,
-        )
-    });
+/// The mise commands that pick something, or take typed text, before they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MisePick {
+    /// A tool to add to the project's mise.toml with `mise use`.
+    Use,
+    /// One of the project's own tools to remove with `mise unuse`.
+    Unuse,
+    /// A tool, or `tool@version`, to install with `mise install`.
+    Install,
+    /// One of the project's tools to upgrade with `mise upgrade`.
+    Upgrade,
+    /// A task to run with `mise run`.
+    RunTask,
+    /// A task to run and rerun on changes with `mise watch`.
+    WatchTask,
+    /// A command to run with the project's tools, with `mise exec`.
+    Exec,
+    /// A tool whose available versions `mise ls-remote` lists.
+    Versions,
+    /// A tool whose newest version `mise latest` prints.
+    Latest,
+    /// A tool `mise tool` describes.
+    ToolInfo,
+    /// A tool whose installation folder `mise where` prints.
+    Where,
+    /// An executable whose path `mise which` prints.
+    Which,
+    /// An installed `tool@version` to remove with `mise uninstall`.
+    Uninstall,
+    /// Words to look for in mise's registry with `mise search`.
+    Search,
+    /// A `NAME=value` to put in mise.toml's env with `mise set`.
+    SetVariable,
+    /// One of the project's variables to remove with `mise unset`.
+    UnsetVariable,
+    /// A setting and value to set with `mise settings set`.
+    SetSetting,
+    /// A plugin to install with `mise plugins install`.
+    PluginInstall,
+    /// An installed plugin to remove with `mise plugins uninstall`.
+    PluginUninstall,
 }
 
-/// The tools `mise ls --local --no-header` prints: each line starts with the
-/// tool's name.
+impl MisePick {
+    /// The `mise` command whose output lists the choices, if any.
+    fn list_arguments(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Unuse => Some(&["ls", "--local", "--no-header"]),
+            Self::Install
+            | Self::Upgrade
+            | Self::Versions
+            | Self::Latest
+            | Self::ToolInfo
+            | Self::Where
+            | Self::Which => Some(&["ls", "--current", "--no-header"]),
+            Self::RunTask | Self::WatchTask => Some(&["tasks", "ls", "--no-header"]),
+            Self::Uninstall => Some(&["ls", "--installed", "--no-header"]),
+            Self::UnsetVariable => Some(&["set"]),
+            Self::PluginUninstall => Some(&["plugins", "ls"]),
+            Self::Use
+            | Self::Exec
+            | Self::Search
+            | Self::SetVariable
+            | Self::SetSetting
+            | Self::PluginInstall => None,
+        }
+    }
+
+    /// The choices, by label and description, from the output of
+    /// `list_arguments`.
+    fn choices(self, output: &str) -> Vec<(String, String)> {
+        let first_words = || {
+            parse_mise_tools(output)
+                .into_iter()
+                .map(|name| (name, String::new()))
+                .collect()
+        };
+        match self {
+            Self::Use => MISE_TOOLS
+                .iter()
+                .map(|(tool, description)| (tool.to_string(), description.to_string()))
+                .collect(),
+            Self::RunTask | Self::WatchTask => parse_mise_tasks(output),
+            Self::Uninstall => parse_mise_installed(output)
+                .into_iter()
+                .map(|version| (version, String::new()))
+                .collect(),
+            Self::Unuse
+            | Self::Install
+            | Self::Upgrade
+            | Self::Versions
+            | Self::Latest
+            | Self::ToolInfo
+            | Self::Where
+            | Self::Which
+            | Self::UnsetVariable
+            | Self::PluginUninstall => first_words(),
+            Self::Exec
+            | Self::Search
+            | Self::SetVariable
+            | Self::SetSetting
+            | Self::PluginInstall => Vec::new(),
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Use => "Pick a tool, or type one with its version, as in ruby@3.4… (mise use)",
+            Self::Unuse => "Pick a tool, or type its name… (mise unuse)",
+            Self::Install => {
+                "Pick a tool, or type one with its version, as in node@22… (mise install)"
+            }
+            Self::Upgrade => "Pick a tool, or type its name… (mise upgrade)",
+            Self::RunTask => "Pick a task, or type one with its arguments… (mise run)",
+            Self::WatchTask => "Pick a task to rerun when files change… (mise watch)",
+            Self::Exec => {
+                "Type a command to run with the project's tools, as in node --version… (mise exec)"
+            }
+            Self::Versions => "Pick a tool, or type its name… (mise ls-remote)",
+            Self::Latest => {
+                "Pick a tool, or type it with a version prefix, as in ruby@3… (mise latest)"
+            }
+            Self::ToolInfo => "Pick a tool, or type its name… (mise tool)",
+            Self::Where => "Pick a tool, or type its name… (mise where)",
+            Self::Which => "Pick a tool, or type an executable, as in bundle… (mise which)",
+            Self::Uninstall => {
+                "Pick an installed version, or type one, as in ruby@3.3… (mise uninstall)"
+            }
+            Self::Search => "Type what to look for, as in postgres… (mise search)",
+            Self::SetVariable => {
+                "Type a variable and its value, as in RAILS_ENV=development… (mise set)"
+            }
+            Self::UnsetVariable => "Pick a variable, or type its name… (mise unset)",
+            Self::SetSetting => {
+                "Type a setting and its value, as in experimental true… (mise settings set)"
+            }
+            Self::PluginInstall => {
+                "Type a plugin's name, or its name and Git URL… (mise plugins install)"
+            }
+            Self::PluginUninstall => "Pick a plugin, or type its name… (mise plugins uninstall)",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Use => "mise use",
+            Self::Unuse => "mise unuse",
+            Self::Install => "mise install",
+            Self::Upgrade => "mise upgrade",
+            Self::RunTask => "mise run",
+            Self::WatchTask => "mise watch",
+            Self::Exec => "mise exec",
+            Self::Versions => "mise ls-remote",
+            Self::Latest => "mise latest",
+            Self::ToolInfo => "mise tool",
+            Self::Where => "mise where",
+            Self::Which => "mise which",
+            Self::Uninstall => "mise uninstall",
+            Self::Search => "mise search",
+            Self::SetVariable => "mise set",
+            Self::UnsetVariable => "mise unset",
+            Self::SetSetting => "mise settings set",
+            Self::PluginInstall => "mise plugins install",
+            Self::PluginUninstall => "mise plugins uninstall",
+        }
+    }
+
+    fn arguments(self, text: &str) -> Vec<String> {
+        let command: &[&str] = match self {
+            Self::Use => &["use"],
+            Self::Unuse => &["unuse"],
+            Self::Install => &["install"],
+            Self::Upgrade => &["upgrade"],
+            Self::RunTask => &["run"],
+            Self::WatchTask => &["watch"],
+            Self::Exec => &["exec", "--"],
+            Self::Versions => &["ls-remote"],
+            Self::Latest => &["latest"],
+            Self::ToolInfo => &["tool"],
+            Self::Where => &["where"],
+            Self::Which => &["which"],
+            Self::Uninstall => &["uninstall"],
+            Self::Search => &["search"],
+            Self::SetVariable => &["set"],
+            Self::UnsetVariable => &["unset"],
+            Self::SetSetting => &["settings", "set"],
+            Self::PluginInstall => &["plugins", "install"],
+            Self::PluginUninstall => &["plugins", "uninstall"],
+        };
+        let mut arguments = command
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect::<Vec<_>>();
+        arguments.extend(split_command_line(text.trim()));
+        arguments
+    }
+}
+
+/// The installed versions `mise ls --installed --no-header` prints, as
+/// `tool@version`.
+fn parse_mise_installed(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            Some(format!("{}@{}", words.next()?, words.next()?))
+        })
+        .collect()
+}
+
+/// The first word of each line of a mise listing, such as the tools of
+/// `mise ls --no-header` or the variables of `mise set`, without repeats.
 fn parse_mise_tools(output: &str) -> Vec<String> {
     let mut tools = Vec::new();
     for line in output.lines() {
@@ -2136,18 +2309,55 @@ fn parse_mise_tasks(output: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Lists what `mise` prints for `list_arguments` in a picker of choices, and
-/// takes typed text too.
-fn toggle_mise_output_picker(
+/// Opens the picker for `pick`, listing what mise prints for it when it has
+/// choices to offer, and takes typed text too.
+pub(crate) fn toggle_mise_picker(
     workspace: &mut Workspace,
-    list_arguments: &'static [&'static str],
-    placeholder: &'static str,
-    detail: &'static str,
-    choices_from_output: fn(&str) -> Vec<(String, String)>,
-    arguments: fn(&str) -> Vec<String>,
+    pick: MisePick,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    fn open(
+        workspace: &mut Workspace,
+        pick: MisePick,
+        output: &str,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let choices = pick
+            .choices(output)
+            .into_iter()
+            .map(|(name, description)| CommandChoice {
+                run: ChoiceRun::MiseCommand(pick.arguments(&name)),
+                label: name,
+                detail: if description.is_empty() {
+                    pick.detail().to_string()
+                } else {
+                    format!("{} · {description}", pick.detail())
+                },
+            })
+            .collect();
+        let workspace_handle = cx.weak_entity();
+        workspace.toggle_modal(window, cx, |window, cx| {
+            CommandPicker::new(
+                pick.placeholder(),
+                choices,
+                Some(Box::new(move |text: &str| CommandChoice {
+                    label: text.to_string(),
+                    detail: pick.detail().to_string(),
+                    run: ChoiceRun::MiseCommand(pick.arguments(text)),
+                })),
+                workspace_handle,
+                window,
+                cx,
+            )
+        });
+    }
+
+    let Some(list_arguments) = pick.list_arguments() else {
+        open(workspace, pick, "", window, cx);
+        return;
+    };
     with_rails_project_root(
         workspace,
         window,
@@ -2166,91 +2376,15 @@ fn toggle_mise_output_picker(
                 cx,
             );
             cx.spawn_in(window, async move |workspace, cx| {
-                let choices = choices_from_output(&output.await.log_err().unwrap_or_default())
-                    .into_iter()
-                    .map(|(name, description)| CommandChoice {
-                        run: ChoiceRun::MiseCommand(arguments(&name)),
-                        label: name,
-                        detail: if description.is_empty() {
-                            detail.to_string()
-                        } else {
-                            format!("{detail} · {description}")
-                        },
-                    })
-                    .collect();
+                let output = output.await.log_err().unwrap_or_default();
                 workspace
                     .update_in(cx, |workspace, window, cx| {
-                        let workspace_handle = cx.weak_entity();
-                        workspace.toggle_modal(window, cx, |window, cx| {
-                            CommandPicker::new(
-                                placeholder,
-                                choices,
-                                Some(Box::new(move |text: &str| CommandChoice {
-                                    label: text.to_string(),
-                                    detail: detail.to_string(),
-                                    run: ChoiceRun::MiseCommand(arguments(text)),
-                                })),
-                                workspace_handle,
-                                window,
-                                cx,
-                            )
-                        });
+                        open(workspace, pick, &output, window, cx)
                     })
                     .log_err();
             })
             .detach();
         },
-    );
-}
-
-/// Picks one of the tools the project's mise config asks for, or takes a typed
-/// name, and removes it from that config with `mise unuse`.
-pub(crate) fn toggle_mise_unuse_picker(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    toggle_mise_output_picker(
-        workspace,
-        &["ls", "--local", "--no-header"],
-        "Pick a tool, or type its name… (mise unuse)",
-        "mise unuse",
-        |output| {
-            parse_mise_tools(output)
-                .into_iter()
-                .map(|tool| (tool, String::new()))
-                .collect()
-        },
-        |tool| {
-            let mut arguments = vec!["unuse".to_string()];
-            arguments.extend(split_command_line(tool.trim()));
-            arguments
-        },
-        window,
-        cx,
-    );
-}
-
-/// Picks one of the project's mise tasks, or takes a typed name with its
-/// arguments, and runs it with `mise run`.
-pub(crate) fn toggle_mise_run_picker(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    toggle_mise_output_picker(
-        workspace,
-        &["tasks", "ls", "--no-header"],
-        "Pick a task, or type one with its arguments… (mise run)",
-        "mise run",
-        parse_mise_tasks,
-        |task| {
-            let mut arguments = vec!["run".to_string()];
-            arguments.extend(split_command_line(task.trim()));
-            arguments
-        },
-        window,
-        cx,
     );
 }
 
@@ -3208,6 +3342,29 @@ DEPENDENCIES
                 ("hello".to_string(), "Says hi".to_string()),
             ]
         );
+        assert_eq!(
+            parse_mise_installed(
+                "node  22.18.0\nruby  3.4.7  ~/.config/mise/config.toml  latest\n"
+            ),
+            vec!["node@22.18.0", "ruby@3.4.7"]
+        );
+        assert_eq!(
+            MisePick::UnsetVariable
+                .choices("RAILS_ENV  development ~/app/mise.toml\nFOO  bar baz ~/app/mise.toml\n"),
+            vec![
+                ("RAILS_ENV".to_string(), String::new()),
+                ("FOO".to_string(), String::new()),
+            ]
+        );
+        assert_eq!(
+            MisePick::Exec.arguments("node --version"),
+            vec!["exec", "--", "node", "--version"]
+        );
+        assert_eq!(
+            MisePick::SetVariable.arguments("SECRET=\"a b\""),
+            vec!["set", "SECRET=a b"]
+        );
+        assert_eq!(MisePick::Use.choices("").len(), MISE_TOOLS.len());
     }
 
     #[test]

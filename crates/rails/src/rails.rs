@@ -1115,10 +1115,67 @@ fn register_mise_actions(workspace: &mut Workspace) {
         }};
     }
 
+    fn pick(
+        pick: command_picker::MisePick,
+    ) -> impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) {
+        move |workspace, window, cx| command_picker::toggle_mise_picker(workspace, pick, window, cx)
+    }
+
+    use command_picker::MisePick;
     register!(Install, run(&["install"]));
-    register!(Use, command_picker::toggle_mise_use_picker);
-    register!(Unuse, command_picker::toggle_mise_unuse_picker);
+    register!(InstallTool, pick(MisePick::Install));
+    register!(Use, pick(MisePick::Use));
+    register!(Unuse, pick(MisePick::Unuse));
     register!(Outdated, run(&["outdated"]));
+    register!(UpgradeTool, pick(MisePick::Upgrade));
+    register!(
+        UpgradeBump,
+        run_after_confirmation(
+            &["upgrade", "--bump"],
+            "Upgrade the project's tools to their latest versions?",
+            "mise upgrade --bump installs the newest version of each tool, even past what its \
+             config allows, and writes that version to the config.",
+            "Upgrade",
+        )
+    );
+    register!(WatchTask, pick(MisePick::WatchTask));
+    register!(Exec, pick(MisePick::Exec));
+    register!(Versions, pick(MisePick::Versions));
+    register!(Latest, pick(MisePick::Latest));
+    register!(ToolInfo, pick(MisePick::ToolInfo));
+    register!(Where, pick(MisePick::Where));
+    register!(Which, pick(MisePick::Which));
+    register!(Uninstall, pick(MisePick::Uninstall));
+    register!(Search, pick(MisePick::Search));
+    register!(Registry, run(&["registry"]));
+    register!(Untrust, run(&["trust", "--untrust"]));
+    register!(Variables, run(&["set"]));
+    register!(SetVariable, pick(MisePick::SetVariable));
+    register!(UnsetVariable, pick(MisePick::UnsetVariable));
+    register!(ConfigFiles, run(&["config", "ls"]));
+    register!(Format, run(&["fmt"]));
+    register!(Settings, run(&["settings"]));
+    register!(SetSetting, pick(MisePick::SetSetting));
+    register!(Aliases, run(&["alias", "ls"]));
+    register!(Plugins, run(&["plugins", "ls"]));
+    register!(PluginInstall, pick(MisePick::PluginInstall));
+    register!(PluginUpdate, run(&["plugins", "update"]));
+    register!(PluginUninstall, pick(MisePick::PluginUninstall));
+    register!(Backends, run(&["backends", "ls"]));
+    register!(Reshim, run(&["reshim"]));
+    register!(ClearCache, run(&["cache", "clear"]));
+    register!(Lock, run(&["lock"]));
+    register!(BinPaths, run(&["bin-paths"]));
+    register!(
+        SelfUpdate,
+        run_after_confirmation(
+            &["self-update", "--yes"],
+            "Update mise?",
+            "mise self-update downloads the newest mise and replaces this one. It doesn't work \
+             when mise was installed with a package manager, such as Homebrew.",
+            "Update",
+        )
+    );
     register!(
         Upgrade,
         run_after_confirmation(
@@ -1130,7 +1187,7 @@ fn register_mise_actions(workspace: &mut Workspace) {
         )
     );
     register!(List, run(&["ls", "--current"]));
-    register!(RunTask, command_picker::toggle_mise_run_picker);
+    register!(RunTask, pick(MisePick::RunTask));
     register!(Tasks, run(&["tasks", "ls"]));
     register!(Trust, run(&["trust"]));
     register!(Env, run(&["env"]));
