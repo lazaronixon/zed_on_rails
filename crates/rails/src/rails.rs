@@ -8,6 +8,7 @@ mod combo_box;
 mod command_picker;
 mod composed_of_dialog;
 mod controller_generator_dialog;
+mod database_editor;
 mod declarations;
 mod delegated_type_dialog;
 mod destroy_dialog;
@@ -262,6 +263,7 @@ pub fn init(cx: &mut App) {
     test_tasks::init(cx);
     visual_editor::register(routes_editor::RoutesVisualEditor, cx);
     visual_editor::register(gemfile_editor::GemfileVisualEditor, cx);
+    visual_editor::register(database_editor::DatabaseVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.

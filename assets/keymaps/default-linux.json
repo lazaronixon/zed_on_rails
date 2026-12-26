@@ -1747,4 +1747,12 @@
       "delete": "gemfile_editor::DeleteGem",
     },
   },
+  {
+    "context": "RailsDatabaseEditor",
+    "bindings": {
+      "enter": "database_editor::EditConnection",
+      "backspace": "database_editor::DeleteConnection",
+      "delete": "database_editor::DeleteConnection",
+    },
+  },
 ]
