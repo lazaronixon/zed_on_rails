@@ -1855,4 +1855,13 @@
       "delete": "config_editor::DeleteSetting",
     },
   },
+  {
+    "context": "RailsLocaleEditor && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "locale_editor::EditTranslation",
+      "backspace": "locale_editor::RemoveTranslation",
+      "delete": "locale_editor::RemoveTranslation",
+    },
+  },
 ]

@@ -152,19 +152,19 @@ pub(crate) struct YamlEntry {
     pub(crate) anchor: Option<String>,
     /// The value after the key and anchor, as written; empty for a mapping.
     pub(crate) value: String,
-    value_range: Range<usize>,
+    pub(crate) value_range: Range<usize>,
     /// Where its key starts.
     start: usize,
     /// Its lines and those of the keys nested under it, from the start of its
     /// first line to the end of its last one, newline included.
-    lines: Range<usize>,
+    pub(crate) lines: Range<usize>,
     /// Where the comment lines right above it start, which describe it and go
     /// with it when it's deleted.
-    comment_start: usize,
-    indent: usize,
+    pub(crate) comment_start: usize,
+    pub(crate) indent: usize,
     /// Whether its value goes on over lines of its own, such as a list,
     /// which the editor shows but doesn't change.
-    multiline: bool,
+    pub(crate) multiline: bool,
     pub(crate) children: Vec<YamlEntry>,
 }
 
@@ -364,7 +364,7 @@ fn strip_comment(value: &str) -> &str {
 }
 
 /// A value as it shows: without the quotes around it.
-fn display_value(value: &str) -> String {
+pub(crate) fn display_value(value: &str) -> String {
     let unquoted = |quote: char| {
         value
             .strip_prefix(quote)
@@ -381,7 +381,7 @@ fn display_value(value: &str) -> String {
 
 /// `value` written as YAML: as typed when YAML reads it back the same, and
 /// quoted otherwise, in the quotes of the value it `replaces`, if any.
-fn yaml_scalar(value: &str, replaces: Option<&str>) -> String {
+pub(crate) fn yaml_scalar(value: &str, replaces: Option<&str>) -> String {
     let value = value.trim();
     let was_quoted = replaces.and_then(|replaced| {
         replaced
