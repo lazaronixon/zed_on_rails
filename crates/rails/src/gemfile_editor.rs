@@ -26,7 +26,10 @@ use workspace::{
     item::{Item, ItemEvent, SaveOptions},
 };
 
-use crate::options_dialog::{self, DialogCommand, InsertHandler, OptionField, OptionsSpec};
+use crate::{
+    options_dialog::{self, DialogCommand, InsertHandler, OptionField, OptionValues, OptionsSpec},
+    project_facts::Source,
+};
 
 actions!(
     gemfile_editor,
@@ -56,6 +59,23 @@ const STANDARD_GROUPS: &[&[&str]] = &[
 const REQUIRE_ON_BOOT: &str = "On boot";
 const REQUIRE_NOT_ON_BOOT: &str = "Not on boot";
 const REQUIRE_OTHER_FILE: &str = "Another file";
+const SOURCE_RUBYGEMS: &str = "RubyGems";
+const SOURCE_GITHUB: &str = "GitHub";
+const SOURCE_GIT: &str = "Git repository";
+const SOURCE_PATH: &str = "Folder on this computer";
+const SOURCE_SERVER: &str = "Another gem server";
+/// The option each source other than RubyGems writes.
+const SOURCE_KEYS: &[(&str, &str)] = &[
+    (SOURCE_GITHUB, "github"),
+    (SOURCE_GIT, "git"),
+    (SOURCE_PATH, "path"),
+    (SOURCE_SERVER, "source"),
+];
+const REFERENCE_DEFAULT: &str = "Default branch";
+/// The option each Git reference other than the default branch writes.
+const REFERENCE_KEYS: &[(&str, &str)] = &[("Branch", "branch"), ("Tag", "tag"), ("Commit", "ref")];
+/// The platforms Bundler names that a Rails app usually limits gems to.
+const PLATFORMS: &[&str] = &["mri", "ruby", "jruby", "truffleruby", "windows"];
 const INDENT: &str = "  ";
 
 // The file
@@ -83,15 +103,6 @@ pub(crate) struct GemEntry {
     lines: Range<usize>,
     /// The block it is in, by index in [`Gemfile::blocks`].
     pub(crate) block: Option<usize>,
-}
-
-impl GemEntry {
-    fn option(&self, key: &str) -> Option<&str> {
-        self.options
-            .iter()
-            .find(|option| option.key == key)
-            .map(|option| option.value.as_str())
-    }
 }
 
 /// A block gems go in, such as `group :development, :test do`.
@@ -451,6 +462,298 @@ fn require_option(choice: &str, path: &str) -> Option<GemOption> {
         key: "require".to_string(),
         value,
     })
+}
+
+/// A gem's options as the dialog shows them. Each is `None` when the gem
+/// writes it in a way the dialog can't show, such as `github: ENV["REPO"]`,
+/// and then stays as written, in `kept` with the options it has no field for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GemSettings {
+    /// The Require choice and its file.
+    require: Option<(&'static str, String)>,
+    /// The Source choice and its repository, folder or server.
+    source: Option<(&'static str, String)>,
+    /// The Git reference choice and its branch, tag or commit.
+    reference: Option<(&'static str, String)>,
+    platforms: Option<Vec<String>>,
+    kept: Vec<GemOption>,
+}
+
+fn gem_settings(options: &[GemOption]) -> GemSettings {
+    let value_of = |key: &str| {
+        options
+            .iter()
+            .find(|option| option.key == key)
+            .map(|option| option.value.as_str())
+    };
+    let require = match value_of("require") {
+        None => Some((REQUIRE_ON_BOOT, String::new())),
+        Some("false") => Some((REQUIRE_NOT_ON_BOOT, String::new())),
+        Some(value) => ruby_string(value).map(|path| (REQUIRE_OTHER_FILE, path)),
+    };
+    let sources = SOURCE_KEYS
+        .iter()
+        .filter_map(|(choice, key)| Some((*choice, value_of(key)?)))
+        .collect::<Vec<_>>();
+    let source = match sources.as_slice() {
+        [] => Some((SOURCE_RUBYGEMS, String::new())),
+        [(choice, value)] => ruby_string(value).map(|value| (*choice, value)),
+        _ => None,
+    };
+    let references = REFERENCE_KEYS
+        .iter()
+        .filter_map(|(choice, key)| Some((*choice, value_of(key)?)))
+        .collect::<Vec<_>>();
+    let reference = match references.as_slice() {
+        _ if source.is_none() => None,
+        [] => Some((REFERENCE_DEFAULT, String::new())),
+        [(choice, value)] => ruby_string(value).map(|value| (*choice, value)),
+        _ => None,
+    };
+    let platforms = match (value_of("platforms"), value_of("platform")) {
+        (None, None) => Some(Vec::new()),
+        (Some(value), None) | (None, Some(value)) => platform_names(value),
+        (Some(_), Some(_)) => None,
+    };
+    let managed = |key: &str| match key {
+        "require" => require.is_some(),
+        "platforms" | "platform" => platforms.is_some(),
+        "branch" | "tag" | "ref" => reference.is_some(),
+        _ if SOURCE_KEYS.iter().any(|(_, source_key)| *source_key == key) => source.is_some(),
+        _ => false,
+    };
+    let kept = options
+        .iter()
+        .filter(|option| !managed(&option.key))
+        .cloned()
+        .collect();
+    GemSettings {
+        require,
+        source,
+        reference,
+        platforms,
+        kept,
+    }
+}
+
+/// The platforms of `%i[ mri windows ]`, `[:mri, :windows]` or `:mri`, when
+/// they are all ones the dialog offers.
+fn platform_names(value: &str) -> Option<Vec<String>> {
+    let value = value.trim();
+    let names = if let Some(inner) = value
+        .strip_prefix("%i[")
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        inner.split_whitespace().map(str::to_string).collect()
+    } else if let Some(inner) = value
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        inner
+            .split(',')
+            .map(|name| name.trim().strip_prefix(':').map(str::to_string))
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        vec![value.strip_prefix(':')?.to_string()]
+    };
+    names
+        .iter()
+        .all(|name| PLATFORMS.contains(&name.as_str()))
+        .then_some(names)
+}
+
+/// The dialog's fields for the options `settings` can show.
+fn gem_option_fields(settings: &GemSettings) -> Vec<OptionField> {
+    let mut fields = Vec::new();
+    if let Some((choice, value)) = &settings.source {
+        let source_field = |key: &'static str,
+                            source: &'static str,
+                            title: &'static str,
+                            description: &'static str,
+                            placeholder: &'static str| {
+            OptionField::text(key, title, description, placeholder).initial(if *choice == source {
+                value.clone()
+            } else {
+                String::new()
+            })
+        };
+        fields.push(
+            OptionField::choice(
+                "source",
+                "Source",
+                "Where Bundler gets the gem.",
+                [SOURCE_RUBYGEMS]
+                    .iter()
+                    .chain(SOURCE_KEYS.iter().map(|(choice, _)| choice))
+                    .map(|choice| choice.to_string())
+                    .collect(),
+            )
+            .initial(*choice),
+        );
+        fields.push(
+            source_field(
+                "github",
+                SOURCE_GITHUB,
+                "Repository",
+                "The GitHub repository, as owner/name.",
+                "rails/rails",
+            )
+            .shown_when("source", &[SOURCE_GITHUB]),
+        );
+        fields.push(
+            source_field(
+                "git",
+                SOURCE_GIT,
+                "Repository URL",
+                "The Git repository's URL.",
+                "https://github.com/rails/rails.git",
+            )
+            .shown_when("source", &[SOURCE_GIT]),
+        );
+        fields.push(
+            source_field(
+                "path",
+                SOURCE_PATH,
+                "Folder",
+                "The gem's folder, relative to the Gemfile.",
+                "../my_gem",
+            )
+            .shown_when("source", &[SOURCE_PATH]),
+        );
+        fields.push(
+            source_field(
+                "server",
+                SOURCE_SERVER,
+                "Server URL",
+                "The gem server, such as a private one.",
+                "https://gems.example.com",
+            )
+            .shown_when("source", &[SOURCE_SERVER]),
+        );
+    }
+    if let Some((choice, value)) = &settings.reference {
+        fields.push(
+            OptionField::choice(
+                "reference",
+                "Version in Git",
+                "The branch, tag or commit Bundler checks out.",
+                [REFERENCE_DEFAULT]
+                    .iter()
+                    .chain(REFERENCE_KEYS.iter().map(|(choice, _)| choice))
+                    .map(|choice| choice.to_string())
+                    .collect(),
+            )
+            .initial(*choice)
+            .shown_when("source", &[SOURCE_GITHUB, SOURCE_GIT]),
+        );
+        fields.push(
+            OptionField::text(
+                "reference_name",
+                "Name",
+                "The branch or tag's name, or the commit's SHA.",
+                "main",
+            )
+            .initial(value.clone())
+            .shown_when("reference", &["Branch", "Tag", "Commit"]),
+        );
+    }
+    if let Some(platforms) = &settings.platforms {
+        fields.push(
+            OptionField::picks(
+                "platforms",
+                "Platforms",
+                "The Rubies it installs on. All of them when none is picked.",
+                Source::Fixed(PLATFORMS),
+                "All platforms",
+            )
+            .initial(platforms.join(" ")),
+        );
+    }
+    if let Some((choice, path)) = &settings.require {
+        fields.push(
+            OptionField::choice(
+                "require",
+                "Require",
+                "Whether Rails loads the gem when it boots. Command-line tools are often not.",
+                vec![
+                    REQUIRE_ON_BOOT.to_string(),
+                    REQUIRE_NOT_ON_BOOT.to_string(),
+                    REQUIRE_OTHER_FILE.to_string(),
+                ],
+            )
+            .initial(*choice),
+        );
+        fields.push(
+            OptionField::text(
+                "require_path",
+                "File",
+                "The file Rails requires in place of the gem's own, such as debug/prelude.",
+                "debug/prelude",
+            )
+            .initial(path.clone())
+            .shown_when("require", &[REQUIRE_OTHER_FILE]),
+        );
+    }
+    fields
+}
+
+/// The options the dialog's `values` write, with those `settings` keeps as
+/// written, in the order Rails' Gemfiles use: where from, then which
+/// version in Git, the platforms, the rest and whether to require it.
+fn gem_options(
+    settings: &GemSettings,
+    values: &OptionValues,
+) -> Result<Vec<GemOption>, &'static str> {
+    let mut options = Vec::new();
+    let string_option = |key: &str, value: &str| GemOption {
+        key: key.to_string(),
+        value: format!("\"{}\"", value.trim().replace('"', "\\\"")),
+    };
+    if settings.source.is_some() {
+        let choice = values.choice("source");
+        if let Some((_, key)) = SOURCE_KEYS.iter().find(|(source, _)| *source == choice) {
+            let field = if *key == "source" { "server" } else { key };
+            let value = values.text(field).trim();
+            if value.is_empty() {
+                return Err("Say where the gem comes from: its repository, folder or server.");
+            }
+            if *key == "github" && value.split('/').filter(|part| !part.is_empty()).count() != 2 {
+                return Err("Name the GitHub repository as owner/name, such as rails/rails.");
+            }
+            options.push(string_option(key, value));
+        }
+    }
+    if settings.reference.is_some() {
+        let choice = values.choice("reference");
+        if let Some((_, key)) = REFERENCE_KEYS
+            .iter()
+            .find(|(reference, _)| *reference == choice)
+        {
+            let name = values.text("reference_name").trim();
+            if name.is_empty() {
+                return Err("Name the branch, tag or commit to check out.");
+            }
+            options.push(string_option(key, name));
+        }
+    }
+    if settings.platforms.is_some() {
+        let platforms = values.text("platforms").trim();
+        if !platforms.is_empty() {
+            options.push(GemOption {
+                key: "platforms".to_string(),
+                value: format!("%i[ {platforms} ]"),
+            });
+        }
+    }
+    options.extend(settings.kept.iter().cloned());
+    if settings.require.is_some() {
+        let choice = values.choice("require");
+        if choice == REQUIRE_OTHER_FILE && values.text("require_path").trim().is_empty() {
+            return Err("Name the file to require, such as debug/prelude.");
+        }
+        options.extend(require_option(choice, values.text("require_path")));
+    }
+    Ok(options)
 }
 
 /// Where a gem goes in the section `label`: its edit adding `code` there.
@@ -909,54 +1212,11 @@ impl GemfileEditor {
         });
     }
 
-    fn require_fields(gem: Option<&GemEntry>) -> Vec<OptionField> {
-        let require = gem.and_then(|gem| gem.option("require"));
-        let (choice, path) = match require {
-            Some("false") => (REQUIRE_NOT_ON_BOOT, String::new()),
-            Some(value) => match ruby_string(value) {
-                Some(path) => (REQUIRE_OTHER_FILE, path),
-                None => (REQUIRE_ON_BOOT, String::new()),
-            },
-            None => (REQUIRE_ON_BOOT, String::new()),
-        };
-        vec![
-            OptionField::choice(
-                "require",
-                "Require",
-                "Whether Rails loads the gem when it boots. Command-line tools are often not.",
-                vec![
-                    REQUIRE_ON_BOOT.to_string(),
-                    REQUIRE_NOT_ON_BOOT.to_string(),
-                    REQUIRE_OTHER_FILE.to_string(),
-                ],
-            )
-            .initial(choice),
-            OptionField::text(
-                "require_path",
-                "File",
-                "The file Rails requires in place of the gem's own, such as debug/prelude.",
-                "debug/prelude",
-            )
-            .initial(path)
-            .shown_when("require", &[REQUIRE_OTHER_FILE]),
-        ]
-    }
-
     fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(gem) = self.selected_gem().cloned() else {
             return;
         };
-        // The Require field writes `require: false` and `require: "file"`;
-        // any other `require:` stays as written, with no field for it.
-        let keeps_require = gem
-            .option("require")
-            .is_some_and(|value| value != "false" && ruby_string(value).is_none());
-        let kept_options = gem
-            .options
-            .iter()
-            .filter(|option| option.key != "require" || keeps_require)
-            .cloned()
-            .collect::<Vec<_>>();
+        let settings = gem_settings(&gem.options);
         let mut fields = vec![
             OptionField::text("name", "Gem", "The gem's name on RubyGems.", "")
                 .initial(gem.name.clone()),
@@ -968,13 +1228,11 @@ impl GemfileEditor {
             )
             .initial(gem.requirements.join(", ")),
         ];
-        if !keeps_require {
-            fields.extend(Self::require_fields(Some(&gem)));
-        }
+        fields.extend(gem_option_fields(&settings));
         let spec = OptionsSpec {
             id: "rails-gemfile-edit-gem",
             title: format!("Edit {}", gem.name).into(),
-            description: "Change the gem. Its other options stay as they are. Run bundle install after saving."
+            description: "Change the gem. Options with no field here stay as they are. Run bundle install after saving."
                 .into(),
             run_label: "Save",
             fields,
@@ -983,17 +1241,10 @@ impl GemfileEditor {
                 if name.is_empty() || name.contains(['"', '\'', ' ']) {
                     return Err("Name the gem as it's published, such as image_processing.");
                 }
-                let mut options = kept_options.clone();
-                if !keeps_require
-                    && let Some(require) =
-                        require_option(values.choice("require"), values.text("require_path"))
-                {
-                    options.push(require);
-                }
                 Ok(DialogCommand::Insert(gem_code(
                     name,
                     &requirements_from(values.text("version")),
-                    &options,
+                    &gem_options(&settings, values)?,
                 )))
             }),
         };
@@ -1038,7 +1289,8 @@ impl GemfileEditor {
             )
             .initial(section),
         ];
-        fields.extend(Self::require_fields(None));
+        let settings = gem_settings(&[]);
+        fields.extend(gem_option_fields(&settings));
         let spec = OptionsSpec {
             id: "rails-gemfile-add-gem",
             title: "Add Gem".into(),
@@ -1053,9 +1305,7 @@ impl GemfileEditor {
                 if existing.iter().any(|existing| existing == name) {
                     return Err("The Gemfile has that gem already. Edit it instead.");
                 }
-                let options = require_option(values.choice("require"), values.text("require_path"))
-                    .into_iter()
-                    .collect::<Vec<_>>();
+                let options = gem_options(&settings, values)?;
                 Ok(DialogCommand::Insert(format!(
                     "{}\n{}",
                     values.choice("group"),
@@ -1508,6 +1758,16 @@ impl Render for GemfileEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options_dialog::OptionValue;
+
+    impl GemEntry {
+        fn option(&self, key: &str) -> Option<&str> {
+            self.options
+                .iter()
+                .find(|option| option.key == key)
+                .map(|option| option.value.as_str())
+        }
+    }
 
     const RAILS_GEMFILE: &str = r#"source "https://rubygems.org"
 
@@ -1664,6 +1924,78 @@ end
                 "capybara"
             ]
         );
+    }
+
+    fn options_of(code: &str) -> Vec<GemOption> {
+        parse_gemfile(code)
+            .gems
+            .into_iter()
+            .next()
+            .map(|gem| gem.options)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn test_gem_settings_read_the_options_the_dialog_shows() {
+        let settings = gem_settings(&options_of(
+            "gem \"debug\", platforms: %i[ mri windows ], require: \"debug/prelude\"",
+        ));
+        assert_eq!(
+            settings.platforms,
+            Some(vec!["mri".to_string(), "windows".to_string()])
+        );
+        assert_eq!(
+            settings.require,
+            Some((REQUIRE_OTHER_FILE, "debug/prelude".to_string()))
+        );
+        assert_eq!(settings.source, Some((SOURCE_RUBYGEMS, String::new())));
+        assert!(settings.kept.is_empty());
+
+        let settings = gem_settings(&options_of(
+            "gem \"rails\", github: \"rails/rails\", branch: \"main\", group: :test",
+        ));
+        assert_eq!(
+            settings.source,
+            Some((SOURCE_GITHUB, "rails/rails".to_string()))
+        );
+        assert_eq!(settings.reference, Some(("Branch", "main".to_string())));
+        assert_eq!(settings.kept.len(), 1);
+
+        // Written in a way the dialog can't show: kept as it is.
+        let settings = gem_settings(&options_of(
+            "gem \"tzinfo-data\", platforms: %i[ windows jruby x64_mingw ], github: ENV[\"REPO\"]",
+        ));
+        assert_eq!(settings.platforms, None);
+        assert_eq!(settings.source, None);
+        assert_eq!(settings.reference, None);
+        assert_eq!(settings.kept.len(), 2);
+    }
+
+    #[test]
+    fn test_gem_options_from_the_dialog() {
+        let settings = gem_settings(&options_of("gem \"rails\", group: :test, require: false"));
+        let values = OptionValues(vec![
+            ("source", OptionValue::Choice(SOURCE_GITHUB.to_string())),
+            ("github", OptionValue::Text("rails/rails".to_string())),
+            ("reference", OptionValue::Choice("Tag".to_string())),
+            ("reference_name", OptionValue::Text("v8.0.0".to_string())),
+            ("platforms", OptionValue::Text("mri windows".to_string())),
+            (
+                "require",
+                OptionValue::Choice(REQUIRE_NOT_ON_BOOT.to_string()),
+            ),
+        ]);
+        let options = gem_options(&settings, &values).expect("options");
+        assert_eq!(
+            gem_code("rails", &[], &options),
+            "gem \"rails\", github: \"rails/rails\", tag: \"v8.0.0\", platforms: %i[ mri windows ], group: :test, require: false"
+        );
+
+        let values = OptionValues(vec![
+            ("source", OptionValue::Choice(SOURCE_GITHUB.to_string())),
+            ("github", OptionValue::Text("rails".to_string())),
+        ]);
+        assert!(gem_options(&settings, &values).is_err());
     }
 
     #[test]
