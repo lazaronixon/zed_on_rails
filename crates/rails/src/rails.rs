@@ -13,6 +13,7 @@ mod delegated_type_dialog;
 mod destroy_dialog;
 mod encryption_dialog;
 mod enum_dialog;
+mod gemfile_editor;
 mod generator_form;
 mod kamal;
 mod migration_generator_dialog;
@@ -260,6 +261,7 @@ fn refresh_project_tools(workspace: &Workspace, window: &mut Window, cx: &mut Co
 pub fn init(cx: &mut App) {
     test_tasks::init(cx);
     visual_editor::register(routes_editor::RoutesVisualEditor, cx);
+    visual_editor::register(gemfile_editor::GemfileVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.

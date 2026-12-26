@@ -1,0 +1,1716 @@
+//! A visual editor of a Gemfile: its gems, by the group they are in, with the
+//! version each requires, the one Gemfile.lock installed, its options and the
+//! comment that describes it. Gems are added, edited, moved between groups
+//! and deleted in dialogs that change only their own lines.
+//!
+//! The Gemfile is read line by line rather than through Ruby LSP, as Bundler
+//! itself edits it, because the Gemfile is what gets fixed when the gems,
+//! Ruby LSP among them, aren't installed yet.
+
+use std::{collections::HashMap, ops::Range, path::PathBuf, rc::Rc};
+
+use anyhow::Result;
+use gpui::{
+    Action as _, Anchor, App, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, Font, FontWeight, KeyContext, MouseButton, MouseDownEvent, Pixels, Render,
+    ScrollHandle, Subscription, Task, WeakEntity, Window, actions, anchored, deferred,
+};
+use language::{Buffer, BufferEvent, HighlightedText, Point};
+use project::Project;
+use ui::{ContextMenu, Tooltip, prelude::*};
+use ui_input::{ErasedEditorEvent, InputField};
+use util::ResultExt as _;
+use visual_editor::VisualEditorProvider;
+use workspace::{
+    ItemHandle, ToolbarItemLocation, Workspace,
+    item::{Item, ItemEvent, SaveOptions},
+};
+
+use crate::options_dialog::{self, DialogCommand, InsertHandler, OptionField, OptionsSpec};
+
+actions!(
+    gemfile_editor,
+    [
+        /// Opens the dialog that edits the selected gem.
+        EditGem,
+        /// Moves the selected gem above the one before it in its group.
+        MoveGemUp,
+        /// Moves the selected gem below the one after it in its group.
+        MoveGemDown,
+        /// Deletes the selected gem.
+        DeleteGem,
+        /// Shows the code, with the cursor on the selected gem.
+        ShowGemInCode,
+    ]
+);
+
+const BUNDLER_GUIDE: &str = "https://bundler.io/guides/gemfile.html";
+const ALL_ENVIRONMENTS: &str = "All environments";
+/// The groups offered for a gem besides those the Gemfile has.
+const STANDARD_GROUPS: &[&[&str]] = &[
+    &["development", "test"],
+    &["development"],
+    &["test"],
+    &["production"],
+];
+const REQUIRE_ON_BOOT: &str = "On boot";
+const REQUIRE_NOT_ON_BOOT: &str = "Not on boot";
+const REQUIRE_OTHER_FILE: &str = "Another file";
+const INDENT: &str = "  ";
+
+// The file
+
+/// A `key: value` option of a gem, its value as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GemOption {
+    pub(crate) key: String,
+    pub(crate) value: String,
+}
+
+/// A `gem` statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GemEntry {
+    pub(crate) name: String,
+    /// Its version requirements, such as `~> 8.1.4`.
+    pub(crate) requirements: Vec<String>,
+    pub(crate) options: Vec<GemOption>,
+    /// The comment right above it, or after it on its line, which describes
+    /// it in the Gemfiles Rails writes.
+    pub(crate) description: Option<String>,
+    /// The statement, without a comment after it.
+    statement: Range<usize>,
+    /// Its lines and those of its comment above, newlines included.
+    lines: Range<usize>,
+    /// The block it is in, by index in [`Gemfile::blocks`].
+    pub(crate) block: Option<usize>,
+}
+
+impl GemEntry {
+    fn option(&self, key: &str) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|option| option.key == key)
+            .map(|option| option.value.as_str())
+    }
+}
+
+/// A block gems go in, such as `group :development, :test do`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GemBlock {
+    /// The method that opens it, such as `group` or `platforms`.
+    pub(crate) keyword: String,
+    /// Its arguments as written, such as `:development, :test`.
+    pub(crate) arguments: String,
+    /// The start of the line it closes on, where gems added to it go.
+    end_line: usize,
+    /// The indentation of the lines inside it.
+    inner_indent: String,
+}
+
+impl GemBlock {
+    /// The groups of a `group` block, such as `development` and `test`.
+    fn groups(&self) -> Option<Vec<String>> {
+        (self.keyword == "group").then(|| symbol_names(&self.arguments))
+    }
+
+    fn label(&self) -> String {
+        match self.groups() {
+            Some(groups) => groups.join(", "),
+            None => format!("{} {}", self.keyword, self.arguments.trim()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Gemfile {
+    pub(crate) gems: Vec<GemEntry>,
+    pub(crate) blocks: Vec<GemBlock>,
+}
+
+impl Gemfile {
+    fn section_label(&self, block: Option<usize>) -> String {
+        block
+            .and_then(|block| self.blocks.get(block))
+            .map_or_else(|| ALL_ENVIRONMENTS.to_string(), GemBlock::label)
+    }
+}
+
+fn symbol_names(arguments: &str) -> Vec<String> {
+    split_arguments(arguments)
+        .iter()
+        .filter_map(|argument| {
+            let argument = argument.trim();
+            argument
+                .strip_prefix(':')
+                .map(str::to_string)
+                .or_else(|| ruby_string(argument))
+        })
+        .collect()
+}
+
+/// The text of a plain Ruby string literal, or `None` for anything else.
+fn ruby_string(argument: &str) -> Option<String> {
+    let quote = argument
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'')?;
+    let inner = argument.strip_prefix(quote)?.strip_suffix(quote)?;
+    if inner.contains(quote) || (quote == '"' && inner.contains("#{")) {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+/// `text` without a comment after it, minding strings.
+fn strip_comment(text: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if character == '\\' => escaped = true,
+            Some(open) if character == open => quote = None,
+            Some(_) => {}
+            None if character == '"' || character == '\'' => quote = Some(character),
+            None if character == '#' => return &text[..index],
+            None => {}
+        }
+    }
+    text
+}
+
+/// The arguments of a call, split at the commas between them.
+fn split_arguments(text: &str) -> Vec<&str> {
+    let mut arguments = Vec::new();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut start = 0;
+    for (index, character) in text.char_indices() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if character == '\\' => escaped = true,
+            Some(open) if character == open => quote = None,
+            Some(_) => {}
+            None => match character {
+                '"' | '\'' => quote = Some(character),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    arguments.push(&text[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    if !text[start..].trim().is_empty() {
+        arguments.push(&text[start..]);
+    }
+    arguments
+}
+
+/// The name, requirements and options of `gem` called with `arguments`.
+fn gem_arguments(arguments: &str) -> Option<(String, Vec<String>, Vec<GemOption>)> {
+    let mut strings = Vec::new();
+    let mut options = Vec::new();
+    for argument in split_arguments(arguments) {
+        let argument = argument.trim();
+        if let Some(string) = ruby_string(argument) {
+            if !options.is_empty() {
+                return None;
+            }
+            strings.push(string);
+        } else if let Some((key, value)) = option_parts(argument) {
+            options.push(GemOption {
+                key: key.to_string(),
+                value: value.to_string(),
+            });
+        } else {
+            return None;
+        }
+    }
+    let mut strings = strings.into_iter();
+    let name = strings.next()?;
+    Some((name, strings.collect(), options))
+}
+
+/// The key and value of `key: value` or `:key => value`.
+fn option_parts(argument: &str) -> Option<(&str, &str)> {
+    let is_key = |key: &str| {
+        !key.is_empty()
+            && key
+                .chars()
+                .all(|character| character.is_alphanumeric() || character == '_')
+    };
+    if let Some(rest) = argument.strip_prefix(':')
+        && let Some((key, value)) = rest.split_once("=>")
+        && is_key(key.trim())
+    {
+        return Some((key.trim(), value.trim()));
+    }
+    let (key, value) = argument.split_once(':')?;
+    (is_key(key) && value.starts_with(char::is_whitespace)).then(|| (key, value.trim()))
+}
+
+/// Whether a statement opens a block that an `end` closes.
+fn opens_block(statement: &str) -> bool {
+    let first_word = statement
+        .split(|character: char| !character.is_alphanumeric() && character != '_')
+        .next()
+        .unwrap_or_default();
+    if matches!(
+        first_word,
+        "if" | "unless" | "case" | "begin" | "while" | "until" | "def" | "class" | "module"
+    ) {
+        return true;
+    }
+    let trimmed = statement.trim_end();
+    let without_parameters = match trimmed.strip_suffix('|') {
+        Some(before) => before
+            .rsplit_once('|')
+            .map_or(trimmed, |(before, _)| before.trim_end()),
+        None => trimmed,
+    };
+    without_parameters == "do"
+        || without_parameters.ends_with(" do")
+        || without_parameters.ends_with(")do")
+}
+
+/// The gems and blocks of a Gemfile's `text`.
+pub(crate) fn parse_gemfile(text: &str) -> Gemfile {
+    let mut gemfile = Gemfile::default();
+    // Blocks open, each with its index in `gemfile.blocks` for those gems go in.
+    let mut open_blocks: Vec<Option<usize>> = Vec::new();
+    let mut comment: Option<(usize, Vec<String>)> = None;
+    let mut offset = 0;
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(first_line) = lines.next() {
+        let line_start = offset;
+        offset += first_line.len();
+        let trimmed = first_line.trim();
+        if trimmed.is_empty() {
+            comment = None;
+            continue;
+        }
+        if let Some(comment_text) = trimmed.strip_prefix('#') {
+            let comment = comment.get_or_insert_with(|| (line_start, Vec::new()));
+            comment.1.push(comment_text.trim().to_string());
+            continue;
+        }
+        // A statement goes on over the lines after one that ends in a comma,
+        // a backslash or an opening bracket.
+        let mut statement_end = line_start + first_line.trim_end().len();
+        let mut code = strip_comment(first_line).trim_end().to_string();
+        let trailing_comment = first_line
+            .trim_end()
+            .get(strip_comment(first_line).len()..)
+            .and_then(|comment| comment.strip_prefix('#'))
+            .map(|comment| comment.trim().to_string());
+        while code.ends_with([',', '\\', '(', '[', '{'])
+            && let Some(next_line) = lines.next()
+        {
+            let next_start = offset;
+            offset += next_line.len();
+            statement_end = next_start + next_line.trim_end().len();
+            code = format!(
+                "{} {}",
+                code.trim_end_matches('\\'),
+                strip_comment(next_line).trim()
+            );
+        }
+        let indent_length = first_line.len() - first_line.trim_start().len();
+        let statement_start = line_start + indent_length;
+        let code = code.trim();
+        let description = comment
+            .take()
+            .filter(|(_, lines)| !lines.iter().all(String::is_empty))
+            .map(|(start, lines)| (start, lines.join(" ")));
+        if code == "end" {
+            if let Some(Some(block)) = open_blocks.pop()
+                && let Some(block) = gemfile.blocks.get_mut(block)
+            {
+                block.end_line = line_start;
+            }
+            continue;
+        }
+        if let Some(arguments) = code.strip_prefix("gem ").or_else(|| {
+            code.strip_prefix("gem(")
+                .and_then(|arguments| arguments.strip_suffix(')'))
+        }) && let Some((name, requirements, options)) = gem_arguments(arguments)
+        {
+            let lines_start = description.as_ref().map_or(line_start, |(start, _)| *start);
+            gemfile.gems.push(GemEntry {
+                name,
+                requirements,
+                options,
+                description: description.map(|(_, text)| text).or(trailing_comment),
+                statement: statement_start
+                    ..statement_end_without_comment(text, statement_start, statement_end),
+                lines: lines_start..offset,
+                block: open_blocks.iter().rev().find_map(|block| *block),
+            });
+            continue;
+        }
+        if opens_block(code) {
+            let keyword = code
+                .split(|character: char| !character.is_alphanumeric() && character != '_')
+                .next()
+                .unwrap_or_default();
+            let block = matches!(
+                keyword,
+                "group"
+                    | "platforms"
+                    | "platform"
+                    | "source"
+                    | "git"
+                    | "path"
+                    | "github"
+                    | "install_if"
+            )
+            .then(|| {
+                let arguments = code
+                    .strip_prefix(keyword)
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_end_matches("do")
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')')
+                    .to_string();
+                gemfile.blocks.push(GemBlock {
+                    keyword: keyword.to_string(),
+                    arguments,
+                    end_line: text.len(),
+                    inner_indent: format!("{}{INDENT}", &first_line[..indent_length]),
+                });
+                gemfile.blocks.len() - 1
+            });
+            open_blocks.push(block);
+        }
+    }
+    gemfile
+}
+
+/// Where a statement ends without a comment after it on its last line.
+fn statement_end_without_comment(text: &str, start: usize, end: usize) -> usize {
+    let statement = &text[start..end];
+    let last_line_start = statement.rfind('\n').map_or(0, |index| index + 1);
+    let last_line = &statement[last_line_start..];
+    start + last_line_start + strip_comment(last_line).trim_end().len()
+}
+
+/// The versions Gemfile.lock installed, by gem name.
+pub(crate) fn locked_versions(lockfile: &str) -> HashMap<String, String> {
+    let mut versions = HashMap::default();
+    for line in lockfile.lines() {
+        let Some(spec) = line.strip_prefix("    ") else {
+            continue;
+        };
+        if spec.starts_with(' ') {
+            continue;
+        }
+        if let Some((name, version)) = spec.split_once(" (")
+            && let Some(version) = version.strip_suffix(')')
+        {
+            versions.insert(name.to_string(), version.to_string());
+        }
+    }
+    versions
+}
+
+// Edits
+
+fn gem_code(name: &str, requirements: &[String], options: &[GemOption]) -> String {
+    let mut code = format!("gem \"{name}\"");
+    for requirement in requirements {
+        code.push_str(&format!(", \"{requirement}\""));
+    }
+    for option in options {
+        code.push_str(&format!(", {}: {}", option.key, option.value));
+    }
+    code
+}
+
+fn requirements_from(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|requirement| !requirement.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The `require:` option a choice of the dialog's Require field writes.
+fn require_option(choice: &str, path: &str) -> Option<GemOption> {
+    let value = match choice {
+        REQUIRE_NOT_ON_BOOT => "false".to_string(),
+        REQUIRE_OTHER_FILE if !path.trim().is_empty() => format!("\"{}\"", path.trim()),
+        _ => return None,
+    };
+    Some(GemOption {
+        key: "require".to_string(),
+        value,
+    })
+}
+
+/// Where a gem goes in the section `label`: its edit adding `code` there.
+fn insertion_edit(
+    text: &str,
+    gemfile: &Gemfile,
+    label: &str,
+    code: &str,
+) -> (Range<usize>, String) {
+    if label == ALL_ENVIRONMENTS {
+        let after_last_gem = gemfile
+            .gems
+            .iter()
+            .filter(|gem| gem.block.is_none())
+            .map(|gem| gem.lines.end)
+            .max();
+        let before_first_block = gemfile
+            .blocks
+            .iter()
+            .filter_map(|block| block_header_line(text, block))
+            .min();
+        let at = after_last_gem.or(before_first_block).unwrap_or(text.len());
+        return (at..at, with_line_break(text, at, &format!("{code}\n")));
+    }
+    if let Some(block) = gemfile
+        .blocks
+        .iter()
+        .find(|block| block.label() == label && block.keyword == "group")
+    {
+        let at = block.end_line;
+        return (at..at, format!("{}{code}\n", block.inner_indent));
+    }
+    let groups = label
+        .split(", ")
+        .map(|group| format!(":{group}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut block = String::new();
+    if !text.is_empty() && !text.ends_with('\n') {
+        block.push('\n');
+    }
+    if !text.trim().is_empty() {
+        block.push('\n');
+    }
+    block.push_str(&format!("group {groups} do\n{INDENT}{code}\nend\n"));
+    (text.len()..text.len(), block)
+}
+
+/// The start of the line a block opens on.
+fn block_header_line(text: &str, block: &GemBlock) -> Option<usize> {
+    let before_end = text.get(..block.end_line)?;
+    let header = format!("{} {}", block.keyword, block.arguments);
+    let header_at = before_end
+        .rfind(&header)
+        .or_else(|| before_end.rfind(&block.keyword))?;
+    Some(
+        before_end[..header_at]
+            .rfind('\n')
+            .map_or(0, |index| index + 1),
+    )
+}
+
+/// `code` put at `at`, after a line break when `at` isn't at a line's start.
+fn with_line_break(text: &str, at: usize, code: &str) -> String {
+    if at > 0 && text.as_bytes().get(at - 1) != Some(&b'\n') {
+        format!("\n{code}")
+    } else {
+        code.to_string()
+    }
+}
+
+/// The lines of `gem` and its comment, with the blank line after them when
+/// one comes before them too, so no two are left in a row.
+fn deletion_range(text: &str, gem: &GemEntry) -> Range<usize> {
+    let Range { start, mut end } = gem.lines.clone();
+    let blank_before = start == 0
+        || text
+            .get(..start)
+            .is_some_and(|before| before.ends_with("\n\n"));
+    if blank_before && let Some(rest) = text.get(end..) {
+        let next_line_end = rest.find('\n').map_or(rest.len(), |index| index + 1);
+        if rest[..next_line_end].trim().is_empty() {
+            end += next_line_end;
+        }
+    }
+    start..end
+}
+
+/// The edits that move `gem`, with its comment, to the section `label`.
+fn move_edits(
+    text: &str,
+    gemfile: &Gemfile,
+    gem: &GemEntry,
+    label: &str,
+) -> Vec<(Range<usize>, String)> {
+    let removed = deletion_range(text, gem);
+    // `insertion_edit` indents the first line; the others take the same
+    // indentation as the section's lines.
+    let indent = section_indent(gemfile, label);
+    let code = text
+        .get(gem.lines.clone())
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(&format!("\n{indent}"));
+    let (insert_at, inserted) = insertion_edit(text, gemfile, label, &code);
+    // Text put where the removed lines are, or right after them, takes their
+    // place in one edit, since the two would touch.
+    if removed.contains(&insert_at.start) || insert_at.start == removed.end {
+        return vec![(removed, inserted)];
+    }
+    vec![(removed, String::new()), (insert_at, inserted)]
+}
+
+/// The indentation of the lines of the section `label`.
+fn section_indent(gemfile: &Gemfile, label: &str) -> String {
+    if label == ALL_ENVIRONMENTS {
+        return String::new();
+    }
+    gemfile
+        .blocks
+        .iter()
+        .find(|block| block.label() == label && block.keyword == "group")
+        .map_or_else(|| INDENT.to_string(), |block| block.inner_indent.clone())
+}
+
+/// The gem `offset` places from the gem at `index` in its section: the one
+/// before it for -1, the one after it for 1.
+fn neighbor(gemfile: &Gemfile, index: usize, offset: isize) -> Option<usize> {
+    let block = gemfile.gems.get(index)?.block;
+    let mut same_section = (0..gemfile.gems.len()).filter(|other| {
+        gemfile
+            .gems
+            .get(*other)
+            .is_some_and(|gem| gem.block == block)
+    });
+    if offset < 0 {
+        same_section.take_while(|other| *other < index).last()
+    } else {
+        same_section.find(|other| *other > index)
+    }
+}
+
+/// The edit that swaps the lines of `first` and `second`, which comes after
+/// it, comments included, leaving what's between them in place.
+fn swap_edit(text: &str, first: &GemEntry, second: &GemEntry) -> Option<(Range<usize>, String)> {
+    let with_newline = |range: Range<usize>| {
+        let lines = text.get(range)?;
+        Some(if lines.ends_with('\n') {
+            lines.to_string()
+        } else {
+            format!("{lines}\n")
+        })
+    };
+    let first_lines = with_newline(first.lines.clone())?;
+    let second_lines = with_newline(second.lines.clone())?;
+    let between = text.get(first.lines.end..second.lines.start)?;
+    let mut swapped = String::new();
+    swapped.push_str(&second_lines);
+    swapped.push_str(between);
+    swapped.push_str(&first_lines);
+    // The file's last line keeps having no newline when it had none.
+    if !text[..second.lines.end].ends_with('\n') {
+        swapped.pop();
+    }
+    Some((first.lines.start..second.lines.end, swapped))
+}
+
+/// The labels of the sections a gem can go in: all environments, the groups
+/// the Gemfile has, and the usual ones it doesn't.
+fn section_choices(gemfile: &Gemfile) -> Vec<String> {
+    let mut choices = vec![ALL_ENVIRONMENTS.to_string()];
+    for block in &gemfile.blocks {
+        if block.keyword == "group" && !choices.contains(&block.label()) {
+            choices.push(block.label());
+        }
+    }
+    for groups in STANDARD_GROUPS {
+        let label = groups.join(", ");
+        if !choices.contains(&label) {
+            choices.push(label);
+        }
+    }
+    choices
+}
+
+// Opening the editor
+
+pub(crate) struct GemfileVisualEditor;
+
+impl VisualEditorProvider for GemfileVisualEditor {
+    fn handles(&self, buffer: &Buffer, _cx: &App) -> bool {
+        buffer
+            .file()
+            .is_some_and(|file| is_gemfile_path(file.path().as_unix_str()))
+    }
+
+    fn build(
+        &self,
+        workspace: &mut Workspace,
+        buffer: Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Box<dyn ItemHandle> {
+        let workspace_handle = cx.weak_entity();
+        let project = workspace.project().clone();
+        Box::new(cx.new(|cx| GemfileEditor::new(workspace_handle, project, buffer, window, cx)))
+    }
+
+    fn code_point(&self, visual: &dyn ItemHandle, cx: &App) -> Option<Point> {
+        visual
+            .downcast::<GemfileEditor>()?
+            .read(cx)
+            .selected_point(cx)
+    }
+}
+
+pub(crate) fn is_gemfile_path(path: &str) -> bool {
+    path == "Gemfile" || path.ends_with("/Gemfile")
+}
+
+// The view
+
+pub(crate) struct GemfileEditor {
+    workspace: WeakEntity<Workspace>,
+    project: Entity<Project>,
+    buffer: Entity<Buffer>,
+    focus_handle: FocusHandle,
+    scroll_handle: ScrollHandle,
+    gemfile: Gemfile,
+    /// The versions Gemfile.lock installed, or `None` before it's read or
+    /// without one.
+    locked: Option<HashMap<String, String>>,
+    /// The selected gem, by index in the Gemfile's gems.
+    selected: Option<usize>,
+    /// The gem just added, to select once it's read.
+    added: Option<String>,
+    search: Entity<InputField>,
+    context_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
+    load_lockfile: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl GemfileEditor {
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        project: Entity<Project>,
+        buffer: Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let buffer_subscription =
+            cx.subscribe(&buffer, |this, _, event: &BufferEvent, cx| match event {
+                BufferEvent::Edited { .. } | BufferEvent::Reloaded => this.reparse(cx),
+                BufferEvent::DirtyChanged | BufferEvent::Saved | BufferEvent::FileHandleChanged => {
+                    cx.emit(ItemEvent::UpdateTab);
+                }
+                _ => {}
+            });
+        // `bundle install` and `bundle update` rewrite the lockfile.
+        let project_subscription = cx.subscribe(&project, |this, _, event: &project::Event, cx| {
+            if let project::Event::WorktreeUpdatedEntries(_, entries) = event
+                && entries
+                    .iter()
+                    .any(|(path, _, _)| path.file_name() == Some("Gemfile.lock"))
+            {
+                this.load_lockfile(cx);
+            }
+        });
+        let search = cx.new(|cx| InputField::new(window, cx, "Search gems…"));
+        let search_subscription = {
+            let this = cx.weak_entity();
+            let editor = search.read(cx).editor().clone();
+            editor.subscribe(
+                Box::new(move |event, _, cx| {
+                    if event == ErasedEditorEvent::BufferEdited {
+                        this.update(cx, |_, cx| cx.notify()).log_err();
+                    }
+                }),
+                window,
+                cx,
+            )
+        };
+        let mut this = Self {
+            workspace,
+            project,
+            buffer,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: ScrollHandle::new(),
+            gemfile: Gemfile::default(),
+            locked: None,
+            selected: None,
+            added: None,
+            search,
+            context_menu: None,
+            load_lockfile: Task::ready(()),
+            _subscriptions: vec![
+                buffer_subscription,
+                project_subscription,
+                search_subscription,
+            ],
+        };
+        this.reparse(cx);
+        this.load_lockfile(cx);
+        this
+    }
+
+    fn lockfile_path(&self, cx: &App) -> Option<PathBuf> {
+        let file = self.buffer.read(cx).file()?.as_local()?;
+        Some(file.abs_path(cx).parent()?.join("Gemfile.lock"))
+    }
+
+    fn load_lockfile(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.lockfile_path(cx) else {
+            return;
+        };
+        let fs = self.project.read(cx).fs().clone();
+        self.load_lockfile = cx.spawn(async move |this, cx| {
+            // A project whose gems were never installed has no lockfile.
+            let locked = fs.load(&path).await.ok().map(|text| locked_versions(&text));
+            this.update(cx, |this, cx| {
+                this.locked = locked;
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    fn reparse(&mut self, cx: &mut Context<Self>) {
+        let selected_name = self
+            .selected
+            .and_then(|index| self.gemfile.gems.get(index))
+            .map(|gem| gem.name.clone());
+        self.gemfile = parse_gemfile(&self.buffer.read(cx).text());
+        let wanted = self.added.take().or(selected_name);
+        self.selected =
+            wanted.and_then(|name| self.gemfile.gems.iter().position(|gem| gem.name == name));
+        cx.notify();
+    }
+
+    /// The gems the search shows, by index, in the order of their sections.
+    fn shown_gems(&self, cx: &App) -> Vec<usize> {
+        let query = self.search.read(cx).text(cx).to_lowercase();
+        let query = query.trim();
+        let mut shown = (0..self.gemfile.gems.len())
+            .filter(|index| {
+                let Some(gem) = self.gemfile.gems.get(*index) else {
+                    return false;
+                };
+                query.is_empty()
+                    || gem.name.to_lowercase().contains(query)
+                    || gem
+                        .description
+                        .as_ref()
+                        .is_some_and(|description| description.to_lowercase().contains(query))
+            })
+            .collect::<Vec<_>>();
+        // Gems outside any block first, then each block's in file order.
+        shown.sort_by_key(|index| {
+            self.gemfile.gems.get(*index).map_or((0, *index), |gem| {
+                (gem.block.map_or(0, |block| block + 1), *index)
+            })
+        });
+        shown
+    }
+
+    fn select(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.selected = index;
+        cx.notify();
+    }
+
+    fn select_offset(&mut self, offset: isize, cx: &mut Context<Self>) {
+        let shown = self.shown_gems(cx);
+        if shown.is_empty() {
+            return;
+        }
+        let current = self
+            .selected
+            .and_then(|selected| shown.iter().position(|index| *index == selected));
+        let next = match current {
+            Some(current) => current
+                .saturating_add_signed(offset)
+                .min(shown.len().saturating_sub(1)),
+            None if offset < 0 => shown.len() - 1,
+            None => 0,
+        };
+        self.selected = shown.get(next).copied();
+        cx.notify();
+    }
+
+    fn show_error(&self, message: impl Into<String>, cx: &mut Context<Self>) {
+        let message = message.into();
+        self.workspace
+            .update(cx, |workspace, cx| workspace.show_error(message, cx))
+            .log_err();
+    }
+
+    fn selected_gem(&self) -> Option<&GemEntry> {
+        self.gemfile.gems.get(self.selected?)
+    }
+
+    /// A handler that applies the edits `edits` makes of the text with what
+    /// its dialog built, unless the Gemfile changed while it was open.
+    /// `edits` returns the edits and the name of the gem to select after
+    /// them.
+    fn edit_handler(
+        &self,
+        cx: &mut Context<Self>,
+        edits: impl Fn(&str, &Gemfile, &str) -> Option<(Vec<(Range<usize>, String)>, String)> + 'static,
+    ) -> InsertHandler {
+        let version = self.buffer.read(cx).version();
+        let this = cx.weak_entity();
+        Rc::new(move |built, _, cx| {
+            this.update(cx, |this, cx| {
+                if this.buffer.read(cx).version() != version {
+                    this.show_error(
+                        "The Gemfile changed while the dialog was open. Try again.",
+                        cx,
+                    );
+                    return;
+                }
+                let text = this.buffer.read(cx).text();
+                let gemfile = parse_gemfile(&text);
+                if let Some((edits, selected_gem)) = edits(&text, &gemfile, &built) {
+                    this.added = Some(selected_gem);
+                    this.buffer
+                        .update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+                }
+            })
+            .log_err();
+        })
+    }
+
+    fn open_dialog(
+        &self,
+        spec: OptionsSpec,
+        insert: InsertHandler,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    options_dialog::open_insert_with(
+                        workspace,
+                        spec,
+                        BUNDLER_GUIDE.to_string(),
+                        insert,
+                        window,
+                        cx,
+                    )
+                })
+                .log_err();
+        });
+    }
+
+    fn require_fields(gem: Option<&GemEntry>) -> Vec<OptionField> {
+        let require = gem.and_then(|gem| gem.option("require"));
+        let (choice, path) = match require {
+            Some("false") => (REQUIRE_NOT_ON_BOOT, String::new()),
+            Some(value) => match ruby_string(value) {
+                Some(path) => (REQUIRE_OTHER_FILE, path),
+                None => (REQUIRE_ON_BOOT, String::new()),
+            },
+            None => (REQUIRE_ON_BOOT, String::new()),
+        };
+        vec![
+            OptionField::choice(
+                "require",
+                "Require",
+                "Whether Rails loads the gem when it boots. Command-line tools are often not.",
+                vec![
+                    REQUIRE_ON_BOOT.to_string(),
+                    REQUIRE_NOT_ON_BOOT.to_string(),
+                    REQUIRE_OTHER_FILE.to_string(),
+                ],
+            )
+            .initial(choice),
+            OptionField::text(
+                "require_path",
+                "File",
+                "The file Rails requires in place of the gem's own, such as debug/prelude.",
+                "debug/prelude",
+            )
+            .initial(path)
+            .shown_when("require", &[REQUIRE_OTHER_FILE]),
+        ]
+    }
+
+    fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gem) = self.selected_gem().cloned() else {
+            return;
+        };
+        // The Require field writes `require: false` and `require: "file"`;
+        // any other `require:` stays as written, with no field for it.
+        let keeps_require = gem
+            .option("require")
+            .is_some_and(|value| value != "false" && ruby_string(value).is_none());
+        let kept_options = gem
+            .options
+            .iter()
+            .filter(|option| option.key != "require" || keeps_require)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut fields = vec![
+            OptionField::text("name", "Gem", "The gem's name on RubyGems.", "")
+                .initial(gem.name.clone()),
+            OptionField::text(
+                "version",
+                "Version",
+                "The versions it accepts, such as ~> 1.2 or >= 2.1, < 3. Any version when empty.",
+                "Any version",
+            )
+            .initial(gem.requirements.join(", ")),
+        ];
+        if !keeps_require {
+            fields.extend(Self::require_fields(Some(&gem)));
+        }
+        let spec = OptionsSpec {
+            id: "rails-gemfile-edit-gem",
+            title: format!("Edit {}", gem.name).into(),
+            description: "Change the gem. Its other options stay as they are. Run bundle install after saving."
+                .into(),
+            run_label: "Save",
+            fields,
+            build: Rc::new(move |values| {
+                let name = values.text("name").trim();
+                if name.is_empty() || name.contains(['"', '\'', ' ']) {
+                    return Err("Name the gem as it's published, such as image_processing.");
+                }
+                let mut options = kept_options.clone();
+                if !keeps_require
+                    && let Some(require) =
+                        require_option(values.choice("require"), values.text("require_path"))
+                {
+                    options.push(require);
+                }
+                Ok(DialogCommand::Insert(gem_code(
+                    name,
+                    &requirements_from(values.text("version")),
+                    &options,
+                )))
+            }),
+        };
+        let statement = gem.statement;
+        let insert = self.edit_handler(cx, move |_, _, code| {
+            let name = parse_gemfile(code).gems.first()?.name.clone();
+            Some((vec![(statement.clone(), code.to_string())], name))
+        });
+        self.open_dialog(spec, insert, window, cx);
+    }
+
+    fn add_gem(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let section = self
+            .selected_gem()
+            .map(|gem| self.gemfile.section_label(gem.block))
+            .filter(|label| section_choices(&self.gemfile).contains(label))
+            .unwrap_or_else(|| ALL_ENVIRONMENTS.to_string());
+        let existing = self
+            .gemfile
+            .gems
+            .iter()
+            .map(|gem| gem.name.clone())
+            .collect::<Vec<_>>();
+        let mut fields = vec![
+            OptionField::text(
+                "name",
+                "Gem",
+                "The gem's name on RubyGems.",
+                "image_processing",
+            ),
+            OptionField::text(
+                "version",
+                "Version",
+                "The versions it accepts, such as ~> 1.2 or >= 2.1, < 3. Any version when empty.",
+                "Any version",
+            ),
+            OptionField::choice(
+                "group",
+                "Group",
+                "The environments that load it.",
+                section_choices(&self.gemfile),
+            )
+            .initial(section),
+        ];
+        fields.extend(Self::require_fields(None));
+        let spec = OptionsSpec {
+            id: "rails-gemfile-add-gem",
+            title: "Add Gem".into(),
+            description: "Adds the gem to the Gemfile. Run bundle install to install it.".into(),
+            run_label: "Add",
+            fields,
+            build: Rc::new(move |values| {
+                let name = values.text("name").trim();
+                if name.is_empty() || name.contains(['"', '\'', ' ']) {
+                    return Err("Name the gem as it's published, such as image_processing.");
+                }
+                if existing.iter().any(|existing| existing == name) {
+                    return Err("The Gemfile has that gem already. Edit it instead.");
+                }
+                let options = require_option(values.choice("require"), values.text("require_path"))
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                Ok(DialogCommand::Insert(format!(
+                    "{}\n{}",
+                    values.choice("group"),
+                    gem_code(name, &requirements_from(values.text("version")), &options)
+                )))
+            }),
+        };
+        let insert = self.edit_handler(cx, move |text, gemfile, built| {
+            let (label, code) = built.split_once('\n')?;
+            let name = parse_gemfile(code).gems.first()?.name.clone();
+            Some((vec![insertion_edit(text, gemfile, label, code)], name))
+        });
+        self.open_dialog(spec, insert, window, cx);
+    }
+
+    fn move_selected(&mut self, label: &str, cx: &mut Context<Self>) {
+        let Some(gem) = self.selected_gem().cloned() else {
+            return;
+        };
+        let text = self.buffer.read(cx).text();
+        let edits = move_edits(&text, &self.gemfile, &gem, label);
+        self.added = Some(gem.name);
+        self.buffer
+            .update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+    }
+
+    fn can_reorder(&self, offset: isize) -> bool {
+        self.selected
+            .and_then(|index| neighbor(&self.gemfile, index, offset))
+            .is_some()
+    }
+
+    /// Swaps the selected gem with the one before it in its group for -1, or
+    /// with the one after it for 1.
+    fn reorder_selected(&mut self, offset: isize, cx: &mut Context<Self>) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(other) = neighbor(&self.gemfile, index, offset) else {
+            return;
+        };
+        let (Some(gem), Some(other_gem)) =
+            (self.gemfile.gems.get(index), self.gemfile.gems.get(other))
+        else {
+            return;
+        };
+        let (first, second) = if other < index {
+            (other_gem, gem)
+        } else {
+            (gem, other_gem)
+        };
+        let text = self.buffer.read(cx).text();
+        let Some(edit) = swap_edit(&text, first, second) else {
+            return;
+        };
+        self.added = Some(gem.name.clone());
+        self.buffer
+            .update(cx, |buffer, cx| buffer.edit([edit], None, cx));
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(gem) = self.selected_gem() else {
+            return;
+        };
+        let text = self.buffer.read(cx).text();
+        let range = deletion_range(&text, gem);
+        self.selected = None;
+        self.buffer
+            .update(cx, |buffer, cx| buffer.edit([(range, "")], None, cx));
+    }
+
+    fn selected_point(&self, cx: &App) -> Option<Point> {
+        let gem = self.selected_gem()?;
+        let snapshot = self.buffer.read(cx).snapshot();
+        Some(snapshot.offset_to_point(gem.statement.start.min(snapshot.len())))
+    }
+
+    fn show_in_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        visual_editor::show_code_deferred(self.workspace.clone(), cx.entity_id(), window, cx);
+    }
+
+    fn deploy_context_menu(
+        &mut self,
+        index: usize,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(Some(index), cx);
+        let Some(gem) = self.selected_gem() else {
+            return;
+        };
+        let current = self.gemfile.section_label(gem.block);
+        let sections = section_choices(&self.gemfile)
+            .into_iter()
+            .filter(|section| *section != current)
+            .collect::<Vec<_>>();
+        let (can_move_up, can_move_down) = (self.can_reorder(-1), self.can_reorder(1));
+        let this = cx.weak_entity();
+        let focus_handle = self.focus_handle.clone();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            menu.context(focus_handle)
+                .action("Edit…", EditGem.boxed_clone())
+                .separator()
+                .action_disabled_when(!can_move_up, "Move Up", MoveGemUp.boxed_clone())
+                .action_disabled_when(!can_move_down, "Move Down", MoveGemDown.boxed_clone())
+                .submenu("Move to", move |mut menu, _, _| {
+                    for section in &sections {
+                        let this = this.clone();
+                        let section = section.clone();
+                        menu = menu.entry(section.clone(), None, move |_, cx| {
+                            this.update(cx, |this, cx| this.move_selected(&section, cx))
+                                .log_err();
+                        });
+                    }
+                    menu
+                })
+                .separator()
+                .action("Show in Code", ShowGemInCode.boxed_clone())
+                .separator()
+                .action("Delete", DeleteGem.boxed_clone())
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let subscription =
+            cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+                if this
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|(menu, _, _)| menu.focus_handle(cx).contains_focused(window, cx))
+                {
+                    window.focus(&this.focus_handle, cx);
+                }
+                this.context_menu = None;
+                cx.notify();
+            });
+        self.context_menu = Some((menu, position, subscription));
+        cx.notify();
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(div().flex_1().min_w_0().child(self.search.clone()))
+            .child(
+                Button::new("add-gem", "Add Gem")
+                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
+                    .tooltip(Tooltip::text("Adds a gem to the selected gem's group."))
+                    .on_click(cx.listener(|this, _, window, cx| this.add_gem(window, cx))),
+            )
+    }
+
+    fn columns(
+        name: AnyElement,
+        version: AnyElement,
+        installed: AnyElement,
+        options: AnyElement,
+        description: AnyElement,
+    ) -> Div {
+        h_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .w(px(190.))
+                    .flex_none()
+                    .overflow_x_hidden()
+                    .child(name),
+            )
+            .child(
+                div()
+                    .w(px(120.))
+                    .flex_none()
+                    .overflow_x_hidden()
+                    .child(version),
+            )
+            .child(
+                div()
+                    .w(px(100.))
+                    .flex_none()
+                    .overflow_x_hidden()
+                    .child(installed),
+            )
+            .child(
+                div()
+                    .w(px(200.))
+                    .flex_none()
+                    .overflow_x_hidden()
+                    .child(options),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_hidden()
+                    .child(description),
+            )
+    }
+
+    fn render_header(&self) -> AnyElement {
+        let heading = |text: &'static str| {
+            Label::new(text)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .into_any_element()
+        };
+        Self::columns(
+            heading("Gem"),
+            heading("Version"),
+            heading("Installed"),
+            heading("Options"),
+            heading("Description"),
+        )
+        .px_2()
+        .py_0p5()
+        .into_any_element()
+    }
+
+    fn render_section(&self, label: String) -> AnyElement {
+        h_flex()
+            .flex_none()
+            .px_2()
+            .pt_2()
+            .pb_0p5()
+            .child(
+                Label::new(label)
+                    .size(LabelSize::Small)
+                    .weight(FontWeight::SEMIBOLD)
+                    .color(Color::Muted),
+            )
+            .into_any_element()
+    }
+
+    fn render_gem(&self, index: usize, gem: &GemEntry, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors();
+        let selected = self.selected == Some(index);
+        let cell = |text: String, color: Color, cx: &App| {
+            Label::new(text)
+                .size(LabelSize::Small)
+                .color(color)
+                .buffer_font(cx)
+                .truncate()
+                .into_any_element()
+        };
+        let version = if gem.requirements.is_empty() {
+            cell("any".to_string(), Color::Muted, cx)
+        } else {
+            cell(gem.requirements.join(", "), Color::Default, cx)
+        };
+        let installed = match (
+            &self.locked,
+            self.locked
+                .as_ref()
+                .and_then(|locked| locked.get(&gem.name)),
+        ) {
+            (_, Some(version)) => cell(version.clone(), Color::Default, cx),
+            (Some(_), None) => cell("not installed".to_string(), Color::Warning, cx),
+            (None, None) => cell(String::new(), Color::Muted, cx),
+        };
+        let options = gem
+            .options
+            .iter()
+            .map(|option| format!("{}: {}", option.key, option.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let description = Label::new(gem.description.clone().unwrap_or_default())
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .truncate()
+            .into_any_element();
+        Self::columns(
+            cell(gem.name.clone(), Color::Accent, cx),
+            version,
+            installed,
+            cell(options, Color::Muted, cx),
+            description,
+        )
+        .id(SharedString::from(format!("gem-{index}")))
+        // Its cells hide overflowing text, which would let the list shrink
+        // it and stop scrolling before the last gems.
+        .flex_none()
+        .px_2()
+        .py_0p5()
+        .when(selected, |row| row.bg(colors.element_selected))
+        .when(!selected, |row| {
+            row.hover(|style| style.bg(colors.ghost_element_hover))
+        })
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.deploy_context_menu(index, event.position, window, cx);
+            }),
+        )
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            window.focus(&this.focus_handle, cx);
+            this.select(Some(index), cx);
+            if event.click_count() >= 2 {
+                this.edit_selected(window, cx);
+            }
+        }))
+        .into_any_element()
+    }
+}
+
+impl EventEmitter<ItemEvent> for GemfileEditor {}
+
+impl Focusable for GemfileEditor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Item for GemfileEditor {
+    type Event = ItemEvent;
+
+    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        "Gemfile".into()
+    }
+
+    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
+        f(*event)
+    }
+
+    fn breadcrumb_location(&self, _cx: &App) -> ToolbarItemLocation {
+        ToolbarItemLocation::PrimaryLeft
+    }
+
+    fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
+        visual_editor::file_breadcrumbs(&self.buffer, &self.project, cx)
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.buffer.read(cx).is_dirty()
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.buffer.read(cx).has_conflict()
+    }
+
+    fn can_save(&self, _cx: &App) -> bool {
+        true
+    }
+
+    fn save(
+        &mut self,
+        _options: SaveOptions,
+        project: Entity<Project>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let buffer = self.buffer.clone();
+        project.update(cx, |project, cx| project.save_buffer(buffer, cx))
+    }
+}
+
+impl Render for GemfileEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors().clone();
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
+        key_context.add("RailsGemfileEditor");
+        // Keys such as Backspace act on the selected gem only while the
+        // search isn't being typed in.
+        if !self.search.focus_handle(cx).contains_focused(window, cx) {
+            key_context.add("not_editing");
+        }
+        let shown = self.shown_gems(cx);
+        let searching = !self.search.read(cx).is_empty(cx);
+        let message: Option<SharedString> = if shown.is_empty() && searching {
+            Some("No gems match the search.".into())
+        } else if self.gemfile.gems.is_empty() {
+            Some("No gems yet. Use Add Gem to add one.".into())
+        } else {
+            None
+        };
+        let mut rows = Vec::new();
+        let mut section = None;
+        for index in shown {
+            let Some(gem) = self.gemfile.gems.get(index).cloned() else {
+                continue;
+            };
+            if section != Some(gem.block) {
+                section = Some(gem.block);
+                rows.push(self.render_section(self.gemfile.section_label(gem.block)));
+            }
+            rows.push(self.render_gem(index, &gem, cx));
+        }
+        v_flex()
+            .size_full()
+            .key_context(key_context)
+            .track_focus(&self.focus_handle)
+            .bg(colors.editor_background)
+            .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| this.select_offset(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &menu::SelectPrevious, _, cx| this.select_offset(-1, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &menu::Confirm, window, cx| this.edit_selected(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &EditGem, window, cx| this.edit_selected(window, cx)))
+            .on_action(cx.listener(|this, _: &MoveGemUp, _, cx| this.reorder_selected(-1, cx)))
+            .on_action(cx.listener(|this, _: &MoveGemDown, _, cx| this.reorder_selected(1, cx)))
+            .on_action(cx.listener(|this, _: &DeleteGem, _, cx| this.delete_selected(cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowGemInCode, window, cx| this.show_in_code(window, cx)),
+            )
+            .child(self.render_toolbar(cx))
+            .when(!self.gemfile.gems.is_empty(), |this| {
+                this.child(
+                    div()
+                        .border_b_1()
+                        .border_color(colors.border_variant)
+                        .child(self.render_header()),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("gems")
+                    .flex_1()
+                    .min_h_0()
+                    .pb_2()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .children(rows)
+                    .when_some(message, |list, message| {
+                        list.child(
+                            div().p_2().child(
+                                Label::new(message)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    }),
+            )
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(Anchor::TopLeft)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RAILS_GEMFILE: &str = r#"source "https://rubygems.org"
+
+# Bundle edge Rails instead: gem "rails", github: "rails/rails", branch: "main"
+gem "rails", "~> 8.1.4"
+# Use the Puma web server [https://github.com/puma/puma]
+gem "puma", ">= 5.0"
+
+# Use Active Model has_secure_password
+# gem "bcrypt", "~> 3.1.7"
+
+# Windows does not include zoneinfo files, so bundle the tzinfo-data gem
+gem "tzinfo-data", platforms: %i[ windows jruby ]
+
+# Reduces boot times through caching; required in config/boot.rb
+gem "bootsnap", require: false
+
+group :development, :test do
+  # See https://guides.rubyonrails.org/debugging_rails_applications.html
+  gem "debug", platforms: %i[ mri windows ], require: "debug/prelude"
+
+  # Static analysis for security vulnerabilities
+  gem "brakeman", require: false
+end
+
+group :test do
+  gem "capybara"
+end
+"#;
+
+    fn apply(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+        edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        let mut text = text.to_string();
+        for (range, new_text) in edits {
+            text.replace_range(range, &new_text);
+        }
+        text
+    }
+
+    #[test]
+    fn test_parse_gems_and_groups() {
+        let gemfile = parse_gemfile(RAILS_GEMFILE);
+        let names = gemfile
+            .gems
+            .iter()
+            .map(|gem| gem.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "rails",
+                "puma",
+                "tzinfo-data",
+                "bootsnap",
+                "debug",
+                "brakeman",
+                "capybara"
+            ]
+        );
+        let rails = &gemfile.gems[0];
+        assert_eq!(rails.requirements, ["~> 8.1.4"]);
+        assert_eq!(
+            rails.description.as_deref(),
+            Some(
+                "Bundle edge Rails instead: gem \"rails\", github: \"rails/rails\", branch: \"main\""
+            )
+        );
+        let debug = &gemfile.gems[4];
+        assert_eq!(debug.option("platforms"), Some("%i[ mri windows ]"));
+        assert_eq!(debug.option("require"), Some("\"debug/prelude\""));
+        assert_eq!(gemfile.section_label(debug.block), "development, test");
+        assert_eq!(gemfile.section_label(gemfile.gems[6].block), "test");
+        assert_eq!(gemfile.section_label(rails.block), ALL_ENVIRONMENTS);
+        assert_eq!(
+            &RAILS_GEMFILE[gemfile.gems[3].statement.clone()],
+            "gem \"bootsnap\", require: false"
+        );
+        let test_group = &gemfile.blocks[1];
+        assert_eq!(&RAILS_GEMFILE[test_group.end_line..], "end\n");
+    }
+
+    #[test]
+    fn test_multiline_gem_and_trailing_comment() {
+        let text = "gem \"a\",\n  require: false\ngem \"b\" # The b gem\n";
+        let gemfile = parse_gemfile(text);
+        assert_eq!(gemfile.gems[0].option("require"), Some("false"));
+        assert_eq!(gemfile.gems[1].description.as_deref(), Some("The b gem"));
+        assert_eq!(&text[gemfile.gems[1].statement.clone()], "gem \"b\"");
+        assert_eq!(
+            &text[gemfile.gems[0].statement.clone()],
+            "gem \"a\",\n  require: false"
+        );
+    }
+
+    #[test]
+    fn test_add_to_existing_group_and_new_group() {
+        let gemfile = parse_gemfile(RAILS_GEMFILE);
+        let edit = insertion_edit(RAILS_GEMFILE, &gemfile, "test", "gem \"webmock\"");
+        let edited = apply(RAILS_GEMFILE, vec![edit]);
+        assert!(edited.ends_with("  gem \"capybara\"\n  gem \"webmock\"\nend\n"));
+
+        let edit = insertion_edit(RAILS_GEMFILE, &gemfile, "production", "gem \"pg\"");
+        let edited = apply(RAILS_GEMFILE, vec![edit]);
+        assert!(edited.ends_with("end\n\ngroup :production do\n  gem \"pg\"\nend\n"));
+
+        let edit = insertion_edit(RAILS_GEMFILE, &gemfile, ALL_ENVIRONMENTS, "gem \"pg\"");
+        let edited = apply(RAILS_GEMFILE, vec![edit]);
+        assert!(edited.contains("gem \"bootsnap\", require: false\ngem \"pg\"\n\ngroup"));
+    }
+
+    #[test]
+    fn test_move_takes_the_comment_along() {
+        let gemfile = parse_gemfile(RAILS_GEMFILE);
+        let brakeman = &gemfile.gems[5];
+        let edited = apply(
+            RAILS_GEMFILE,
+            move_edits(RAILS_GEMFILE, &gemfile, brakeman, "test"),
+        );
+        assert!(edited.contains(
+            "group :test do\n  gem \"capybara\"\n  # Static analysis for security vulnerabilities\n  gem \"brakeman\", require: false\nend\n"
+        ));
+        assert!(edited.contains("require: \"debug/prelude\"\n\nend\n"));
+        assert_eq!(parse_gemfile(&edited).gems.len(), 7);
+    }
+
+    #[test]
+    fn test_reorder_within_a_group() {
+        let gemfile = parse_gemfile(RAILS_GEMFILE);
+        // brakeman's neighbour above is debug, in the same group; capybara,
+        // after it in the file, is in another group.
+        assert_eq!(neighbor(&gemfile, 5, -1), Some(4));
+        assert_eq!(neighbor(&gemfile, 5, 1), None);
+        assert_eq!(neighbor(&gemfile, 0, -1), None);
+        let edit =
+            swap_edit(RAILS_GEMFILE, &gemfile.gems[4], &gemfile.gems[5]).expect("a swap edit");
+        let edited = apply(RAILS_GEMFILE, vec![edit]);
+        assert!(edited.contains(
+            "group :development, :test do\n  # Static analysis for security vulnerabilities\n  gem \"brakeman\", require: false\n\n  # See https://guides.rubyonrails.org/debugging_rails_applications.html\n  gem \"debug\""
+        ));
+        let names = parse_gemfile(&edited)
+            .gems
+            .into_iter()
+            .map(|gem| gem.name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "rails",
+                "puma",
+                "tzinfo-data",
+                "bootsnap",
+                "brakeman",
+                "debug",
+                "capybara"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_swap_keeps_a_last_line_without_newline() {
+        let text = "gem \"a\"\ngem \"b\"";
+        let gemfile = parse_gemfile(text);
+        let edit = swap_edit(text, &gemfile.gems[0], &gemfile.gems[1]).expect("a swap edit");
+        assert_eq!(apply(text, vec![edit]), "gem \"b\"\ngem \"a\"");
+    }
+
+    #[test]
+    fn test_delete_takes_the_comment_and_one_blank_line() {
+        let gemfile = parse_gemfile(RAILS_GEMFILE);
+        let range = deletion_range(RAILS_GEMFILE, &gemfile.gems[2]);
+        let edited = apply(RAILS_GEMFILE, vec![(range, String::new())]);
+        assert!(!edited.contains("tzinfo"));
+        assert!(edited.contains("# gem \"bcrypt\", \"~> 3.1.7\"\n\n# Reduces boot times"));
+    }
+
+    #[test]
+    fn test_gem_code_and_require() {
+        let options = vec![
+            GemOption {
+                key: "platforms".to_string(),
+                value: "%i[ mri windows ]".to_string(),
+            },
+            require_option(REQUIRE_OTHER_FILE, "debug/prelude").expect("a require option"),
+        ];
+        assert_eq!(
+            gem_code("debug", &requirements_from(">= 1.0, < 2"), &options),
+            "gem \"debug\", \">= 1.0\", \"< 2\", platforms: %i[ mri windows ], require: \"debug/prelude\""
+        );
+        assert_eq!(require_option(REQUIRE_ON_BOOT, ""), None);
+    }
+
+    #[test]
+    fn test_locked_versions() {
+        let lockfile = "GEM\n  remote: https://rubygems.org/\n  specs:\n    actioncable (8.1.4.1)\n      actionpack (= 8.1.4.1)\n    nokogiri (1.18.9-arm64-darwin)\n\nPLATFORMS\n  arm64-darwin\n";
+        let versions = locked_versions(lockfile);
+        assert_eq!(
+            versions.get("actioncable").map(String::as_str),
+            Some("8.1.4.1")
+        );
+        assert_eq!(
+            versions.get("nokogiri").map(String::as_str),
+            Some("1.18.9-arm64-darwin")
+        );
+        assert!(!versions.contains_key("actionpack"));
+    }
+}

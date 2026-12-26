@@ -1737,4 +1737,14 @@
       "delete": "routes_editor::DeleteRoute",
     },
   },
+  {
+    "context": "RailsGemfileEditor && not_editing",
+    "bindings": {
+      "enter": "gemfile_editor::EditGem",
+      "alt-up": "gemfile_editor::MoveGemUp",
+      "alt-down": "gemfile_editor::MoveGemDown",
+      "backspace": "gemfile_editor::DeleteGem",
+      "delete": "gemfile_editor::DeleteGem",
+    },
+  },
 ]
