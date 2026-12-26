@@ -45,11 +45,10 @@ const ADAPTERS: &[&str] = &["sqlite3", "postgresql", "mysql2", "trilogy"];
 const SERVER_ADAPTERS: &[&str] = &["postgresql", "mysql2", "trilogy"];
 /// The adapter choice of a connection that has none.
 const NO_ADAPTER: &str = "Not set";
-/// Connection, Adapter, Host, Username, Max connections and Database.
-const COLUMN_COUNT: usize = 6;
+/// Connection, Adapter, Host, Username and Database.
+const COLUMN_COUNT: usize = 5;
 /// The widths of the columns before Database, which takes the rest of the row.
-const COLUMN_WIDTHS: [Pixels; COLUMN_COUNT - 1] =
-    [px(150.), px(110.), px(170.), px(140.), px(130.)];
+const COLUMN_WIDTHS: [Pixels; COLUMN_COUNT - 1] = [px(150.), px(110.), px(170.), px(140.)];
 
 /// A setting the connection dialog has a field for.
 struct SettingField {
@@ -1202,7 +1201,6 @@ impl DatabaseEditor {
             heading("Adapter"),
             heading("Host"),
             heading("Username"),
-            heading("Max connections"),
             heading("Database"),
         ])
         .py_0p5()
@@ -1260,7 +1258,6 @@ impl DatabaseEditor {
             cell("adapter", cx),
             cell("host", cx),
             cell("username", cx),
-            cell(connection.max_connections_key(), cx),
             cell("database", cx),
         ])
         .id(SharedString::from(format!(
