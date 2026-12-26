@@ -105,15 +105,9 @@ impl Table {
         Some((name, column_type))
     }
 
-    /// Whether the search `query`, in lowercase, finds the table: by its
-    /// name or a column's.
+    /// Whether the search `query`, in lowercase, finds the table by its name.
     fn matches(&self, query: &str) -> bool {
-        query.is_empty()
-            || self.name.to_lowercase().contains(query)
-            || self
-                .columns
-                .iter()
-                .any(|column| column.name.to_lowercase().contains(query))
+        query.is_empty() || self.name.to_lowercase().contains(query)
     }
 }
 
@@ -471,7 +465,7 @@ impl SchemaView {
             }
             _ => {}
         });
-        let search = cx.new(|cx| InputField::new(window, cx, "Search tables and columns…"));
+        let search = cx.new(|cx| InputField::new(window, cx, "Search tables…"));
         let search_subscription = {
             let this = cx.weak_entity();
             let editor = search.read(cx).editor().clone();
@@ -1388,7 +1382,7 @@ end
             schema.tables[3].implicit_primary_key(),
             Some(("id".to_string(), "bigint".to_string()))
         );
-        assert!(products.matches("price"));
+        assert!(!products.matches("price"));
         assert!(products.matches("prod"));
         assert!(!products.matches("state"));
     }

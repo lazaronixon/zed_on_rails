@@ -1,6 +1,7 @@
-//! A visual editor of a `.gitignore` or a `.dockerignore`: its patterns,
-//! under the comment that describes each block of them, added, edited and
-//! deleted in dialogs that change only their own line.
+//! A visual editor of a `.gitignore`, a `.dockerignore` or a
+//! `.gitattributes`: its patterns, and the attributes a `.gitattributes`
+//! gives each, under the comment that describes each block of them, added,
+//! edited and deleted in dialogs that change only their own line.
 
 use std::{ops::Range, rc::Rc};
 
@@ -21,6 +22,7 @@ use workspace::{
 };
 
 use crate::options_dialog::{self, DialogCommand, InsertHandler, OptionField, OptionsSpec};
+use crate::project_facts::Source;
 
 actions!(
     gitignore_editor,
@@ -36,6 +38,7 @@ actions!(
 
 const PATTERN_WIDTH: Pixels = px(320.);
 const EFFECT_WIDTH: Pixels = px(120.);
+const ATTRIBUTES_WIDTH: Pixels = px(260.);
 
 // The file
 
@@ -43,13 +46,37 @@ const EFFECT_WIDTH: Pixels = px(120.);
 pub(crate) enum IgnoreFile {
     Git,
     Docker,
+    /// A `.gitattributes`, whose patterns each set attributes rather than
+    /// ignore what they match.
+    GitAttributes,
 }
+
+/// Attributes `.gitattributes` lines commonly set, which its dialog
+/// suggests.
+const COMMON_ATTRIBUTES: &[&str] = &[
+    "linguist-generated",
+    "linguist-vendored",
+    "linguist-documentation",
+    "binary",
+    "text",
+    "-text",
+    "eol=lf",
+    "eol=crlf",
+    "-diff",
+    "diff=rails_credentials",
+    "merge=union",
+    "export-ignore",
+    "filter=lfs",
+    "diff=lfs",
+    "merge=lfs",
+];
 
 impl IgnoreFile {
     fn file_name(self) -> &'static str {
         match self {
             IgnoreFile::Git => ".gitignore",
             IgnoreFile::Docker => ".dockerignore",
+            IgnoreFile::GitAttributes => ".gitattributes",
         }
     }
 
@@ -59,6 +86,7 @@ impl IgnoreFile {
             IgnoreFile::Docker => {
                 "https://docs.docker.com/build/concepts/context/#dockerignore-files"
             }
+            IgnoreFile::GitAttributes => "https://git-scm.com/docs/gitattributes",
         }
     }
 
@@ -68,12 +96,22 @@ impl IgnoreFile {
             IgnoreFile::Docker => {
                 "The files Docker leaves out of the build context, unless a pattern below keeps them."
             }
+            IgnoreFile::GitAttributes => {
+                "The attributes Git gives the files a pattern matches, such as how it diffs them."
+            }
+        }
+    }
+
+    fn effect_title(self) -> &'static str {
+        match self {
+            IgnoreFile::GitAttributes => "Attributes",
+            IgnoreFile::Git | IgnoreFile::Docker => "Effect",
         }
     }
 
     fn pattern_description(self) -> &'static str {
         match self {
-            IgnoreFile::Git => {
+            IgnoreFile::Git | IgnoreFile::GitAttributes => {
                 "The files it matches, such as *.log. A slash at the start or in the middle matches from this folder, and one at the end only folders."
             }
             IgnoreFile::Docker => {
@@ -82,16 +120,18 @@ impl IgnoreFile {
         }
     }
 
+    /// What the switch of a pattern starting with `!` says. A
+    /// `.gitattributes` has none: its patterns set attributes.
     fn keep_title(self) -> &'static str {
         match self {
-            IgnoreFile::Git => "Keep in Git",
+            IgnoreFile::Git | IgnoreFile::GitAttributes => "Keep in Git",
             IgnoreFile::Docker => "Keep in the build",
         }
     }
 
     fn keep_description(self) -> &'static str {
         match self {
-            IgnoreFile::Git => {
+            IgnoreFile::Git | IgnoreFile::GitAttributes => {
                 "Has Git track what it matches again, though a pattern above ignores it, such as /tmp/.keep."
             }
             IgnoreFile::Docker => {
@@ -106,12 +146,15 @@ impl IgnoreFile {
             IgnoreFile::Docker => {
                 "Adds a pattern of files Docker leaves out of the build, such as /tmp/*."
             }
+            IgnoreFile::GitAttributes => {
+                "Gives the files a pattern matches attributes, such as linguist-generated."
+            }
         }
     }
 
     fn ignored_label(self) -> &'static str {
         match self {
-            IgnoreFile::Git => "Ignored",
+            IgnoreFile::Git | IgnoreFile::GitAttributes => "Ignored",
             IgnoreFile::Docker => "Left out",
         }
     }
@@ -123,6 +166,7 @@ pub(crate) fn ignore_file(path: &str) -> Option<IgnoreFile> {
     match file_name {
         ".gitignore" => Some(IgnoreFile::Git),
         ".dockerignore" => Some(IgnoreFile::Docker),
+        ".gitattributes" => Some(IgnoreFile::GitAttributes),
         _ => None,
     }
 }
@@ -136,6 +180,8 @@ struct Pattern {
     pattern: String,
     /// Whether it starts with `!`, which has Git track what it matches again.
     keeps: bool,
+    /// The attributes a `.gitattributes` line sets, as written.
+    attributes: String,
     /// The comment right above its block, which shows as its heading.
     group: Option<usize>,
 }
@@ -147,6 +193,27 @@ struct Gitignore {
     patterns: Vec<Pattern>,
 }
 
+/// The patterns of a file of `kind`. Only a `.gitattributes` line has
+/// attributes after its pattern; in the other files a space belongs to the
+/// pattern.
+fn parse_patterns(text: &str, kind: IgnoreFile) -> Gitignore {
+    let mut parsed = parse_gitignore(text);
+    if kind == IgnoreFile::GitAttributes {
+        for pattern in &mut parsed.patterns {
+            let line = text
+                .get(pattern.range.clone())
+                .unwrap_or_default()
+                .trim_end();
+            let (name, attributes) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            pattern.pattern = name.to_string();
+            pattern.keeps = false;
+            pattern.attributes = attributes.trim().to_string();
+        }
+    }
+    parsed
+}
+
+/// The patterns of a file, by the lines they're on, as every kind has them.
 fn parse_gitignore(text: &str) -> Gitignore {
     let mut gitignore = Gitignore::default();
     let mut comment: Vec<String> = Vec::new();
@@ -194,6 +261,7 @@ fn parse_gitignore(text: &str) -> Gitignore {
             range: line_start..line_start + line.len(),
             pattern: pattern.trim_end().to_string(),
             keeps,
+            attributes: String::new(),
             group,
         });
     }
@@ -351,7 +419,7 @@ impl GitignoreEditor {
     }
 
     fn reparse(&mut self, cx: &mut Context<Self>) {
-        self.gitignore = parse_gitignore(&self.buffer.read(cx).text());
+        self.gitignore = parse_patterns(&self.buffer.read(cx).text(), self.kind);
         if self
             .selected
             .is_some_and(|selected| selected >= self.gitignore.patterns.len())
@@ -426,6 +494,43 @@ impl GitignoreEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let attributes = self.kind == IgnoreFile::GitAttributes;
+        let mut fields = vec![
+            OptionField::text(
+                "pattern",
+                "Pattern",
+                self.kind.pattern_description(),
+                if attributes { "db/schema.rb" } else { "/tmp/*" },
+            )
+            .initial(
+                current
+                    .map(|pattern| pattern.pattern.clone())
+                    .unwrap_or_default(),
+            ),
+        ];
+        if attributes {
+            fields.push(
+                OptionField::text(
+                    "attributes",
+                    "Attributes",
+                    "What Git sets for what it matches, separated by spaces, such as linguist-generated. A - before one unsets it.",
+                    "linguist-generated",
+                )
+                .initial(
+                    current
+                        .map(|pattern| pattern.attributes.clone())
+                        .unwrap_or_default(),
+                )
+                .suggest(Source::Fixed(COMMON_ATTRIBUTES), true),
+            );
+        } else {
+            fields.push(OptionField::switch(
+                "keep",
+                self.kind.keep_title(),
+                self.kind.keep_description(),
+                current.is_some_and(|pattern| pattern.keeps),
+            ));
+        }
         let spec = OptionsSpec {
             id: "rails-gitignore-pattern",
             title: match current {
@@ -434,33 +539,32 @@ impl GitignoreEditor {
             },
             description: self.kind.description().into(),
             run_label: if current.is_some() { "Save" } else { "Add" },
-            fields: vec![
-                OptionField::text(
-                    "pattern",
-                    "Pattern",
-                    self.kind.pattern_description(),
-                    "/tmp/*",
-                )
-                .initial(
-                    current
-                        .map(|pattern| pattern.pattern.clone())
-                        .unwrap_or_default(),
-                ),
-                OptionField::switch(
-                    "keep",
-                    self.kind.keep_title(),
-                    self.kind.keep_description(),
-                    current.is_some_and(|pattern| pattern.keeps),
-                ),
-            ],
-            build: Rc::new(|values| {
+            fields,
+            build: Rc::new(move |values| {
                 let pattern = values.text("pattern").trim();
                 if pattern.is_empty() {
                     return Err("Enter the pattern.");
                 }
-                Ok(DialogCommand::Insert(pattern_line(
-                    pattern,
-                    values.switch("keep"),
+                if !attributes {
+                    return Ok(DialogCommand::Insert(pattern_line(
+                        pattern,
+                        values.switch("keep"),
+                    )));
+                }
+                if pattern.contains(char::is_whitespace) {
+                    return Err("A pattern can't have spaces. Use [[:space:]] for one.");
+                }
+                let attributes = values
+                    .text("attributes")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if attributes.is_empty() {
+                    return Err("Enter the attributes.");
+                }
+                Ok(DialogCommand::Insert(format!(
+                    "{} {attributes}",
+                    pattern_line(pattern, false)
                 )))
             }),
         };
@@ -540,12 +644,17 @@ impl GitignoreEditor {
         cx.notify();
     }
 
-    fn cells(cells: [AnyElement; 3]) -> Div {
+    fn cells(&self, cells: [AnyElement; 3]) -> Div {
         let [pattern, effect, applies] = cells;
+        let effect_width = if self.kind == IgnoreFile::GitAttributes {
+            ATTRIBUTES_WIDTH
+        } else {
+            EFFECT_WIDTH
+        };
         h_flex()
             .w_full()
             .child(Self::cell(Some(PATTERN_WIDTH), pattern))
-            .child(Self::cell(Some(EFFECT_WIDTH), effect))
+            .child(Self::cell(Some(effect_width), effect))
             .child(Self::cell(None, applies))
     }
 
@@ -604,14 +713,20 @@ impl GitignoreEditor {
     ) -> AnyElement {
         let colors = cx.theme().colors().clone();
         let selected = self.selected == Some(index);
-        Self::cells([
+        self.cells([
             Label::new(pattern.pattern.clone())
                 .size(LabelSize::Small)
                 .color(Color::Accent)
                 .buffer_font(cx)
                 .truncate()
                 .into_any_element(),
-            if pattern.keeps {
+            if self.kind == IgnoreFile::GitAttributes {
+                Label::new(pattern.attributes.clone())
+                    .size(LabelSize::Small)
+                    .buffer_font(cx)
+                    .truncate()
+                    .into_any_element()
+            } else if pattern.keeps {
                 Label::new("Kept")
                     .size(LabelSize::Small)
                     .color(Color::Success)
@@ -749,9 +864,9 @@ impl Render for GitignoreEditor {
             .child(self.render_toolbar(cx))
             .when(!empty, |this| {
                 this.child(
-                    Self::cells([
+                    self.cells([
                         Self::muted("Pattern"),
-                        Self::muted("Effect"),
+                        Self::muted(self.kind.effect_title()),
                         Self::muted("Applies to"),
                     ])
                     .py_0p5()
@@ -864,6 +979,59 @@ mod tests {
         assert_eq!(ignore_file("vendor/.gitignore"), Some(IgnoreFile::Git));
         assert_eq!(ignore_file(".dockerignore"), Some(IgnoreFile::Docker));
         assert_eq!(ignore_file("app/.gitignore.bak"), None);
+    }
+
+    #[test]
+    fn test_gitattributes() {
+        let text =
+            "# See https://git-scm.com/docs/gitattributes for more about git attribute files.
+
+# Mark the database schema as having been generated.
+db/schema.rb linguist-generated
+
+# Mark any vendored files as having been vendored.
+vendor/* linguist-vendored
+config/credentials/*.yml.enc diff=rails_credentials
+config/credentials.yml.enc diff=rails_credentials
+";
+        assert_eq!(
+            ignore_file(".gitattributes"),
+            Some(IgnoreFile::GitAttributes)
+        );
+        let parsed = parse_patterns(text, IgnoreFile::GitAttributes);
+        let patterns = parsed
+            .patterns
+            .iter()
+            .map(|pattern| {
+                (
+                    pattern.pattern.as_str(),
+                    pattern.attributes.as_str(),
+                    pattern.group,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            patterns,
+            vec![
+                ("db/schema.rb", "linguist-generated", Some(0)),
+                ("vendor/*", "linguist-vendored", Some(1)),
+                (
+                    "config/credentials/*.yml.enc",
+                    "diff=rails_credentials",
+                    Some(1)
+                ),
+                (
+                    "config/credentials.yml.enc",
+                    "diff=rails_credentials",
+                    Some(1)
+                ),
+            ]
+        );
+        let (range, line) =
+            with_pattern_edited(text, 0, "db/*schema.rb linguist-generated").expect("it edits");
+        let mut edited = text.to_string();
+        edited.replace_range(range, &line);
+        assert!(edited.contains("generated.\ndb/*schema.rb linguist-generated\n\n"));
     }
 
     #[test]

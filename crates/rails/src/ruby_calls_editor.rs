@@ -1,9 +1,9 @@
 //! A visual editor of the Ruby files that are a list of calls:
 //! `config/importmap.rb` (`pin`), the inflections initializer
-//! (`inflect.irregular`) and the content security policy initializer
-//! (`policy.script_src`). Each call is a row, changed in a dialog with a field
-//! per argument, and only its own code changes, so the file's comments stay
-//! as they are.
+//! (`inflect.irregular`), the content security policy initializer
+//! (`policy.script_src`) and `config/ci.rb` (`step`). Each call is a row,
+//! changed in a dialog with a field per argument, and only its own code
+//! changes, so the file's comments stay as they are.
 
 use std::{ops::Range, rc::Rc};
 
@@ -578,7 +578,53 @@ fn set_policy_settings(kind: &CallsFile, text: &str, values: &[(&str, String)]) 
     Some(text)
 }
 
-const FILES: &[&CallsFile] = &[&IMPORTMAP, &INFLECTIONS, &CONTENT_SECURITY_POLICY];
+const CI: CallsFile = CallsFile {
+    path: "config/ci.rb",
+    file_name: "ci.rb",
+    guide: "https://api.rubyonrails.org/classes/ActiveSupport/ContinuousIntegration.html",
+    block: Some(Block {
+        opener: "CI.run",
+        template: "CI.run do\n{calls}end\n",
+        variable: "",
+        indent: INDENT,
+    }),
+    calls: &[Call {
+        name: "step",
+        description: "A step bin/ci runs, in order, stopping the run when it fails.",
+        params: &[
+            positional(
+                "title",
+                "Title",
+                "What the step shows as while it runs.",
+                "Tests: Rails",
+                ParamKind::Text,
+            ),
+            positional(
+                "command",
+                "Command",
+                "The command it runs.",
+                "bin/rails test",
+                ParamKind::Text,
+            ),
+        ],
+    }],
+    name_title: "Step",
+    add_label: "Add Step",
+    add_tooltip: "Adds a step that runs a command, such as the tests.",
+    empty_message: "No steps yet. Use Add Step to add one.",
+    pick_message: "Pick the step.",
+};
+
+const FILES: &[&CallsFile] = &[&IMPORTMAP, &INFLECTIONS, &CONTENT_SECURITY_POLICY, &CI];
+
+/// What a call in a block with `variable` is called on: `inflect.` for
+/// `|inflect|`, and nothing for a block without one, such as `CI.run do`.
+fn receiver(variable: Option<&str>) -> String {
+    match variable {
+        Some(variable) if !variable.is_empty() => format!("{variable}."),
+        _ => String::new(),
+    }
+}
 
 /// The kind of the file at `path`, relative to its worktree.
 pub(crate) fn calls_file(path: &str) -> Option<&'static CallsFile> {
@@ -688,10 +734,12 @@ fn parse_file(kind: &CallsFile, text: &str) -> ParsedFile {
             && depth > depth_before
         {
             target_depth = Some(depth);
-            parsed.variable = code
-                .rsplit_once('|')
-                .and_then(|(before, _)| before.rsplit_once('|'))
-                .map(|(_, variable)| variable.trim().to_string());
+            parsed.variable = Some(
+                code.rsplit_once('|')
+                    .and_then(|(before, _)| before.rsplit_once('|'))
+                    .map(|(_, variable)| variable.trim().to_string())
+                    .unwrap_or_default(),
+            );
             parsed.block_indent = indent;
             comment_start = None;
             continue;
@@ -709,13 +757,9 @@ fn parse_file(kind: &CallsFile, text: &str) -> ParsedFile {
             comment_start = None;
             continue;
         }
-        let receiver = parsed
-            .variable
-            .as_ref()
-            .map(|variable| format!("{variable}."))
-            .unwrap_or_default();
+        let call_receiver = receiver(parsed.variable.as_deref());
         match code
-            .strip_prefix(receiver.as_str())
+            .strip_prefix(call_receiver.as_str())
             .and_then(|call| split_call(call))
         {
             Some((name, arguments)) => parsed.statements.push(Statement {
@@ -1113,11 +1157,7 @@ fn addition_edit(
     arguments: &str,
 ) -> (Range<usize>, String) {
     let parsed = parse_file(kind, text);
-    let receiver = parsed
-        .variable
-        .as_ref()
-        .map(|variable| format!("{variable}."))
-        .unwrap_or_default();
+    let file_receiver = receiver(parsed.variable.as_deref());
     let at_line_end = |at: usize| {
         if at > 0 && text.as_bytes().get(at - 1) != Some(&b'\n') {
             "\n"
@@ -1134,7 +1174,7 @@ fn addition_edit(
                 "{}{}{}\n",
                 at_line_end(at),
                 " ".repeat(indent),
-                call_code(&receiver, name, arguments)
+                call_code(&file_receiver, name, arguments)
             ),
         );
     }
@@ -1144,7 +1184,7 @@ fn addition_edit(
             format!(
                 "{}{}\n",
                 " ".repeat(parsed.block_indent + INDENT),
-                call_code(&receiver, name, arguments)
+                call_code(&file_receiver, name, arguments)
             ),
         );
     }
@@ -1154,7 +1194,7 @@ fn addition_edit(
             &format!(
                 "{}{}\n",
                 " ".repeat(block.indent),
-                call_code(&format!("{}.", block.variable), name, arguments)
+                call_code(&receiver(Some(block.variable)), name, arguments)
             ),
         ),
         None => format!("{}\n", call_code("", name, arguments)),
@@ -1410,11 +1450,11 @@ impl RubyCallsEditor {
         let insert = self.edit_handler(cx, move |text, arguments| {
             let parsed = parse_file(kind, text);
             let statement = parsed.statements.into_iter().nth(index)?;
-            let receiver = parsed
-                .variable
-                .map(|variable| format!("{variable}."))
-                .unwrap_or_default();
-            let code = call_code(&receiver, &statement.name, arguments);
+            let code = call_code(
+                &receiver(parsed.variable.as_deref()),
+                &statement.name,
+                arguments,
+            );
             (text.get(statement.code.clone())? != code).then(|| (statement.code.clone(), code))
         });
         self.open_dialog(spec, insert, window, cx);
@@ -2132,6 +2172,64 @@ end
         assert!(
             applied(INFLECTIONS_RB, edit)
                 .ends_with("%w( fish sheep )\n  inflect.acronym \"RESTful\"\nend\n")
+        );
+    }
+
+    #[test]
+    fn test_ci() {
+        let text = "# Run using bin/ci
+
+CI.run do
+  step \"Setup\", \"bin/setup --skip-server\"
+
+  step \"Style: Ruby\", \"bin/rubocop\"
+  step \"Tests: Rails\", \"bin/rails test\"
+
+  # Optional: set a green GitHub commit status to unblock PR merge.
+  # if success?
+  #   step \"Signoff: All systems go.\", \"gh signoff\"
+  # end
+end
+";
+        assert!(calls_file("config/ci.rb").is_some());
+        assert_eq!(
+            names(&CI, text),
+            vec![
+                (
+                    "step".to_string(),
+                    "\"Setup\", \"bin/setup --skip-server\"".to_string()
+                ),
+                (
+                    "step".to_string(),
+                    "\"Style: Ruby\", \"bin/rubocop\"".to_string()
+                ),
+                (
+                    "step".to_string(),
+                    "\"Tests: Rails\", \"bin/rails test\"".to_string()
+                ),
+            ]
+        );
+        let step = CI.call("step").expect("it's known");
+        assert_eq!(
+            field_values(step, "\"Style: Ruby\", \"bin/rubocop\""),
+            Some(vec![
+                ("title", "Style: Ruby".to_string()),
+                ("command", "bin/rubocop".to_string()),
+            ])
+        );
+        let edit = addition_edit(
+            &CI,
+            text,
+            "step",
+            "\"Tests: System\", \"bin/rails test:system\"",
+        );
+        assert!(applied(text, edit).contains(
+            "  step \"Tests: Rails\", \"bin/rails test\"\n  step \"Tests: System\", \"bin/rails test:system\"\n\n  # Optional"
+        ));
+        let edit = addition_edit(&CI, "", "step", "\"Setup\", \"bin/setup\"");
+        assert_eq!(
+            applied("", edit),
+            "CI.run do\n  step \"Setup\", \"bin/setup\"\nend\n"
         );
     }
 

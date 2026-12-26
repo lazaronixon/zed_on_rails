@@ -1,9 +1,9 @@
-//! A visual editor of `config/application.rb` and the files in
-//! `config/environments`: the `config.…` settings in their configuration
-//! block, by the framework they configure, with the comment above each as
-//! its description. A setting commented out shows muted, to be enabled in
-//! place. Settings are edited, added and deleted in dialogs that change only
-//! their own lines.
+//! A visual editor of `config/application.rb`, the files in
+//! `config/environments` and the assets initializer: the `config.…` settings
+//! in their configuration block, or at the initializer's top level, by the
+//! framework they configure, with the comment above each as its description.
+//! A setting commented out shows muted, to be enabled in place. Settings are
+//! edited, added and deleted in dialogs that change only their own lines.
 
 use std::{ops::Range, rc::Rc, sync::LazyLock};
 
@@ -594,11 +594,18 @@ pub(crate) struct ConfigFile {
     block_end: usize,
     /// The indentation of the block's settings.
     body_indent: String,
+    /// What its settings start with: `config.` in a block, and
+    /// `Rails.application.config.` in an initializer that has none.
+    prefix: &'static str,
 }
 
+const BLOCK_PREFIX: &str = "config.";
+const TOP_LEVEL_PREFIX: &str = "Rails.application.config.";
+
 /// The settings of the `Rails.application.configure do` block, or of the
-/// `class Application < Rails::Application` body, in `text`, or `None`
-/// without either.
+/// `class Application < Rails::Application` body, in `text`. Without either,
+/// those an initializer such as `assets.rb` sets with
+/// `Rails.application.config.…` at its top level, or `None` without any.
 pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
     let mut lines = Vec::new();
     let mut offset = 0;
@@ -610,17 +617,27 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
     let opener = lines.iter().position(|(_, line)| {
         let code = strip_comment(line);
         code.contains(".configure do") || code.contains("< Rails::Application")
-    })?;
-    let opener_indent = indent_of(lines.get(opener)?.1);
-    let end = (opener + 1..lines.len()).find(|index| {
-        lines
-            .get(*index)
-            .is_some_and(|(_, line)| indent_of(line) == opener_indent && line.trim() == "end")
-    })?;
-    let body_indent = " ".repeat(opener_indent + 2);
+    });
+    // The lines its settings are between, the indentation of those outside
+    // any condition, and what they start with.
+    let (first, end, body_indent, prefix) = match opener {
+        Some(opener) => {
+            let opener_indent = indent_of(lines.get(opener)?.1);
+            let end = (opener + 1..lines.len()).find(|index| {
+                lines.get(*index).is_some_and(|(_, line)| {
+                    indent_of(line) == opener_indent && line.trim() == "end"
+                })
+            })?;
+            (opener + 1, end, opener_indent + 2, BLOCK_PREFIX)
+        }
+        None if text.contains(TOP_LEVEL_PREFIX) => (0, lines.len(), 0, TOP_LEVEL_PREFIX),
+        None => return None,
+    };
+    let block_indent = body_indent;
+    let body_indent = " ".repeat(body_indent);
     let mut settings = Vec::new();
     let mut description: Option<(usize, Vec<String>)> = None;
-    let mut index = opener + 1;
+    let mut index = first;
     while index < end {
         let Some(&(line_start, line)) = lines.get(index) else {
             break;
@@ -637,7 +654,7 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
         let mut comment_markers = Vec::new();
         if let Some(after_hash) = trimmed.strip_prefix('#') {
             let commented_code = after_hash.strip_prefix(' ').unwrap_or(after_hash);
-            if !commented_code.starts_with("config.") {
+            if !commented_code.starts_with(prefix) {
                 description
                     .get_or_insert_with(|| (line_start, Vec::new()))
                     .1
@@ -649,7 +666,7 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
             code_start += marker_length;
             code = commented_code;
         }
-        if !code.starts_with("config.") {
+        if !code.starts_with(prefix) {
             description = None;
             continue;
         }
@@ -683,7 +700,7 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
             index += 1;
         }
         let Some((path, operator, value, value_range, path_end)) =
-            parse_statement(code, code_start)
+            parse_statement(code, code_start, prefix)
         else {
             description = None;
             continue;
@@ -707,7 +724,7 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
             value_range,
             path_end,
             code_start,
-            conditional: indent > opener_indent + 2,
+            conditional: indent > block_indent,
             multiline,
             description,
             description_start,
@@ -721,17 +738,20 @@ pub(crate) fn parse_config(text: &str) -> Option<ConfigFile> {
         settings,
         block_end: lines.get(end).map_or(text.len(), |(start, _)| *start),
         body_indent,
+        prefix,
     })
 }
 
 /// The name, operator and value of the statement `code`, which starts at
-/// `offset` in the file, with where its value is and where its name ends.
+/// `offset` in the file and with `prefix`, with where its value is and where
+/// its name ends.
 fn parse_statement(
     code: &str,
     offset: usize,
+    prefix: &str,
 ) -> Option<(String, Operator, String, Range<usize>, usize)> {
     let statement = strip_comment(code).trim_end();
-    let rest = statement.strip_prefix("config.")?;
+    let rest = statement.strip_prefix(prefix)?;
     let path_length = rest
         .find(|character: char| {
             !(character.is_alphanumeric() || matches!(character, '_' | '.' | '!' | '?'))
@@ -741,7 +761,7 @@ fn parse_statement(
     if path.is_empty() || path.starts_with('.') || path.ends_with('.') {
         return None;
     }
-    let path_end = offset + "config.".len() + path_length;
+    let path_end = offset + prefix.len() + path_length;
     let after = rest.get(path_length..)?;
     let trimmed = after.trim_start();
     let gap = after.len() - trimmed.len();
@@ -952,7 +972,11 @@ fn addition_edit(
         code.push('\n');
     }
     code.push_str(&comment_line(description, indent));
-    code.push_str(&format!("{indent}config.{path} = {}\n", value.trim()));
+    code.push_str(&format!(
+        "{indent}{}{path} = {}\n",
+        config.prefix,
+        value.trim()
+    ));
     (config.block_end..config.block_end, code)
 }
 
@@ -985,7 +1009,7 @@ fn addition_edits(
                 edits.extend(setting_edits(setting, None, &description));
                 edits.push((
                     setting.code_start..setting.line_end,
-                    format!("config.{path} = {}\n", value.trim()),
+                    format!("{}{path} = {}\n", config.prefix, value.trim()),
                 ));
             }
             in_file_order(edits)
@@ -1016,8 +1040,8 @@ fn parse_setting_code(code: &str) -> Option<(String, String, String)> {
         let line = line.trim();
         if let Some(comment) = line.strip_prefix('#') {
             description.push(comment.trim());
-        } else if line.starts_with("config.") {
-            let (path, _, value, _, _) = parse_statement(line, 0)?;
+        } else if line.starts_with(BLOCK_PREFIX) {
+            let (path, _, value, _, _) = parse_statement(line, 0, BLOCK_PREFIX)?;
             return Some((path, value, description.join(" ")));
         }
     }
@@ -1087,11 +1111,11 @@ impl VisualEditorProvider for ConfigVisualEditor {
     }
 }
 
-/// Whether `path` is `config/application.rb` or a file of
-/// `config/environments`.
+/// Whether `path` is `config/application.rb`, the assets initializer or a
+/// file of `config/environments`.
 pub(crate) fn is_config_path(path: &str) -> bool {
-    let is_application =
-        path == "config/application.rb" || path.ends_with("/config/application.rb");
+    let is = |relative: &str| path == relative || path.ends_with(&format!("/{relative}"));
+    let is_application = is("config/application.rb") || is("config/initializers/assets.rb");
     let is_environment = path.ends_with(".rb")
         && path.rsplit_once('/').is_some_and(|(folder, _)| {
             folder == "config/environments" || folder.ends_with("/config/environments")
@@ -2252,5 +2276,61 @@ end
             parse_setting_code("config.load_defaults 8.1").map(|(_, value, _)| value),
             Some("8.1".to_string())
         );
+    }
+
+    #[test]
+    fn test_assets_initializer() {
+        let text = "# Be sure to restart your server when you modify this file.
+
+# Version of your assets, change this if you want to expire all your assets.
+Rails.application.config.assets.version = \"1.0\"
+
+# Add additional assets to the asset load path.
+# Rails.application.config.assets.paths << Emoji.images_path
+";
+        assert!(is_config_path("config/initializers/assets.rb"));
+        let config = parse_config(text).expect("parses");
+        let settings = config
+            .settings
+            .iter()
+            .map(|setting| {
+                (
+                    setting.path.as_str(),
+                    setting.value.as_str(),
+                    setting.is_commented(),
+                    setting.conditional,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            settings,
+            vec![
+                ("assets.version", "\"1.0\"", false, false),
+                ("assets.paths", "Emoji.images_path", true, false),
+            ]
+        );
+        assert_eq!(
+            config.settings[0].description.as_deref(),
+            Some("Version of your assets, change this if you want to expire all your assets.")
+        );
+
+        let edits = addition_edits(text, &config, "assets.prefix", "\"/static\"", "");
+        let mut added = text.to_string();
+        for (range, new_text) in edits.into_iter().rev() {
+            added.replace_range(range, &new_text);
+        }
+        assert!(
+            added
+                .ends_with("images_path\n\nRails.application.config.assets.prefix = \"/static\"\n")
+        );
+
+        let edits = addition_edits(text, &config, "assets.paths", "Emoji.images_path", "");
+        let mut enabled = text.to_string();
+        for (range, new_text) in edits.into_iter().rev() {
+            enabled.replace_range(range, &new_text);
+        }
+        assert!(enabled.contains(
+            "# Add additional assets to the asset load path.\nRails.application.config.assets.paths = Emoji.images_path\n"
+        ));
     }
 }

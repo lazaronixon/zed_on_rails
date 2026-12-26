@@ -1904,6 +1904,28 @@
     },
   },
   {
+    "context": "RailsMiseEditor",
+    "bindings": {
+      "enter": "mise_editor::EditRow",
+      "backspace": "mise_editor::DeleteRow",
+      "delete": "mise_editor::DeleteRow",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+    },
+  },
+  {
+    "context": "RailsListEditor && not_editing",
+    "bindings": {
+      "enter": "list_editor::EditItem",
+      "backspace": "list_editor::DeleteItem",
+      "delete": "list_editor::DeleteItem",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+    },
+  },
+  {
     "context": "RailsLocaleEditor && not_editing",
     "bindings": {
       "enter": "locale_editor::EditTranslation",

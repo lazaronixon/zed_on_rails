@@ -31,6 +31,7 @@ settings.workspace = true
 shlex.workspace = true
 task.workspace = true
 tempfile.workspace = true
+toml_edit = { workspace = true, features = ["display"] }
 ui.workspace = true
 ui_input.workspace = true
 util.workspace = true

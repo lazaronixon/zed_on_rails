@@ -24,8 +24,10 @@ mod generator_form;
 mod github_editor;
 mod gitignore_editor;
 mod kamal;
+mod list_editor;
 mod locale_editor;
 mod migration_generator_dialog;
+mod mise_editor;
 mod model_callbacks_dialog;
 mod model_generator_dialog;
 mod nested_attributes_dialog;
@@ -290,6 +292,8 @@ pub fn init(cx: &mut App) {
     visual_editor::register(gemfile_lock_editor::GemfileLockVisualEditor, cx);
     visual_editor::register(credentials_editor::CredentialsVisualEditor, cx);
     visual_editor::register(gitignore_editor::GitignoreVisualEditor, cx);
+    visual_editor::register(list_editor::ListVisualEditor, cx);
+    visual_editor::register(mise_editor::MiseVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.
