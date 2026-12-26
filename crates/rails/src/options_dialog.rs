@@ -1490,17 +1490,34 @@ pub(crate) fn insert_declaration_with(
     }
     let classes = containers.clone();
     containers.extend(routes_block(&lines));
-    let placement = placement(&lines, cursor_row, &containers, &methods, code);
+    let code = code.trim_end_matches('\n');
+    let (code, placement) = match concern_target(&lines, &containers, cursor_row, code) {
+        Some(ConcernTarget::Included(block)) => (
+            code.to_string(),
+            placement(&lines, cursor_row, &[block], &methods, code),
+        ),
+        Some(ConcernTarget::Module(module)) => {
+            let wrapped = included_block(code);
+            // Past the module's end, so the block goes after its declarations
+            // rather than wherever the cursor is.
+            let placement = placement(&lines, *module.end() + 1, &[module], &methods, &wrapped);
+            (wrapped, placement)
+        }
+        None => (
+            code.to_string(),
+            placement(&lines, cursor_row, &containers, &methods, code),
+        ),
+    };
+    let code = code.as_str();
     let line_count = lines.len() as u32;
     let row = placement.row;
-    let code = code.trim_end_matches('\n');
 
     let mut defined = project_facts::defined_methods(&text);
     defined.extend(project_facts::defined_methods(code));
     let missing = referenced_methods(code)
         .into_iter()
         .filter(|method| !defined.contains(method) && !is_provided(method, facts))
-        .map(|method| method_signature(code, method))
+        .map(|method| method_definition(code, method))
         .collect::<Vec<_>>();
     let private_methods = classes
         .iter()
@@ -1610,14 +1627,135 @@ fn split_at_blank_lines(text: &str) -> Vec<String> {
     pieces
 }
 
-/// The name and parameters of the empty definition of `method`, which `code`
-/// names: Rails calls a `reject_if:` method with the nested attributes.
-fn method_signature(code: &str, method: String) -> String {
-    if code.contains(&format!("reject_if: :{method}")) {
+/// The definition to add for `method`, which `code` names, unindented: empty,
+/// except that an around callback must yield to run what it wraps, and a
+/// custom validation adds an error. Rails calls a `reject_if:` method with
+/// the nested attributes.
+fn method_definition(code: &str, method: String) -> String {
+    let symbol = format!(":{method}");
+    let names_method = |line: &str| {
+        line.split(|character: char| character == ',' || character.is_whitespace())
+            .any(|word| word == symbol)
+    };
+    let called_by = |calls: &dyn Fn(&str) -> bool| {
+        code.lines().any(|line| {
+            let line = line.trim();
+            calls(first_word(line)) && names_method(line)
+        })
+    };
+    let signature = if code.contains(&format!("reject_if: {symbol}")) {
         format!("{method}(attributes)")
     } else {
         method
+    };
+    let body =
+        if called_by(&|call| call.starts_with("around_") || call.starts_with("prepend_around_")) {
+            "  yield\n"
+        } else if called_by(&|call| call == "validate") {
+            "  errors.add(:base, :invalid)\n"
+        } else {
+            ""
+        };
+    format!("def {signature}\n{body}end")
+}
+
+/// The first words of the code that stays in a concern's module rather than
+/// going in its `included do` block: what defines the module's own methods
+/// and constants, or includes other modules, which a concern does itself.
+const CONCERN_MODULE_CALLS: &[&str] = &[
+    "include",
+    "extend",
+    "prepend",
+    "included",
+    "class_methods",
+    "prepended",
+    "def",
+    "private",
+    "protected",
+    "public",
+    "module_function",
+    "private_constant",
+    "attr_accessor",
+    "attr_reader",
+    "attr_writer",
+    "alias_method",
+    "delegate",
+    "delegate_missing_to",
+    "deprecate",
+    "mattr_accessor",
+    "mattr_reader",
+    "mattr_writer",
+    "cattr_accessor",
+    "cattr_reader",
+    "cattr_writer",
+    "thread_mattr_accessor",
+    "thread_cattr_accessor",
+];
+
+/// Where code that runs in the including class goes in a module that
+/// extends ActiveSupport::Concern.
+#[derive(Debug, PartialEq)]
+enum ConcernTarget {
+    /// The rows of its `included do` block.
+    Included(std::ops::RangeInclusive<u32>),
+    /// The rows of the module, which has no `included do` block yet.
+    Module(std::ops::RangeInclusive<u32>),
+}
+
+/// Where `code` goes when the file's code is a concern and `code` must run
+/// in the class that includes it, such as `has_many` or `validates`; `None`
+/// otherwise.
+fn concern_target(
+    lines: &[&str],
+    containers: &[std::ops::RangeInclusive<u32>],
+    cursor_row: u32,
+    code: &str,
+) -> Option<ConcernTarget> {
+    if CONCERN_MODULE_CALLS.contains(&first_word(code)) {
+        return None;
     }
+    let line = |row: u32| lines.get(row as usize).copied().unwrap_or("");
+    let body_indent = |container: &std::ops::RangeInclusive<u32>| {
+        (container.start() + 1..*container.end())
+            .find(|row| !line(*row).trim().is_empty())
+            .map(|row| indentation(line(row)))
+    };
+    let concern = containers
+        .iter()
+        .filter(|container| first_word(line(*container.start())) == "module")
+        .filter(|container| {
+            let indent = body_indent(container);
+            (container.start() + 1..*container.end()).any(|row| {
+                line(row).trim() == "extend ActiveSupport::Concern"
+                    && Some(indentation(line(row))) == indent
+            })
+        })
+        .max_by_key(|container| (container.contains(&cursor_row), *container.start()))?;
+    let indent = body_indent(concern)?;
+    let start = (concern.start() + 1..*concern.end())
+        .find(|row| line(*row).trim() == "included do" && indentation(line(*row)) == indent);
+    let Some(start) = start else {
+        return Some(ConcernTarget::Module(concern.clone()));
+    };
+    let end = (start + 1..*concern.end())
+        .find(|row| line(*row).trim() == "end" && indentation(line(*row)) == indent)?;
+    Some(ConcernTarget::Included(start..=end))
+}
+
+/// `code` inside a new `included do` block.
+fn included_block(code: &str) -> String {
+    let body = code
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("included do\n{body}\nend")
 }
 
 /// The methods `code` names that its class must define: those a callback, a
@@ -1738,7 +1876,7 @@ fn is_provided(name: &str, facts: Option<&ProjectFacts>) -> bool {
         || facts.is_some_and(|facts| facts.provides_method(name))
 }
 
-/// Where empty definitions of `methods` go in the class at `class`, and their
+/// Where the definitions `methods` go in the class at `class`, and their
 /// text, unindented, to insert at the start of that row: under its `private`,
 /// which is added when it has none.
 fn private_methods(
@@ -1775,7 +1913,8 @@ fn private_methods(
         if index > 0 || private_row.is_none() || !after_blank_line {
             text.push('\n');
         }
-        text.push_str(&format!("def {method}\nend\n"));
+        text.push_str(method);
+        text.push('\n');
     }
     if row != end {
         text.push('\n');
@@ -3178,8 +3317,23 @@ end
         let nested = "accepts_nested_attributes_for :tags, reject_if: :blank_tag?";
         assert_eq!(referenced_methods(nested), vec!["blank_tag?"]);
         assert_eq!(
-            method_signature(nested, "blank_tag?".to_string()),
-            "blank_tag?(attributes)"
+            method_definition(nested, "blank_tag?".to_string()),
+            "def blank_tag?(attributes)\nend"
+        );
+        assert_eq!(
+            method_definition("around_save :log_time", "log_time".to_string()),
+            "def log_time\n  yield\nend"
+        );
+        assert_eq!(
+            method_definition(
+                "validate :check_card, on: :update",
+                "check_card".to_string()
+            ),
+            "def check_card\n  errors.add(:base, :invalid)\nend"
+        );
+        assert_eq!(
+            method_definition("before_save :check, if: :ready?", "ready?".to_string()),
+            "def ready?\nend"
         );
         assert_eq!(
             referenced_methods("accepts_nested_attributes_for :tags, reject_if: :all_blank"),
@@ -3197,7 +3351,7 @@ end
             "end",
         ];
         assert_eq!(
-            private_methods(&lines, 0..=2, &["check".to_string()]),
+            private_methods(&lines, 0..=2, &["def check\nend".to_string()]),
             (2, "\nprivate\n\ndef check\nend\n".to_string())
         );
 
@@ -3215,14 +3369,80 @@ end
             "end",
         ];
         assert_eq!(
-            private_methods(&lines, 0..=10, &["a".to_string(), "b?".to_string()]),
-            (6, "def a\nend\n\ndef b?\nend\n\n".to_string())
+            private_methods(
+                &lines,
+                0..=10,
+                &["def a\nend".to_string(), "def b?\n  yield\nend".to_string()]
+            ),
+            (6, "def a\nend\n\ndef b?\n  yield\nend\n\n".to_string())
         );
 
         let lines = ["class Post", "end"];
         assert_eq!(
-            private_methods(&lines, 0..=1, &["check".to_string()]),
+            private_methods(&lines, 0..=1, &["def check\nend".to_string()]),
             (1, "private\n\ndef check\nend\n".to_string())
+        );
+    }
+
+    #[test]
+    fn test_concern_target() {
+        let concern = [
+            "module Taggable",
+            "  extend ActiveSupport::Concern",
+            "",
+            "  included do",
+            "    has_many :taggings",
+            "  end",
+            "",
+            "  def tag_names",
+            "  end",
+            "end",
+        ];
+        let containers = [0..=9];
+        assert_eq!(
+            concern_target(&concern, &containers, 7, "has_many :tags"),
+            Some(ConcernTarget::Included(3..=5))
+        );
+        assert_eq!(
+            concern_target(&concern, &containers, 7, "include Comparable"),
+            None
+        );
+        assert_eq!(
+            placement(&concern, 7, &[3..=5], &[7..=8], "has_many :tags"),
+            Placement::before(5)
+        );
+
+        let concern = [
+            "module Taggable",
+            "  extend ActiveSupport::Concern",
+            "",
+            "  def tag_names",
+            "  end",
+            "end",
+        ];
+        assert_eq!(
+            concern_target(&concern, &[0..=5], 3, "validates :name, presence: true"),
+            Some(ConcernTarget::Module(0..=5))
+        );
+        let wrapped = included_block("validates :name, presence: true");
+        assert_eq!(
+            wrapped,
+            "included do\n  validates :name, presence: true\nend"
+        );
+        assert_eq!(
+            placement(&concern, 6, &[0..=5], &[3..=4], &wrapped),
+            Placement {
+                row: 2,
+                replace_line: false,
+                blank_before: true,
+                blank_after: false,
+            }
+        );
+
+        let plain_module = ["module Helpers", "  def x", "  end", "end"];
+        assert_eq!(
+            concern_target(&plain_module, &[0..=3], 1, "has_many :tags"),
+            None
         );
     }
 

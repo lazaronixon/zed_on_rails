@@ -11,7 +11,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    combo_box::{combo_box, select_box},
+    combo_box::combo_box,
     project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
 };
@@ -32,10 +32,12 @@ pub enum ValidationKind {
     Confirmation,
     Associated,
     CustomMethod,
+    ValidatorClass,
+    Block,
 }
 
 impl ValidationKind {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 15] = [
         Self::Presence,
         Self::Absence,
         Self::Uniqueness,
@@ -49,7 +51,20 @@ impl ValidationKind {
         Self::Confirmation,
         Self::Associated,
         Self::CustomMethod,
+        Self::ValidatorClass,
+        Self::Block,
     ];
+
+    /// Whether it checks each attribute's value, so allow_nil and
+    /// allow_blank apply.
+    fn checks_values(self) -> bool {
+        !matches!(self, Self::CustomMethod | Self::ValidatorClass)
+    }
+
+    /// Whether Rails adds its errors, so a message and strict apply.
+    fn adds_errors(self) -> bool {
+        self.key().is_some() || self == Self::Associated
+    }
 
     /// Uniqueness and associated records are checked through Active Record.
     fn is_active_model(self) -> bool {
@@ -71,6 +86,8 @@ impl ValidationKind {
             Self::Confirmation => "Confirmation",
             Self::Associated => "Associated records",
             Self::CustomMethod => "Custom method",
+            Self::ValidatorClass => "Validator class",
+            Self::Block => "Block",
         }
     }
 
@@ -89,6 +106,8 @@ impl ValidationKind {
             Self::Confirmation => "The value must match its _confirmation field.",
             Self::Associated => "The associated records must be valid too.",
             Self::CustomMethod => "A method of your own that adds errors.",
+            Self::ValidatorClass => "A class of your own, with validate(record), that adds errors.",
+            Self::Block => "A block that checks each attribute's value and adds errors.",
         }
     }
 
@@ -134,6 +153,12 @@ impl ValidationKind {
             Self::CustomMethod => {
                 "classes/ActiveModel/Validations/ClassMethods.html#method-i-validate"
             }
+            Self::ValidatorClass => {
+                "classes/ActiveModel/Validations/ClassMethods.html#method-i-validates_with"
+            }
+            Self::Block => {
+                "classes/ActiveModel/Validations/ClassMethods.html#method-i-validates_each"
+            }
         }
     }
 
@@ -151,7 +176,7 @@ impl ValidationKind {
             Self::Comparison => Some("comparison"),
             Self::Acceptance => Some("acceptance"),
             Self::Confirmation => Some("confirmation"),
-            Self::Associated | Self::CustomMethod => None,
+            Self::Associated | Self::CustomMethod | Self::ValidatorClass | Self::Block => None,
         }
     }
 }
@@ -166,31 +191,18 @@ const COMPARISONS: [(&str, &str); 6] = [
     ("less_than_or_equal_to", "Less than or equal to"),
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RunOn {
-    #[default]
-    Always,
-    Create,
-    Update,
-}
-
-impl RunOn {
-    const ALL: [Self; 3] = [Self::Always, Self::Create, Self::Update];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Always => "Always",
-            Self::Create => "On create",
-            Self::Update => "On update",
-        }
-    }
-}
+/// The contexts Rails runs validations in by itself; others are the app's own.
+const CONTEXTS: [&str; 2] = ["create", "update"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationOptions {
     pub kind: ValidationKind,
+    /// The other validators written in the same `validates` call as `kind`.
+    pub also: Vec<ValidationKind>,
     /// Attribute names, separated by spaces or commas.
     pub attributes: String,
+    /// The class `validates_with` takes.
+    pub validator_class: String,
     /// The attributes that scope a uniqueness check.
     pub scope: String,
     /// A query, such as `where(active: true)`, that limits a uniqueness check.
@@ -212,8 +224,10 @@ pub struct ValidationOptions {
     /// Writes `without:`, so the value must not match the pattern.
     pub must_not_match: bool,
     pub multiline: bool,
-    /// The allowed or forbidden values, separated by spaces or commas.
+    /// The allowed or forbidden values, separated by spaces or commas, or a
+    /// Ruby expression when `values_expression`.
     pub values: String,
+    pub values_expression: bool,
     /// The values acceptance treats as ticked, separated by spaces or commas.
     pub accepted_values: String,
     pub method_name: String,
@@ -221,10 +235,11 @@ pub struct ValidationOptions {
     pub allow_nil: bool,
     pub allow_blank: bool,
     pub strict: bool,
-    pub run_on: RunOn,
-    /// A method name.
+    /// The contexts it runs in, such as `create`; empty for all of them.
+    pub run_on: String,
+    /// Method names or a lambda.
     pub if_condition: String,
-    /// A method name.
+    /// Method names or a lambda.
     pub unless_condition: String,
 }
 
@@ -232,7 +247,9 @@ impl Default for ValidationOptions {
     fn default() -> Self {
         Self {
             kind: ValidationKind::default(),
+            also: Vec::new(),
             attributes: String::new(),
+            validator_class: String::new(),
             scope: String::new(),
             conditions: String::new(),
             case_sensitive: true,
@@ -248,13 +265,14 @@ impl Default for ValidationOptions {
             must_not_match: false,
             multiline: false,
             values: String::new(),
+            values_expression: false,
             accepted_values: String::new(),
             method_name: String::new(),
             message: String::new(),
             allow_nil: false,
             allow_blank: false,
             strict: false,
-            run_on: RunOn::default(),
+            run_on: String::new(),
             if_condition: String::new(),
             unless_condition: String::new(),
         }
@@ -268,10 +286,29 @@ pub(crate) fn words(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The `if:` or `unless:` option naming the method `condition`, or `None`
-/// when it's empty.
+/// The `if:` or `unless:` option for `condition`: a lambda, one method or
+/// several; `None` when it's empty.
 pub(crate) fn condition_option(key: &str, condition: &str) -> Result<Option<String>, &'static str> {
-    method_option(key, condition, "If and Unless take a method name.")
+    const ERROR: &str = "If and Unless take method names or a lambda.";
+    let condition = condition.trim();
+    if condition.starts_with("->")
+        || condition.starts_with("lambda")
+        || condition.starts_with("proc")
+    {
+        return Ok(Some(format!("{key}: {condition}")));
+    }
+    let names = words(condition)
+        .into_iter()
+        .map(|name| name.trim_start_matches(':'))
+        .collect::<Vec<_>>();
+    match names.as_slice() {
+        [] => Ok(None),
+        [name] => method_option(key, name, ERROR),
+        names if names.iter().all(|name| is_identifier(name)) => {
+            Ok(Some(format!("{key}: [{}]", symbols(names))))
+        }
+        _ => Err(ERROR),
+    }
 }
 
 /// The `key: :method` option for the method named `text`, or `None` when
@@ -309,6 +346,19 @@ fn symbols(names: &[&str]) -> String {
         .join(", ")
 }
 
+/// A class name, such as `EmailValidator` or `Accounts::EmailValidator`.
+fn is_class_name(text: &str) -> bool {
+    text.split("::").all(|segment| {
+        segment
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_uppercase())
+            && segment
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    })
+}
+
 pub(crate) fn ruby_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -320,7 +370,7 @@ impl ValidationOptions {
         let message = self.message.trim();
 
         let mut common = Vec::new();
-        if self.kind != ValidationKind::CustomMethod {
+        if self.kind.checks_values() {
             if self.allow_nil {
                 common.push("allow_nil: true".to_string());
             }
@@ -328,57 +378,110 @@ impl ValidationOptions {
                 common.push("allow_blank: true".to_string());
             }
         }
-        match self.run_on {
-            RunOn::Always => {}
-            RunOn::Create => common.push("on: :create".to_string()),
-            RunOn::Update => common.push("on: :update".to_string()),
+        let contexts = words(&self.run_on);
+        if !contexts.iter().all(|context| is_identifier(context)) {
+            return Err("Contexts must be names such as create.");
+        }
+        match contexts.as_slice() {
+            [] => {}
+            [context] => common.push(format!("on: :{context}")),
+            contexts => common.push(format!("on: [{}]", symbols(contexts))),
         }
         common.extend(condition_option("if", &self.if_condition)?);
         common.extend(condition_option("unless", &self.unless_condition)?);
-        if self.strict && self.kind != ValidationKind::CustomMethod {
+        if self.strict && self.kind.adds_errors() {
             common.push("strict: true".to_string());
         }
 
-        if self.kind == ValidationKind::CustomMethod {
-            let method_name = self.method_name.trim();
-            if method_name.is_empty() {
-                return Err("Enter the name of the method.");
+        match self.kind {
+            ValidationKind::CustomMethod => {
+                let methods = words(&self.method_name);
+                if methods.is_empty() {
+                    return Err("Enter the name of the method.");
+                }
+                if !methods.iter().all(|method| is_identifier(method)) {
+                    return Err("The method name must be a Ruby identifier.");
+                }
+                let mut parts = vec![symbols(&methods)];
+                parts.extend(common);
+                // Insert Code adds the methods the file doesn't define yet.
+                return Ok(format!("validate {}", parts.join(", ")));
             }
-            if !is_identifier(method_name) {
-                return Err("The method name must be a Ruby identifier.");
+            ValidationKind::ValidatorClass => {
+                let class = self.validator_class.trim();
+                if class.is_empty() {
+                    return Err("Enter the validator class.");
+                }
+                if !is_class_name(class) {
+                    return Err("The validator must be a class name, such as EmailValidator.");
+                }
+                let mut parts = vec![class.to_string()];
+                if !attributes.is_empty() {
+                    parts.push(format!("attributes: [{}]", symbols(&attributes)));
+                }
+                parts.extend(common);
+                return Ok(format!("validates_with {}", parts.join(", ")));
             }
-            let attribute = attributes.first().copied().unwrap_or("base");
-            let message = if message.is_empty() {
-                "is invalid"
-            } else {
-                message
-            };
-            let mut declaration = format!("validate :{method_name}");
-            for option in &common {
-                declaration.push_str(", ");
-                declaration.push_str(option);
-            }
-            return Ok(format!(
-                "{declaration}\n\ndef {method_name}\n  errors.add(:{attribute}, {})\nend",
-                ruby_string(message)
-            ));
+            _ => {}
         }
 
         if attributes.is_empty() {
             return Err("Enter at least one attribute.");
         }
 
-        if self.kind == ValidationKind::Associated {
-            let mut parts = vec![symbols(&attributes)];
-            if !message.is_empty() {
-                parts.push(format!("message: {}", ruby_string(message)));
+        match self.kind {
+            ValidationKind::Associated => {
+                let mut parts = vec![symbols(&attributes)];
+                if !message.is_empty() {
+                    parts.push(format!("message: {}", ruby_string(message)));
+                }
+                parts.extend(common);
+                return Ok(format!("validates_associated {}", parts.join(", ")));
             }
-            parts.extend(common);
-            return Ok(format!("validates_associated {}", parts.join(", ")));
+            ValidationKind::Block => {
+                let mut parts = vec![symbols(&attributes)];
+                parts.extend(common);
+                return Ok(format!(
+                    "validates_each {} do |record, attribute, value|\nend",
+                    parts.join(", ")
+                ));
+            }
+            _ => {}
         }
 
+        let kinds = self.validators();
+        let has = |kind: ValidationKind| kinds.contains(&kind);
+        if has(ValidationKind::Numericality) && has(ValidationKind::Comparison) {
+            return Err("Pick Numericality or Comparison, not both: they share their limits.");
+        }
+        if has(ValidationKind::Inclusion) && has(ValidationKind::Exclusion) {
+            return Err("Pick Inclusion or Exclusion, not both: they share their values.");
+        }
+        let mut parts = vec![symbols(&attributes)];
+        for kind in kinds {
+            parts.push(self.validator(kind, message)?);
+        }
+        parts.extend(common);
+        Ok(format!("validates {}", parts.join(", ")))
+    }
+
+    /// The validators the `validates` call takes: `kind` first, then the
+    /// others in the order the dialog lists them.
+    fn validators(&self) -> Vec<ValidationKind> {
+        let mut kinds = vec![self.kind];
+        kinds.extend(
+            ValidationKind::ALL
+                .into_iter()
+                .filter(|kind| *kind != self.kind && kind.key().is_some())
+                .filter(|kind| self.also.contains(kind)),
+        );
+        kinds
+    }
+
+    /// One validator of a `validates` call, such as `length: { maximum: 50 }`.
+    fn validator(&self, kind: ValidationKind, message: &str) -> Result<String, &'static str> {
         let mut settings: Vec<String> = Vec::new();
-        match self.kind {
+        match kind {
             ValidationKind::Uniqueness => {
                 let scope = words(&self.scope);
                 match scope.as_slice() {
@@ -459,6 +562,13 @@ impl ValidationOptions {
                     settings.push("multiline: true".to_string());
                 }
             }
+            ValidationKind::Inclusion | ValidationKind::Exclusion if self.values_expression => {
+                let expression = self.values.trim();
+                if expression.is_empty() {
+                    return Err("Enter the values, such as 1..5 or Plan::NAMES.");
+                }
+                settings.push(format!("in: {expression}"));
+            }
             ValidationKind::Inclusion | ValidationKind::Exclusion => {
                 let values = words(&self.values);
                 if values.is_empty() {
@@ -475,7 +585,9 @@ impl ValidationOptions {
             ValidationKind::Presence
             | ValidationKind::Absence
             | ValidationKind::Associated
-            | ValidationKind::CustomMethod => {}
+            | ValidationKind::CustomMethod
+            | ValidationKind::ValidatorClass
+            | ValidationKind::Block => {}
         }
         // `message` belongs inside the validator's own options: `validates`
         // would read a top-level `message:` as a validator named Message.
@@ -483,17 +595,14 @@ impl ValidationOptions {
             settings.push(format!("message: {}", ruby_string(message)));
         }
 
-        let Some(key) = self.kind.key() else {
+        let Some(key) = kind.key() else {
             return Err("This validation has no key.");
         };
-        let validator = if settings.is_empty() {
+        Ok(if settings.is_empty() {
             format!("{key}: true")
         } else {
             format!("{key}: {{ {} }}", settings.join(", "))
-        };
-        let mut parts = vec![symbols(&attributes), validator];
-        parts.extend(common);
-        Ok(format!("validates {}", parts.join(", ")))
+        })
     }
 
     /// The filled-in comparisons, with attribute names written as symbols.
@@ -525,7 +634,9 @@ pub(crate) struct ValidationDialog {
     /// Leaves out the validations that need Active Record.
     active_model: bool,
     kind: ValidationKind,
+    also: Vec<ValidationKind>,
     attributes_input: Entity<InputField>,
+    validator_class_input: Entity<InputField>,
     scope_input: Entity<InputField>,
     conditions_input: Entity<InputField>,
     minimum_input: Entity<InputField>,
@@ -537,8 +648,10 @@ pub(crate) struct ValidationDialog {
     accepted_values_input: Entity<InputField>,
     method_name_input: Entity<InputField>,
     message_input: Entity<InputField>,
+    run_on_input: Entity<InputField>,
     if_input: Entity<InputField>,
     unless_input: Entity<InputField>,
+    values_expression: bool,
     case_sensitive: bool,
     only_integer: bool,
     only_numeric: bool,
@@ -549,7 +662,6 @@ pub(crate) struct ValidationDialog {
     allow_nil: bool,
     allow_blank: bool,
     strict: bool,
-    run_on: RunOn,
     error: Option<SharedString>,
     facts: ProjectFacts,
     _load_facts: Task<()>,
@@ -603,6 +715,7 @@ impl ValidationDialog {
             cx.new(|cx| InputField::new(window, cx, placeholder).tab_index(0))
         };
         let attributes_input = input("email", window, cx);
+        let validator_class_input = input("EmailValidator", window, cx);
         let scope_input = input("account_id", window, cx);
         let conditions_input = input("where active: true", window, cx);
         let minimum_input = input("2", window, cx);
@@ -621,6 +734,7 @@ impl ValidationDialog {
         let accepted_values_input = input("1 yes", window, cx);
         let method_name_input = input("check_something", window, cx);
         let message_input = input("can't be blank", window, cx);
+        let run_on_input = input("Always", window, cx);
         let if_input = input("published?", window, cx);
         let unless_input = input("admin?", window, cx);
         let load_facts =
@@ -633,7 +747,9 @@ impl ValidationDialog {
             content: ScrollingContent::new(cx),
             active_model,
             kind: defaults.kind,
+            also: defaults.also,
             attributes_input,
+            validator_class_input,
             scope_input,
             conditions_input,
             minimum_input,
@@ -645,8 +761,10 @@ impl ValidationDialog {
             accepted_values_input,
             method_name_input,
             message_input,
+            run_on_input,
             if_input,
             unless_input,
+            values_expression: defaults.values_expression,
             case_sensitive: defaults.case_sensitive,
             only_integer: defaults.only_integer,
             only_numeric: defaults.only_numeric,
@@ -657,7 +775,6 @@ impl ValidationDialog {
             allow_nil: defaults.allow_nil,
             allow_blank: defaults.allow_blank,
             strict: defaults.strict,
-            run_on: defaults.run_on,
             error: None,
         }
     }
@@ -666,7 +783,9 @@ impl ValidationDialog {
         let text = |input: &Entity<InputField>| input.read(cx).text(cx);
         ValidationOptions {
             kind: self.kind,
+            also: self.also.clone(),
             attributes: text(&self.attributes_input),
+            validator_class: text(&self.validator_class_input),
             scope: text(&self.scope_input),
             conditions: text(&self.conditions_input),
             case_sensitive: self.case_sensitive,
@@ -682,13 +801,14 @@ impl ValidationDialog {
             must_not_match: self.must_not_match,
             multiline: self.multiline,
             values: text(&self.values_input),
+            values_expression: self.values_expression,
             accepted_values: text(&self.accepted_values_input),
             method_name: text(&self.method_name_input),
             message: text(&self.message_input),
             allow_nil: self.allow_nil,
             allow_blank: self.allow_blank,
             strict: self.strict,
-            run_on: self.run_on,
+            run_on: text(&self.run_on_input),
             if_condition: text(&self.if_input),
             unless_condition: text(&self.unless_input),
         }
@@ -742,6 +862,7 @@ impl ValidationDialog {
                     on_select: Rc::new(move |_, cx| {
                         this.update(cx, |this, cx| {
                             this.kind = kind;
+                            this.also.retain(|other| *other != kind);
                             this.error = None;
                             cx.notify();
                         })
@@ -761,33 +882,51 @@ impl ValidationDialog {
                 cx,
             ),
         )];
+        if self.kind.key().is_some() {
+            rows.push(self.also_row(window, cx));
+        }
 
-        if self.kind == ValidationKind::CustomMethod {
-            rows.push(settings_layout::row(
-                "Method name",
-                Some("Rails calls it on every validation.".into()),
-                settings_layout::text_input(&self.method_name_input),
-            ));
-            rows.push(settings_layout::row(
-                "Attribute",
-                Some(if self.active_model {
-                    "The attribute the error is added to. Leave empty for the whole object.".into()
-                } else {
-                    "The attribute the error is added to. Leave empty for the whole record.".into()
-                }),
+        match self.kind {
+            ValidationKind::CustomMethod => rows.push(settings_layout::row(
+                "Methods",
+                Some(
+                    "Methods of your own that add errors. Those the file lacks are added as private methods."
+                        .into(),
+                ),
                 combo_box(
-                    "validation-attribute",
-                    &self.attributes_input,
-                    self.facts.items(Source::Attributes),
-                    false,
+                    "validation-methods",
+                    &self.method_name_input,
+                    self.facts.items(Source::Methods),
+                    true,
                     window,
                     cx,
                 ),
-            ));
-        } else {
-            rows.push(settings_layout::row(
+            )),
+            ValidationKind::ValidatorClass => {
+                rows.push(settings_layout::row(
+                    "Validator",
+                    Some("A class whose validate(record) adds errors.".into()),
+                    settings_layout::text_input(&self.validator_class_input),
+                ));
+                rows.push(settings_layout::row(
+                    "Attributes",
+                    Some(
+                        "The attributes it reads from options[:attributes]. Leave empty for none."
+                            .into(),
+                    ),
+                    combo_box(
+                        "validation-attributes",
+                        &self.attributes_input,
+                        self.facts.items(Source::Attributes),
+                        true,
+                        window,
+                        cx,
+                    ),
+                ));
+            }
+            _ => rows.push(settings_layout::row(
                 "Attributes",
-                Some("One or more, separated by spaces.".into()),
+                Some("The attributes to check.".into()),
                 combo_box(
                     "validation-attributes",
                     &self.attributes_input,
@@ -796,15 +935,85 @@ impl ValidationDialog {
                     window,
                     cx,
                 ),
-            ));
+            )),
         }
 
-        match self.kind {
+        let kinds = if self.kind.key().is_some() {
+            self.options(cx).validators()
+        } else {
+            vec![self.kind]
+        };
+        for kind in &kinds {
+            rows.extend(self.kind_rows(*kind, &kinds, window, cx));
+        }
+        settings_layout::group("Validation", rows, cx)
+    }
+
+    /// The other validators to write in the same `validates` call.
+    fn also_row(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let offered = ValidationKind::ALL
+            .into_iter()
+            .filter(|kind| *kind != self.kind && kind.key().is_some())
+            .filter(|kind| !self.active_model || kind.is_active_model())
+            .collect::<Vec<_>>();
+        let items = offered
+            .iter()
+            .map(|kind| SharedString::from(kind.label()))
+            .collect();
+        let picked = offered
+            .iter()
+            .filter(|kind| self.also.contains(kind))
+            .map(|kind| SharedString::from(kind.label()))
+            .collect::<Vec<_>>();
+        let this = cx.weak_entity();
+        settings_layout::row(
+            "Also check",
+            Some("Other checks written in the same validates call.".into()),
+            settings_layout::multi_select(
+                "validation-also",
+                items,
+                &picked,
+                "None",
+                Rc::new(move |label, _, cx| {
+                    let Some(kind) = ValidationKind::ALL
+                        .into_iter()
+                        .find(|kind| kind.label() == label.as_ref())
+                    else {
+                        return;
+                    };
+                    this.update(cx, |this, cx| {
+                        match this.also.iter().position(|other| *other == kind) {
+                            Some(position) => {
+                                this.also.remove(position);
+                            }
+                            None => this.also.push(kind),
+                        }
+                        cx.notify();
+                    })
+                    .log_err();
+                }),
+                window,
+                cx,
+            ),
+        )
+    }
+
+    /// The rows of the options `kind` takes; `kinds` are all the validators
+    /// written together, which share some of them.
+    fn kind_rows(
+        &self,
+        kind: ValidationKind,
+        kinds: &[ValidationKind],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        match kind {
             ValidationKind::Uniqueness => {
                 rows.push(settings_layout::row(
                     "Scope",
                     Some("Only compare with records that share these attributes.".into()),
-                    select_box(
+                    combo_box(
                         "validation-scope",
                         &self.scope_input,
                         self.facts.items(Source::Columns),
@@ -820,7 +1029,9 @@ impl ValidationDialog {
                 ));
                 rows.push(self.case_sensitive_row(cx));
             }
-            ValidationKind::Confirmation => rows.push(self.case_sensitive_row(cx)),
+            ValidationKind::Confirmation if !kinds.contains(&ValidationKind::Uniqueness) => {
+                rows.push(self.case_sensitive_row(cx))
+            }
             ValidationKind::Length => {
                 rows.push(settings_layout::row(
                     "Minimum",
@@ -913,23 +1124,44 @@ impl ValidationDialog {
                 ));
             }
             ValidationKind::Inclusion | ValidationKind::Exclusion => {
+                let description = match (kind, self.values_expression) {
+                    (ValidationKind::Inclusion, false) => "The values allowed.",
+                    (_, false) => "The values rejected.",
+                    (_, true) => "Ruby for the values, such as 1..5, Plan::NAMES or a lambda.",
+                };
                 rows.push(settings_layout::row(
                     "Values",
-                    Some("Separated by spaces.".into()),
+                    Some(description.into()),
                     settings_layout::text_input(&self.values_input),
-                ))
+                ));
+                rows.push(settings_layout::row(
+                    "Values as Ruby",
+                    Some("Write the values as a Ruby expression instead of a list of words.".into()),
+                    settings_layout::switch(
+                        "values-expression",
+                        self.values_expression,
+                        cx.weak_entity(),
+                        |this, value| this.values_expression = value,
+                    ),
+                ));
             }
             ValidationKind::Acceptance => rows.push(settings_layout::row(
                 "Accepted values",
-                Some("Separated by spaces. Leave empty for Rails' default, \"1\" or true.".into()),
+                Some(
+                    "The values that count as ticked. Leave empty for Rails' default, \"1\" or true."
+                        .into(),
+                ),
                 settings_layout::text_input(&self.accepted_values_input),
             )),
-            ValidationKind::Presence
+            ValidationKind::Confirmation
+            | ValidationKind::Presence
             | ValidationKind::Absence
             | ValidationKind::Associated
-            | ValidationKind::CustomMethod => {}
+            | ValidationKind::CustomMethod
+            | ValidationKind::ValidatorClass
+            | ValidationKind::Block => {}
         }
-        settings_layout::group("Validation", rows, cx)
+        rows
     }
 
     fn case_sensitive_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -964,28 +1196,15 @@ impl ValidationDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let run_on_entries = RunOn::ALL
-            .into_iter()
-            .map(|run_on| {
-                let this = cx.weak_entity();
-                DropdownEntry {
-                    label: run_on.label().into(),
-                    on_select: Rc::new(move |_, cx| {
-                        this.update(cx, |this, cx| {
-                            this.run_on = run_on;
-                            cx.notify();
-                        })
-                        .log_err();
-                    }),
-                }
-            })
-            .collect();
-        let mut rows = vec![settings_layout::row(
-            "Message",
-            Some("Leave empty for Rails' default message.".into()),
-            settings_layout::text_input(&self.message_input),
-        )];
-        if self.kind != ValidationKind::CustomMethod {
+        let mut rows = Vec::new();
+        if self.kind.adds_errors() {
+            rows.push(settings_layout::row(
+                "Message",
+                Some("Leave empty for Rails' default message.".into()),
+                settings_layout::text_input(&self.message_input),
+            ));
+        }
+        if self.kind.checks_values() {
             rows.push(settings_layout::row(
                 "Allow nil",
                 Some("Skip the check when the value is nil.".into()),
@@ -1008,21 +1227,51 @@ impl ValidationDialog {
             ));
         }
         rows.push(settings_layout::row(
-            "Run",
-            Some("When the check runs.".into()),
-            settings_layout::dropdown("run-on", self.run_on.label(), run_on_entries, window, cx),
+            "On",
+            Some(
+                "The contexts it runs in, such as create or update. Leave empty to always run."
+                    .into(),
+            ),
+            combo_box(
+                "validation-on",
+                &self.run_on_input,
+                CONTEXTS.iter().map(|context| context.to_string()).collect(),
+                true,
+                window,
+                cx,
+            ),
         ));
         rows.push(settings_layout::row(
             "If",
-            Some("A method. The check only runs when it returns true.".into()),
-            settings_layout::text_input(&self.if_input),
+            Some(
+                "Methods, or a lambda such as -> { published? }. The check only runs when they return true. Leave empty to always run."
+                    .into(),
+            ),
+            combo_box(
+                "validation-if",
+                &self.if_input,
+                self.facts.items(Source::Methods),
+                true,
+                window,
+                cx,
+            ),
         ));
         rows.push(settings_layout::row(
             "Unless",
-            Some("A method. The check is skipped when it returns true.".into()),
-            settings_layout::text_input(&self.unless_input),
+            Some(
+                "Methods, or a lambda. The check is skipped when they return true. Leave empty to always run."
+                    .into(),
+            ),
+            combo_box(
+                "validation-unless",
+                &self.unless_input,
+                self.facts.items(Source::Methods),
+                true,
+                window,
+                cx,
+            ),
         ));
-        if self.kind != ValidationKind::CustomMethod {
+        if self.kind.adds_errors() {
             rows.push(settings_layout::row(
                 "Strict",
                 Some(
@@ -1049,33 +1298,25 @@ impl Focusable for ValidationDialog {
 
 impl Render for ValidationDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let mut items = self.render_validation_section(window, cx);
         items.extend(self.render_options_section(window, cx));
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsValidationDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -1096,9 +1337,9 @@ impl Render for ValidationDialog {
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
-                            )
+                            .start_slot::<Label>(error.map(|error| {
+                                Label::new(error).size(LabelSize::Small).color(Color::Error)
+                            }))
                             .end_slot(
                                 h_flex()
                                     .gap_1()
@@ -1110,6 +1351,7 @@ impl Render for ValidationDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),
@@ -1294,7 +1536,7 @@ mod tests {
         let options = ValidationOptions {
             allow_nil: true,
             allow_blank: true,
-            run_on: RunOn::Create,
+            run_on: "create".to_string(),
             strict: true,
             ..validation(ValidationKind::Presence, "card_number")
         };
@@ -1305,6 +1547,97 @@ mod tests {
                  on: :create, strict: true"
                     .to_string()
             )
+        );
+        let options = ValidationOptions {
+            run_on: "create publish".to_string(),
+            ..validation(ValidationKind::Presence, "title")
+        };
+        assert_eq!(
+            options.code(),
+            Ok("validates :title, presence: true, on: [:create, :publish]".to_string())
+        );
+    }
+
+    #[test]
+    fn test_several_validators() {
+        let options = ValidationOptions {
+            also: vec![ValidationKind::Uniqueness, ValidationKind::Length],
+            maximum: "255".to_string(),
+            message: "is wrong".to_string(),
+            ..validation(ValidationKind::Presence, "email")
+        };
+        assert_eq!(
+            options.code(),
+            Ok("validates :email, presence: { message: \"is wrong\" }, \
+                 uniqueness: { message: \"is wrong\" }, \
+                 length: { maximum: 255, message: \"is wrong\" }"
+                .to_string())
+        );
+        let options = ValidationOptions {
+            also: vec![ValidationKind::Comparison],
+            ..validation(ValidationKind::Numericality, "quantity")
+        };
+        assert_eq!(
+            options.code(),
+            Err("Pick Numericality or Comparison, not both: they share their limits.")
+        );
+        let options = ValidationOptions {
+            also: vec![ValidationKind::Presence],
+            ..validation(ValidationKind::Presence, "email")
+        };
+        assert_eq!(
+            options.code(),
+            Ok("validates :email, presence: true".to_string())
+        );
+    }
+
+    #[test]
+    fn test_validator_class_and_block() {
+        let options = ValidationOptions {
+            validator_class: "EmailValidator".to_string(),
+            if_condition: "-> { email_changed? }".to_string(),
+            allow_nil: true,
+            ..validation(ValidationKind::ValidatorClass, "email")
+        };
+        assert_eq!(
+            options.code(),
+            Ok(
+                "validates_with EmailValidator, attributes: [:email], if: -> { email_changed? }"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            ValidationOptions {
+                validator_class: "email_validator".to_string(),
+                ..validation(ValidationKind::ValidatorClass, "")
+            }
+            .code(),
+            Err("The validator must be a class name, such as EmailValidator.")
+        );
+        let options = ValidationOptions {
+            allow_blank: true,
+            strict: true,
+            ..validation(ValidationKind::Block, "first_name last_name")
+        };
+        assert_eq!(
+            options.code(),
+            Ok(
+                "validates_each :first_name, :last_name, allow_blank: true do |record, attribute, value|\nend"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_values_expression() {
+        let options = ValidationOptions {
+            values: "1..5".to_string(),
+            values_expression: true,
+            ..validation(ValidationKind::Inclusion, "rating")
+        };
+        assert_eq!(
+            options.code(),
+            Ok("validates :rating, inclusion: { in: 1..5 }".to_string())
         );
     }
 
@@ -1326,7 +1659,24 @@ mod tests {
             unless_condition: "status == \"draft\"".to_string(),
             ..validation(ValidationKind::Presence, "card_number")
         };
-        assert_eq!(options.code(), Err("If and Unless take a method name."));
+        assert_eq!(
+            options.code(),
+            Err("If and Unless take method names or a lambda.")
+        );
+
+        let options = ValidationOptions {
+            if_condition: "paid? shipped?".to_string(),
+            unless_condition: "-> { draft? }".to_string(),
+            ..validation(ValidationKind::Presence, "card_number")
+        };
+        assert_eq!(
+            options.code(),
+            Ok(
+                "validates :card_number, presence: true, if: [:paid?, :shipped?], \
+                 unless: -> { draft? }"
+                    .to_string()
+            )
+        );
 
         let options = ValidationOptions {
             method_name: "check_card".to_string(),
@@ -1335,9 +1685,7 @@ mod tests {
         };
         assert_eq!(
             options.code(),
-            Ok("validate :check_card, if: :paid_with_card?\n\n\
-                def check_card\n  errors.add(:base, \"is invalid\")\nend"
-                .to_string())
+            Ok("validate :check_card, if: :paid_with_card?".to_string())
         );
     }
 
@@ -1346,19 +1694,22 @@ mod tests {
         let options = ValidationOptions {
             method_name: "expiration_date_cannot_be_in_the_past".to_string(),
             message: "can't be in the past".to_string(),
-            run_on: RunOn::Update,
+            run_on: "update".to_string(),
             strict: true,
             allow_nil: true,
             ..validation(ValidationKind::CustomMethod, "expiration_date")
         };
         assert_eq!(
             options.code(),
-            Ok(
-                "validate :expiration_date_cannot_be_in_the_past, on: :update\n\n\
-                def expiration_date_cannot_be_in_the_past\n  \
-                errors.add(:expiration_date, \"can't be in the past\")\nend"
-                    .to_string()
-            )
+            Ok("validate :expiration_date_cannot_be_in_the_past, on: :update".to_string())
+        );
+        let options = ValidationOptions {
+            method_name: "check_dates check_totals".to_string(),
+            ..validation(ValidationKind::CustomMethod, "")
+        };
+        assert_eq!(
+            options.code(),
+            Ok("validate :check_dates, :check_totals".to_string())
         );
         assert_eq!(
             validation(ValidationKind::CustomMethod, "").code(),

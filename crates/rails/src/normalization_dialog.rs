@@ -9,7 +9,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    combo_box::select_box,
+    combo_box::combo_box,
     project_facts::{ProjectFacts, Source},
     settings_layout::{self, ScrollingContent},
     validation_dialog::{is_identifier, words},
@@ -172,8 +172,8 @@ impl NormalizationDialog {
         let rows = vec![
             settings_layout::row(
                 "Attributes",
-                Some("Separated by spaces or commas.".into()),
-                select_box(
+                Some("The attributes to normalize.".into()),
+                combo_box(
                     "normalization-attributes",
                     &self.attributes_input,
                     self.facts.items(Source::TypedAttributes),
@@ -220,32 +220,24 @@ impl Focusable for NormalizationDialog {
 
 impl Render for NormalizationDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let items = self.render_normalization_section(window, cx);
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsNormalizationDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -263,7 +255,11 @@ impl Render for NormalizationDialog {
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
+                                error.map(|error| {
+                                    Label::new(error)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error)
+                                }),
                             )
                             .end_slot(
                                 h_flex()
@@ -276,6 +272,7 @@ impl Render for NormalizationDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),

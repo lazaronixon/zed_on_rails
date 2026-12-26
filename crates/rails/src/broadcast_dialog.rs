@@ -11,7 +11,7 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    combo_box::select_box,
+    combo_box::combo_box,
     project_facts::{ProjectFacts, Source},
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, ruby_string},
@@ -244,11 +244,18 @@ impl BroadcastDialog {
             settings_layout::row(
                 "Stream",
                 Some(
-                    "Optional. The method that returns the stream, usually an association. \
-                    Leave it empty to use the record's own stream."
+                    "The method that returns the stream, usually an association. \
+                    Leave empty to use the record's own stream."
                         .into(),
                 ),
-                settings_layout::text_input(&self.stream_input),
+                combo_box(
+                    "broadcast-stream",
+                    &self.stream_input,
+                    self.facts.items(Source::Methods),
+                    false,
+                    window,
+                    cx,
+                ),
             ),
         ];
         if self.broadcast == Broadcast::Changes {
@@ -281,16 +288,18 @@ impl BroadcastDialog {
             ));
             rows.push(settings_layout::row(
                 "Target",
-                Some("Optional. The DOM id new records are added to; the model's plural name by default.".into()),
+                Some(
+                    "The DOM id new records are added to. Leave empty for the model's plural name."
+                        .into(),
+                ),
                 settings_layout::text_input(&self.target_input),
             ));
             rows.push(settings_layout::row(
                 "Partial",
                 Some(
-                    "Optional. The partial rendered for the record; the model's own by default."
-                        .into(),
+                    "The partial rendered for the record. Leave empty for the model's own.".into(),
                 ),
-                select_box(
+                combo_box(
                     "broadcast-partial",
                     &self.partial_input,
                     self.facts.items(Source::Partials),
@@ -316,32 +325,24 @@ impl Focusable for BroadcastDialog {
 
 impl Render for BroadcastDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let items = self.render_broadcast_section(window, cx);
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsBroadcastDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -358,9 +359,9 @@ impl Render for BroadcastDialog {
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
-                            )
+                            .start_slot::<Label>(error.map(|error| {
+                                Label::new(error).size(LabelSize::Small).color(Color::Error)
+                            }))
                             .end_slot(
                                 h_flex()
                                     .gap_1()
@@ -370,6 +371,7 @@ impl Render for BroadcastDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),

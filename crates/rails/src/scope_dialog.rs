@@ -1,15 +1,17 @@
+use std::rc::Rc;
+
 use editor::Editor;
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
     Window,
 };
-use ui::{Modal, ModalFooter, ModalHeader, Switch, ToggleState, prelude::*};
+use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    settings_layout::{self, ScrollingContent},
+    settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::is_identifier,
 };
 
@@ -163,15 +165,35 @@ impl ScopeDialog {
             .log_err();
     }
 
-    fn render_scope_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_scope_section(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let type_label = |default: bool| if default { "Default scope" } else { "Scope" };
+        let type_entries = [false, true]
+            .into_iter()
+            .map(|default| {
+                let this = cx.weak_entity();
+                DropdownEntry {
+                    label: type_label(default).into(),
+                    on_select: Rc::new(move |window, cx| {
+                        this.update(cx, |this, cx| this.set_default(default, window, cx))
+                            .log_err();
+                    }),
+                }
+            })
+            .collect();
         let mut rows = vec![settings_layout::row(
-            "Default scope",
-            Some("Apply the query to every query on the model, with default_scope.".into()),
-            Switch::new("default-scope", self.default.into())
-                .tab_index(0isize)
-                .on_click(cx.listener(|this, state: &ToggleState, window, cx| {
-                    this.set_default(*state == ToggleState::Selected, window, cx)
-                })),
+            "Type",
+            Some(if self.default {
+                "A default_scope applies its query to every query on the model.".into()
+            } else {
+                "A named scope, called on the model.".into()
+            }),
+            settings_layout::dropdown(
+                "scope-type",
+                type_label(self.default),
+                type_entries,
+                window,
+                cx,
+            ),
         )];
         if self.default {
             rows.push(settings_layout::row(
@@ -197,7 +219,7 @@ impl ScopeDialog {
             ));
             rows.push(settings_layout::row(
                 "Arguments",
-                Some("Optional parameters, separated by commas.".into()),
+                Some("The scope's parameters, such as time. Leave empty for none.".into()),
                 settings_layout::text_input(&self.arguments_input),
             ));
             rows.push(settings_layout::row(
@@ -225,46 +247,36 @@ impl Focusable for ScopeDialog {
 }
 
 impl Render for ScopeDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
-        let (headline, description, documentation_page) = if self.default {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
+        let (description, documentation_page) = if self.default {
             (
-                "Insert Default Scope",
                 "Adds an Active Record default_scope at the cursor.",
                 "classes/ActiveRecord/Scoping/Default/ClassMethods.html#method-i-default_scope",
             )
         } else {
             (
-                "Insert Scope",
                 "Adds an Active Record scope at the cursor.",
                 "classes/ActiveRecord/Scoping/Named/ClassMethods.html#method-i-scope",
             )
         };
-        let items = self.render_scope_section(cx);
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = self.render_scope_section(window, cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsScopeDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -274,16 +286,16 @@ impl Render for ScopeDialog {
                 Modal::new("rails-scope", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
-                            .headline(headline)
+                            .headline("Insert Scope")
                             .description(description)
                             .show_dismiss_button(true),
                     )
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
-                            )
+                            .start_slot::<Label>(error.map(|error| {
+                                Label::new(error).size(LabelSize::Small).color(Color::Error)
+                            }))
                             .end_slot(
                                 h_flex()
                                     .gap_1()
@@ -293,6 +305,7 @@ impl Render for ScopeDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),

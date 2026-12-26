@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use editor::Editor;
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, WeakEntity,
-    Window,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Task,
+    WeakEntity, Window,
 };
 use ui::{Modal, ModalFooter, ModalHeader, prelude::*};
 use ui_input::InputField;
@@ -11,6 +11,8 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
+    combo_box::combo_box,
+    project_facts::{ProjectFacts, Source},
     serialize_dialog::is_class_name,
     settings_layout::{self, DropdownEntry, ScrollingContent},
     validation_dialog::{is_identifier, words},
@@ -32,7 +34,7 @@ impl Dependent {
         match self {
             Self::Keep => "Keep",
             Self::Destroy => "Destroy",
-            Self::DestroyAsync => "Destroy later",
+            Self::DestroyAsync => "Destroy in a job",
             Self::Delete => "Delete",
         }
     }
@@ -107,6 +109,8 @@ pub(crate) struct DelegatedTypeDialog {
     touch: bool,
     optional: bool,
     error: Option<SharedString>,
+    facts: ProjectFacts,
+    _load_facts: Task<()>,
 }
 
 impl DelegatedTypeDialog {
@@ -126,6 +130,10 @@ impl DelegatedTypeDialog {
 
     fn new(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
+            facts: ProjectFacts::default(),
+            _load_facts: ProjectFacts::load_into(&editor, cx, |this: &mut Self, facts| {
+                this.facts = facts
+            }),
             editor,
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
@@ -206,8 +214,15 @@ impl DelegatedTypeDialog {
             ),
             settings_layout::row(
                 "Types",
-                Some("The classes it can delegate to, separated by spaces or commas.".into()),
-                settings_layout::text_input(&self.types_input),
+                Some("The classes it can delegate to.".into()),
+                combo_box(
+                    "delegated-types",
+                    &self.types_input,
+                    self.facts.items(Source::Models),
+                    true,
+                    window,
+                    cx,
+                ),
             ),
             settings_layout::row(
                 "Dependent",
@@ -238,7 +253,7 @@ impl DelegatedTypeDialog {
                 ),
             ),
         ];
-        settings_layout::group("Delegated Type", rows, cx)
+        settings_layout::group("Delegated type", rows, cx)
     }
 }
 
@@ -254,32 +269,24 @@ impl Focusable for DelegatedTypeDialog {
 
 impl Render for DelegatedTypeDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let error = self
-            .error
-            .clone()
-            .filter(|_| self.options(cx).code().is_err());
+        let code = self.options(cx).code();
+        let invalid = code.is_err();
+        let error = self.error.clone().filter(|_| invalid);
         let items = self.render_delegated_type_section(window, cx);
-        let items = settings_layout::with_code_preview(items, self.options(cx).code(), cx);
+        let items = settings_layout::with_code_preview(items, code, cx);
         let items = self.content.render(items, cx);
         v_flex()
             .key_context("RailsDelegatedTypeDialog")
             .track_focus(&self.focus_handle)
+            .tab_group()
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
                 window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
                 window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
                 this.content.reveal_focused(window, cx);
             }))
             .elevation_3(cx)
@@ -297,7 +304,11 @@ impl Render for DelegatedTypeDialog {
                     .footer(
                         ModalFooter::new()
                             .start_slot::<Label>(
-                                error.map(|error| Label::new(error).color(Color::Error)),
+                                error.map(|error| {
+                                    Label::new(error)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error)
+                                }),
                             )
                             .end_slot(
                                 h_flex()
@@ -310,6 +321,7 @@ impl Render for DelegatedTypeDialog {
                                     .child(
                                         Button::new("insert", "Insert")
                                             .style(ButtonStyle::Subtle)
+                                            .disabled(invalid)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.insert(window, cx)
                                             })),
