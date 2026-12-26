@@ -13,8 +13,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use editor::{Editor, SelectionEffects, scroll::Autoscroll};
 use gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, ScrollHandle,
-    Subscription, Task, WeakEntity, Window,
+    App, ClickEvent, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Render,
+    ScrollHandle, Subscription, Task, WeakEntity, Window,
 };
 use language::{Buffer, BufferEvent, Point};
 use lsp::LanguageServer;
@@ -38,6 +38,9 @@ const SYNTAX_TREE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for typing to pause before asking Ruby LSP again.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
 const SERVER_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How many times to look for Ruby LSP, which takes a while to start in a
+/// large project, before saying it isn't running.
+const SERVER_RETRIES: usize = 60;
 /// How long to wait for Ruby LSP to receive an edit it answered too early for.
 const STALE_RETRY_DELAY: Duration = Duration::from_millis(300);
 const STALE_RETRIES: usize = 10;
@@ -146,7 +149,11 @@ fn parse_location(location: &str, line_starts: &[usize]) -> Option<Range<usize>>
 /// sits in the field's column, and the nodes of a list four columns right of
 /// it, so the open node a line belongs to is the innermost one at least four
 /// columns left of it.
-fn parse_syntax_tree(ast: &str, line_starts: &[usize]) -> Option<SyntaxNode> {
+///
+/// Returns `None` when a location's text, which Prism prints after it as in
+/// `message_loc: (2,2)-(2,11) = "resources"`, isn't what `text` holds there:
+/// the tree is then of an older version of the text.
+fn parse_syntax_tree(ast: &str, text: &str, line_starts: &[usize]) -> Option<SyntaxNode> {
     // Each open node, with the column of its `@`.
     let mut stack: Vec<(usize, SyntaxNode)> = Vec::new();
     let mut root = None;
@@ -211,6 +218,13 @@ fn parse_syntax_tree(ast: &str, line_starts: &[usize]) -> Option<SyntaxNode> {
                 Some((name, value)) => (name, value.trim()),
                 None => (content, ""),
             };
+            if let Some((location, source)) = value.split_once(" = ")
+                && let Some(range) = parse_location(location, line_starts)
+                && let Some(source) = ruby_string_literal(source)
+                && text.get(range) != Some(source.as_str())
+            {
+                return None;
+            }
             if let Some((_, node)) = stack.last_mut() {
                 node.fields.push(SyntaxField {
                     name: name.to_string(),
@@ -222,6 +236,29 @@ fn parse_syntax_tree(ast: &str, line_starts: &[usize]) -> Option<SyntaxNode> {
     }
     close_until(&mut stack, &mut root, |_| false);
     root
+}
+
+/// The string a double-quoted Ruby literal, as `String#inspect` writes it,
+/// stands for, or `None` when it uses an escape this doesn't read.
+fn ruby_string_literal(literal: &str) -> Option<String> {
+    let inner = literal.strip_prefix('"')?.strip_suffix('"')?;
+    let mut result = String::with_capacity(inner.len());
+    let mut characters = inner.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            result.push(character);
+            continue;
+        }
+        match characters.next()? {
+            'n' => result.push('\n'),
+            't' => result.push('\t'),
+            'r' => result.push('\r'),
+            'e' => result.push('\u{1b}'),
+            escaped @ ('"' | '\\' | '#') => result.push(escaped),
+            _ => return None,
+        }
+    }
+    Some(result)
 }
 
 // The routes
@@ -298,6 +335,16 @@ impl RouteEntry {
     fn has_block(&self) -> bool {
         self.block_end_line.is_some()
     }
+
+    /// Whether it is the `else` or `elsif` of the entry it is in, which can
+    /// only change with it.
+    fn is_branch(&self) -> bool {
+        is_branch(&self.keyword)
+    }
+}
+
+fn is_branch(keyword: &str) -> bool {
+    matches!(keyword, "else" | "elsif")
 }
 
 /// A routes file as Ruby LSP last parsed it.
@@ -317,7 +364,7 @@ pub(crate) struct RoutesFile {
 /// older version of it.
 pub(crate) fn routes_from_syntax_tree(ast: &str, text: &str) -> Option<RoutesFile> {
     let starts = line_starts(text);
-    let program = parse_syntax_tree(ast, &starts)?;
+    let program = parse_syntax_tree(ast, text, &starts)?;
     if program.kind != "ProgramNode" || program.range.as_ref()?.end > text.len() {
         return None;
     }
@@ -356,6 +403,31 @@ pub(crate) fn routes_from_syntax_tree(ast: &str, text: &str) -> Option<RoutesFil
 fn route_entry(node: &SyntaxNode, text: &str, starts: &[usize]) -> Option<RouteEntry> {
     let range = node.range.clone()?;
     let statement = text.get(range.clone())?;
+    let statements = node
+        .child("statements")
+        .map_or(&[][..], |statements| statements.statements());
+    // A statement with an `if` or `unless` after it, such as `mount Engine,
+    // at: "/path" if Rails.env.development?`, is that statement, which only
+    // takes the condition along when it is moved or deleted.
+    if matches!(node.kind.as_str(), "IfNode" | "UnlessNode")
+        && let [inner] = statements
+        && inner
+            .range
+            .as_ref()
+            .is_some_and(|inner| inner.start == range.start)
+    {
+        let mut entry = route_entry(inner, text, starts)?;
+        let condition = one_line(text.get(entry.range.end..range.end)?);
+        entry.header = format!("{} {condition}", entry.header);
+        entry.range = range;
+        return Some(entry);
+    }
+    // The `elsif` or `else` of an `if`, `unless` or `case`, which shows as a
+    // block of its own inside it.
+    let branch = node
+        .child("subsequent")
+        .or_else(|| node.child("consequent"))
+        .or_else(|| node.child("else_clause"));
     let (keyword, block, body) = match node.call_name() {
         Some(name) => {
             let block = node
@@ -372,10 +444,7 @@ fn route_entry(node: &SyntaxNode, text: &str, starts: &[usize]) -> Option<RouteE
                 .next()
                 .unwrap_or_default()
                 .to_string();
-            let body = node
-                .child("statements")
-                .map_or(&[][..], |statements| statements.statements());
-            (keyword, None, body)
+            (keyword, None, statements)
         }
     };
     // A call that doesn't start with its own name is a call on a receiver,
@@ -397,20 +466,27 @@ fn route_entry(node: &SyntaxNode, text: &str, starts: &[usize]) -> Option<RouteE
         (Some(block), _) => block.range.as_ref()?.start,
         // `if`, `unless` and the like keep their body on the lines below the
         // first, so the first line is what they are.
-        (None, None) if !body.is_empty() => {
-            range.start + statement.find('\n').unwrap_or(statement.len())
-        }
-        (None, _) => range.end,
+        (None, None) => range.start + statement.find('\n').unwrap_or(statement.len()),
+        (None, Some(_)) => range.end,
     };
     let header_range =
         range.start..range.start + text.get(range.start..header_end)?.trim_end().len();
-    let block_end_line = match block {
-        Some(block) => block_end_line(block, text, starts),
-        None if !body.is_empty() => {
+    let block_end_line = match (block, branch) {
+        (Some(block), _) => block_end_line(block, text, starts),
+        // Routes added to an `if` with an `else` go before the `else`.
+        (None, Some(branch)) => {
+            let branch_start = branch.range.as_ref()?.start;
+            let line = line_start(starts, branch_start);
+            let only_whitespace_before = text
+                .get(line..branch_start)
+                .is_some_and(|before| before.trim().is_empty());
+            (line > header_range.end && only_whitespace_before).then_some(line)
+        }
+        (None, None) if !body.is_empty() || is_branch(&keyword) => {
             let end_line = line_start(starts, range.end.saturating_sub(1));
             (end_line > header_range.end).then_some(end_line)
         }
-        None => None,
+        (None, None) => None,
     };
     let arguments = match node.call_name() {
         Some(_) => route_arguments(node, keyword_range.end, text)?,
@@ -421,6 +497,7 @@ fn route_entry(node: &SyntaxNode, text: &str, starts: &[usize]) -> Option<RouteE
     };
     let children = body
         .iter()
+        .chain(branch)
         .map(|statement| route_entry(statement, text, starts))
         .collect::<Option<Vec<_>>>()?;
     Some(RouteEntry {
@@ -1495,14 +1572,36 @@ fn properties(entry: &RouteEntry, text: &str) -> Vec<Property> {
         positional_property(&entry.keyword),
         arguments.positional.as_slice(),
     ) {
-        (Some((name, kind)), []) if arguments.rocket.is_none() => rows.push(Property {
-            name,
-            other_name: None,
-            kind,
-            written_as: kind.value_kind(),
-            target: PropertyTarget::MissingPositional,
-            display: String::new(),
-        }),
+        (Some((name, kind)), []) if arguments.rocket.is_none() => {
+            // `root to: "home#index"` and `scope path: "/admin"` set it as an
+            // option instead.
+            let option = arguments.options.iter().find(|option| option.key == name);
+            rows.push(match option {
+                Some(option) => Property {
+                    name,
+                    other_name: None,
+                    kind: if option.value.kind == kind.value_kind() {
+                        kind
+                    } else {
+                        PropertyKind::Ruby
+                    },
+                    written_as: option.value.kind,
+                    target: PropertyTarget::Option {
+                        option: option.range.clone(),
+                        value: option.value.range.clone(),
+                    },
+                    display: display_value(&option.value, text),
+                },
+                None => Property {
+                    name,
+                    other_name: None,
+                    kind,
+                    written_as: kind.value_kind(),
+                    target: PropertyTarget::MissingPositional,
+                    display: String::new(),
+                },
+            });
+        }
         (Some((name, PropertyKind::SymbolList)), values)
             if values.iter().all(|value| value.kind == ValueKind::Symbol) =>
         {
@@ -1571,7 +1670,10 @@ fn properties(entry: &RouteEntry, text: &str) -> Vec<Property> {
         });
     }
     for option in &arguments.options {
-        if known.iter().any(|(name, _)| *name == option.key) {
+        let shown = rows
+            .iter()
+            .any(|row| row.other_name.is_none() && row.name == option.key);
+        if shown || known.iter().any(|(name, _)| *name == option.key) {
             continue;
         }
         rows.push(Property {
@@ -1765,6 +1867,9 @@ const NOT_SET: &str = "Not set";
 
 const ROUTING_GUIDE: &str = "https://guides.rubyonrails.org/routing.html";
 
+const BRANCH_ERROR: &str =
+    "An `else` or `elsif` belongs to its `if`. Move or delete the `if` instead.";
+
 fn property_description(name: &str) -> &'static str {
     match name {
         "method" => "The kind of route this is.",
@@ -1885,7 +1990,19 @@ fn edited_header(
     let header = entry.header_range.clone();
     let mut result = String::new();
     let mut cursor = header.start;
-    for (range, replacement) in edits {
+    for (mut range, replacement) in edits {
+        // Neighboring options each take the comma between them when they are
+        // removed, so a removal can start inside the one before it.
+        // The removal then takes the comma after it instead.
+        if range.start < cursor && replacement.is_empty() {
+            range.start = cursor.min(range.end);
+            if let Some(rest) = text
+                .get(range.end..header.end)
+                .and_then(|after| after.trim_start().strip_prefix(','))
+            {
+                range.end = header.end - rest.trim_start().len();
+            }
+        }
         if range.start < cursor || range.end > header.end {
             continue;
         }
@@ -1894,7 +2011,7 @@ fn edited_header(
         cursor = range.end;
     }
     result.push_str(&text[cursor..header.end]);
-    result
+    result.trim_end().to_string()
 }
 
 /// The dialog that edits `entry`, whose preview is the route's new text.
@@ -1935,7 +2052,10 @@ enum Status {
 
 /// A route dragged in the structure tree.
 #[derive(Clone)]
-struct DraggedRoute(Vec<usize>);
+struct DraggedRoute {
+    editor: EntityId,
+    path: Vec<usize>,
+}
 
 /// What shows under the pointer while dragging a route.
 struct DragPreview {
@@ -2047,29 +2167,61 @@ impl RoutesEditor {
                 cx.background_executor().timer(REFRESH_DEBOUNCE).await;
             }
             let mut stale_answers = 0;
+            let mut server_waits = 0;
             loop {
                 let request = this.update(cx, |this, cx| {
-                    let server = this.ruby_lsp_server(cx)?;
                     let buffer = this.buffer.read(cx);
-                    let path = buffer.file()?.as_local()?.abs_path(cx);
-                    let uri = lsp::Uri::from_file_path(&path).ok()?;
+                    let Some(path) = buffer
+                        .file()
+                        .and_then(|file| file.as_local())
+                        .map(|file| file.abs_path(cx))
+                    else {
+                        return Err("The Routes Editor reads routes files on this computer only.");
+                    };
+                    let Ok(uri) = lsp::Uri::from_file_path(&path) else {
+                        return Err("The routes file's path can't be sent to Ruby LSP.");
+                    };
                     let version = buffer.version();
                     let text = buffer.text();
+                    let Some(server) = this.ruby_lsp_server(cx) else {
+                        return Ok(None);
+                    };
                     let answer = server.request::<ShowSyntaxTree>(
                         serde_json::json!({ "textDocument": { "uri": uri } }),
                         SYNTAX_TREE_TIMEOUT,
                     );
-                    Some((version, text, answer))
+                    Ok(Some((version, text, answer)))
                 });
                 let Ok(request) = request else {
                     return;
                 };
+                let request = match request {
+                    Ok(request) => request,
+                    Err(error) => {
+                        this.update(cx, |this, cx| {
+                            this.status = Status::Failed(error.into());
+                            cx.notify();
+                        })
+                        .log_err();
+                        return;
+                    }
+                };
                 let Some((version, text, answer)) = request else {
+                    server_waits += 1;
+                    let given_up = server_waits > SERVER_RETRIES;
                     let waiting = this.update(cx, |this, cx| {
-                        this.status = Status::WaitingForServer;
+                        this.status = if given_up {
+                            Status::Failed(
+                                "Ruby LSP isn't running for this file. Check that the ruby-lsp \
+                                 gem is installed and that Ruby LSP is enabled for Ruby."
+                                    .into(),
+                            )
+                        } else {
+                            Status::WaitingForServer
+                        };
                         cx.notify();
                     });
-                    if waiting.is_err() {
+                    if waiting.is_err() || given_up {
                         return;
                     }
                     cx.background_executor().timer(SERVER_RETRY_DELAY).await;
@@ -2181,8 +2333,17 @@ impl RoutesEditor {
         }
     }
 
-    fn insert_code(&mut self, target: &InsertTarget, code: &str, cx: &mut Context<Self>) {
-        let Some((text, routes)) = self.current_routes(cx) else {
+    fn insert_code(
+        &mut self,
+        version: &clock::Global,
+        target: &InsertTarget,
+        code: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .current_routes(cx)
+            .filter(|_| self.buffer.read(cx).version() == *version);
+        let Some((text, routes)) = current else {
             self.show_error(
                 "The routes changed while the dialog was open. Add the route again.".to_string(),
                 cx,
@@ -2206,11 +2367,23 @@ impl RoutesEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Where it goes is read from the routes as they are now, and only
+        // holds while the file stays as it is.
+        if self.current_routes(cx).is_none() {
+            self.show_error(
+                "The routes are still being read. Try again in a moment.".to_string(),
+                cx,
+            );
+            return;
+        }
+        let version = self.buffer.read(cx).version();
         let target = self.target_for(self.selected.as_deref());
         let this = cx.weak_entity();
         let insert: InsertHandler = Rc::new(move |code, _, cx| {
-            this.update(cx, |this, cx| this.insert_code(&target, &code, cx))
-                .log_err();
+            this.update(cx, |this, cx| {
+                this.insert_code(&version, &target, &code, cx)
+            })
+            .log_err();
         });
         let workspace = self.workspace.clone();
         // A dialog with nothing to ask inserts right away, which updates this
@@ -2284,10 +2457,14 @@ impl RoutesEditor {
         if onto.starts_with(from) {
             return;
         }
-        let target = self.target_for(Some(onto));
         let Some((text, routes)) = self.current_routes(cx) else {
             return;
         };
+        if entry_at(&routes.entries, from).is_some_and(RouteEntry::is_branch) {
+            self.show_error(BRANCH_ERROR.to_string(), cx);
+            return;
+        }
+        let target = self.target_for(Some(onto));
         match relocate_edit(&text, routes, from, &target) {
             Ok((edits, statement_start)) => {
                 self.added_at = Some(statement_start);
@@ -2309,6 +2486,10 @@ impl RoutesEditor {
         let Some(entry) = entry_at(&routes.entries, &path) else {
             return;
         };
+        if entry.is_branch() {
+            self.show_error(BRANCH_ERROR.to_string(), cx);
+            return;
+        }
         let range = entry_lines(&text, entry);
         self.apply_edit(range, String::new(), cx);
         self.selected = None;
@@ -2318,6 +2499,9 @@ impl RoutesEditor {
         let Some(path) = self.selected.clone() else {
             return;
         };
+        if !self.can_move(offset) {
+            return;
+        }
         let Some((text, routes)) = self.current_routes(cx) else {
             return;
         };
@@ -2472,12 +2656,16 @@ impl RoutesEditor {
             return false;
         };
         let siblings = if parent.is_empty() {
-            routes.entries.len()
+            &routes.entries[..]
         } else {
-            entry_at(&routes.entries, parent).map_or(0, |entry| entry.children.len())
+            entry_at(&routes.entries, parent).map_or(&[][..], |entry| &entry.children[..])
         };
-        last.checked_add_signed(offset)
-            .is_some_and(|index| index < siblings)
+        // An `else` stays at the end of its `if`.
+        let movable = |index: usize| siblings.get(index).is_some_and(|entry| !entry.is_branch());
+        movable(*last)
+            && last
+                .checked_add_signed(offset)
+                .is_some_and(|index| movable(index))
     }
 
     fn render_add_route(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2579,7 +2767,6 @@ impl RoutesEditor {
             .trim()
             .to_string();
         let icon = icon_for(&entry.keyword);
-        let url = self.urls_of(&path).and_then(|urls| urls.shown.clone());
         let keyword = SharedString::from(entry.keyword.clone());
         h_flex()
             .id(SharedString::from(format!("route-{path:?}")))
@@ -2605,14 +2792,23 @@ impl RoutesEditor {
                     }
                 }
             }))
-            .on_drag(DraggedRoute(path.clone()), move |_, _, _, cx| {
-                cx.new(|_| DragPreview {
-                    icon,
-                    label: keyword.clone(),
-                })
-            })
+            .on_drag(
+                DraggedRoute {
+                    editor: cx.entity_id(),
+                    path: path.clone(),
+                },
+                move |_, _, _, cx| {
+                    cx.new(|_| DragPreview {
+                        icon,
+                        label: keyword.clone(),
+                    })
+                },
+            )
             .on_drop(cx.listener(move |this, dragged: &DraggedRoute, _, cx| {
-                this.relocate(&dragged.0, &path, cx);
+                // Its path is one in the file of the tab it came from.
+                if dragged.editor == cx.entity_id() {
+                    this.relocate(&dragged.path, &path, cx);
+                }
             }))
             .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
             .child(
@@ -2629,14 +2825,6 @@ impl RoutesEditor {
                         .truncate(),
                 ),
             )
-            .when_some(url, |row, url| {
-                row.child(
-                    Label::new(url)
-                        .size(LabelSize::Small)
-                        .color(Color::Accent)
-                        .buffer_font(cx),
-                )
-            })
             .into_any_element()
     }
 
@@ -3027,6 +3215,137 @@ end
         assert_eq!(routes_from_syntax_tree(AST, &renamed), None);
         let shorter = TEXT.replace("namespace :admin\n", "");
         assert_eq!(routes_from_syntax_tree(AST, &shorter), None);
+        // Every statement still ends between words, but the strings moved.
+        let spaced = TEXT.replace("get \"up\"", "get  \"up\"");
+        assert_eq!(routes_from_syntax_tree(AST, &spaced), None);
+    }
+
+    const CONDITIONAL_TEXT: &str = include_str!("../test_data/conditional_routes.rb");
+    const CONDITIONAL_AST: &str = include_str!("../test_data/conditional_routes.ast");
+
+    /// The dialog's values for `properties` as they are, with `changes`.
+    fn dialog_values(
+        properties: &[Property],
+        changes: &[(&'static str, OptionValue)],
+    ) -> OptionValues {
+        let mut values = properties
+            .iter()
+            .map(|property| {
+                let value = match property.kind {
+                    PropertyKind::Boolean => OptionValue::Switch(property.display == "true"),
+                    PropertyKind::Choice(_) if property.display.is_empty() => {
+                        OptionValue::Choice(NOT_SET.to_string())
+                    }
+                    PropertyKind::Choice(_) => OptionValue::Choice(property.display.clone()),
+                    _ => OptionValue::Text(property.display.clone()),
+                };
+                (property.name, value)
+            })
+            .collect::<Vec<_>>();
+        for (name, change) in changes {
+            match values.iter_mut().find(|(key, _)| key == name) {
+                Some((_, value)) => *value = change.clone(),
+                None => values.push((name, change.clone())),
+            }
+        }
+        OptionValues(values)
+    }
+
+    fn edited(entry: &RouteEntry, changes: &[(&'static str, OptionValue)]) -> String {
+        let properties = editable_properties(entry, CONDITIONAL_TEXT);
+        let values = dialog_values(&properties, changes);
+        edited_header(CONDITIONAL_TEXT, entry, &properties, &values)
+    }
+
+    #[test]
+    fn test_conditional_routes() {
+        let routes = routes_from_syntax_tree(CONDITIONAL_AST, CONDITIONAL_TEXT)
+            .expect("the tree fits the text");
+        let keywords = routes
+            .entries
+            .iter()
+            .map(|entry| entry.keyword.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(keywords, ["root", "mount", "if", "scope"]);
+
+        let mount = &routes.entries[1];
+        assert_eq!(
+            mount.header,
+            "mount Letter::Engine, at: \"/letters\" if Rails.env.development?"
+        );
+        assert!(CONDITIONAL_TEXT[mount.range.clone()].ends_with("development?"));
+        assert_eq!(
+            edited(mount, &[("at", OptionValue::Text("/mail".to_string()))]),
+            "mount Letter::Engine, at: \"/mail\""
+        );
+        assert_eq!(
+            routes
+                .urls
+                .get(&vec![1])
+                .and_then(|urls| urls.shown.clone()),
+            Some("/letters".to_string())
+        );
+
+        let condition = &routes.entries[2];
+        let children = condition
+            .children
+            .iter()
+            .map(|entry| entry.keyword.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(children, ["get", "else"]);
+        assert!(condition.children[1].is_branch());
+        assert_eq!(
+            condition.children[1].children[0].header,
+            "get \"b\", to: \"b#show\""
+        );
+        let insertion = insert_edit(
+            CONDITIONAL_TEXT,
+            &routes,
+            &InsertTarget::Inside(vec![2]),
+            "get \"c\"",
+        )
+        .expect("it can be added");
+        let text = apply(CONDITIONAL_TEXT, vec![(insertion.range, insertion.text)]);
+        assert_eq!(line(&text, 6), "    get \"c\"");
+        assert_eq!(line(&text, 7), "  else");
+    }
+
+    #[test]
+    fn test_edit_option_written_main_values() {
+        let routes = routes_from_syntax_tree(CONDITIONAL_AST, CONDITIONAL_TEXT)
+            .expect("the tree fits the text");
+        let root = &routes.entries[0];
+        let to = properties(root, CONDITIONAL_TEXT)
+            .into_iter()
+            .find(|property| property.name == "to")
+            .expect("root shows where it goes");
+        assert_eq!(to.display, "home#index");
+        assert_eq!(
+            edited(root, &[("to", OptionValue::Text("pages#home".to_string()))]),
+            "root to: \"pages#home\""
+        );
+
+        let scope = &routes.entries[3];
+        assert_eq!(
+            edited(
+                scope,
+                &[
+                    ("module", OptionValue::Text(String::new())),
+                    ("as", OptionValue::Text(String::new())),
+                ],
+            ),
+            "scope path: \"x\""
+        );
+        assert_eq!(
+            edited(
+                scope,
+                &[
+                    ("as", OptionValue::Text(String::new())),
+                    ("path", OptionValue::Text(String::new())),
+                ],
+            ),
+            "scope module: \"admin\""
+        );
     }
 
     #[test]
