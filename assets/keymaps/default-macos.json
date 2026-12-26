@@ -1824,17 +1824,23 @@
       "alt-down": "routes_editor::MoveRouteDown",
       "backspace": "routes_editor::DeleteRoute",
       "delete": "routes_editor::DeleteRoute",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
     },
   },
   {
     "context": "RailsGemfileEditor && not_editing",
     "use_key_equivalents": true,
     "bindings": {
-      "enter": "gemfile_editor::EditGem",
+      "enter": "gemfile_editor::ConfirmGem",
       "alt-up": "gemfile_editor::MoveGemUp",
       "alt-down": "gemfile_editor::MoveGemDown",
       "backspace": "gemfile_editor::DeleteGem",
       "delete": "gemfile_editor::DeleteGem",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
     },
   },
   {
@@ -1844,6 +1850,8 @@
       "enter": "database_editor::EditConnection",
       "backspace": "database_editor::DeleteConnection",
       "delete": "database_editor::DeleteConnection",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
     },
   },
   {
@@ -1906,9 +1914,12 @@
     "context": "RailsConfigEditor && not_editing",
     "use_key_equivalents": true,
     "bindings": {
-      "enter": "config_editor::EditSetting",
+      "enter": "config_editor::ConfirmSetting",
       "backspace": "config_editor::DeleteSetting",
       "delete": "config_editor::DeleteSetting",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
     },
   },
   {
@@ -1916,8 +1927,11 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "locale_editor::EditTranslation",
-      "backspace": "locale_editor::RemoveTranslation",
-      "delete": "locale_editor::RemoveTranslation",
+      "backspace": "locale_editor::DeleteTranslation",
+      "delete": "locale_editor::DeleteTranslation",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+      "cmd-f": "search::FocusSearch",
     },
   },
 ]

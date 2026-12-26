@@ -337,23 +337,14 @@ impl Declaration {
         options_dialog::open_insert(workspace, self.spec(), self.documentation_url(), window, cx);
     }
 
-    /// Opens the dialog, which hands its code to `insert` instead of writing
-    /// it at the cursor.
-    pub(crate) fn open_with(
-        &'static self,
-        workspace: &mut Workspace,
-        insert: options_dialog::InsertHandler,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) {
-        options_dialog::open_insert_with(
-            workspace,
-            self.spec(),
-            self.documentation_url(),
-            insert,
-            window,
-            cx,
-        );
+    /// The fields of its dialog, for a dialog that holds those of several.
+    pub(crate) fn fields(&self) -> Vec<OptionField> {
+        (self.fields)()
+    }
+
+    /// The code its dialog's `values` write.
+    pub(crate) fn code(&self, values: &OptionValues) -> Code {
+        (self.build)(values)
     }
 
     fn spec(&self) -> OptionsSpec {
