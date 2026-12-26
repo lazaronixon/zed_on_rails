@@ -2936,6 +2936,9 @@ impl Render for RoutesEditor {
             .collect::<Vec<_>>();
         v_flex()
             .size_full()
+            // The pane puts its toolbar above the item, so the item has to
+            // shrink to fit under it rather than keep its content's height.
+            .min_h_0()
             .key_context(key_context)
             .track_focus(&self.focus_handle)
             .bg(colors.editor_background)
