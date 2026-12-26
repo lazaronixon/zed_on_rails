@@ -1104,6 +1104,25 @@ fn entry_urls(entry: &RouteEntry, scope: &UrlScope, text: &str) -> (EntryUrls, U
     (result, inner)
 }
 
+/// Why a resource answers no URLs, which Rails allows without a warning.
+fn no_urls_reason(entry: &RouteEntry, text: &str) -> Option<&'static str> {
+    match entry.keyword.as_str() {
+        "resource"
+            if option_names(entry, "only", text)
+                .is_some_and(|only| only.iter().any(|action| action == "index")) =>
+        {
+            Some(
+                "It answers no URLs: a singular resource has no index action. \
+                 Use resources for one with an index.",
+            )
+        }
+        "resource" | "resources" => {
+            Some("It answers no URLs: its only: and except: leave out every action.")
+        }
+        _ => None,
+    }
+}
+
 // Structural edits
 
 /// The bytes an entry takes as whole lines: from the comments right above it
@@ -2910,9 +2929,26 @@ impl RoutesEditor {
     /// The URLs the selected route answers, in the columns of Rails' routes
     /// page.
     fn render_urls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let urls = self.urls_of(self.selected.as_deref()?)?;
+        let path = self.selected.as_deref()?;
+        let urls = self.urls_of(path)?;
         if urls.urls.is_empty() {
-            return None;
+            let entry = entry_at(&self.routes.as_ref()?.1.entries, path)?;
+            let reason = no_urls_reason(entry, &self.buffer.read(cx).text())?;
+            return Some(
+                h_flex()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border)
+                    .bg(cx.theme().colors().panel_background)
+                    .child(
+                        Label::new(reason)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            );
         }
         let colors = cx.theme().colors();
         let (border, border_variant, background) = (
