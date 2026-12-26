@@ -27,9 +27,9 @@ use crate::{
 
 pub(crate) struct OptionField {
     kind: FieldKind,
-    /// The choice field, by key, and the choices of it under which this field
-    /// shows; it always shows when `None`.
-    shown_when: Option<(&'static str, &'static [&'static str])>,
+    /// The choice or text field, by key, and the values of it under which
+    /// this field shows; it always shows when `None`.
+    shown_when: Option<(&'static str, ShownWhen)>,
     /// For a text field drawn as a select: where its items come from, whether
     /// it holds several of them, and the kind of select.
     suggestions: Option<(Source, bool, SelectKind)>,
@@ -39,10 +39,16 @@ pub(crate) struct OptionField {
     /// For a text field: the text field, by key, whose value gives this
     /// field's placeholder, and how.
     placeholder_from: Option<(&'static str, PlaceholderFrom)>,
+    /// For a text field: the text field, by key, whose value gives this
+    /// field's text, and how.
+    text_from: Option<(&'static str, PlaceholderFrom)>,
 }
 
 /// The placeholder a text field shows for the value of another field.
 pub(crate) type PlaceholderFrom = Rc<dyn Fn(&str) -> String>;
+
+/// Whether a field shows for another field's choice, or its text, trimmed.
+pub(crate) type ShownWhen = Rc<dyn Fn(&str) -> bool>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectKind {
@@ -117,7 +123,20 @@ impl OptionField {
             suggestions: None,
             initial: None,
             placeholder_from: None,
+            text_from: None,
         }
+    }
+
+    /// Fills this text field with the text `text` makes of the value of the
+    /// text field `key`, as that value changes, while it is empty or still
+    /// holds the text it was last filled with.
+    pub(crate) fn text_from(
+        mut self,
+        key: &'static str,
+        text: impl Fn(&str) -> String + 'static,
+    ) -> Self {
+        self.text_from = Some((key, Rc::new(text)));
+        self
     }
 
     /// Gives this text field the placeholder `placeholder` makes of the
@@ -257,7 +276,19 @@ impl OptionField {
         key: &'static str,
         choices: &'static [&'static str],
     ) -> Self {
-        self.shown_when = Some((key, choices));
+        self.shown_when = Some((key, Rc::new(move |choice| choices.contains(&choice))));
+        self
+    }
+
+    /// Shows this field only while the choice of the choice field `key`, or
+    /// the text of the text field `key`, meets `condition`; hidden, it holds
+    /// no value.
+    pub(crate) fn shown_if(
+        mut self,
+        key: &'static str,
+        condition: impl Fn(&str) -> bool + 'static,
+    ) -> Self {
+        self.shown_when = Some((key, Rc::new(condition)));
         self
     }
 
@@ -447,6 +478,9 @@ pub(crate) struct OptionsDialog {
     picked: Vec<Vec<String>>,
     /// The placeholders set from other fields' values, by field index.
     placeholders: Vec<(usize, String)>,
+    /// For the fields filled from another field's value, by index: the value
+    /// last filled from, and the text filled in.
+    filled: Vec<(usize, String, String)>,
     error: Option<&'static str>,
     project_root: Option<PathBuf>,
     facts: ProjectFacts,
@@ -561,6 +595,7 @@ impl OptionsDialog {
             lists,
             picked,
             placeholders: Vec::new(),
+            filled: Vec::new(),
             error: None,
             project_root,
             facts: ProjectFacts::default(),
@@ -620,12 +655,12 @@ impl OptionsDialog {
 
     /// Whether the field at `index` shows, given the choices made so far. A
     /// field that depends on a hidden choice field is hidden too.
-    fn is_shown(&self, index: usize) -> bool {
-        let Some((key, shown_choices)) = self
+    fn is_shown(&self, index: usize, cx: &App) -> bool {
+        let Some((key, condition)) = self
             .spec
             .fields
             .get(index)
-            .and_then(|field| field.shown_when)
+            .and_then(|field| field.shown_when.as_ref())
         else {
             return true;
         };
@@ -633,16 +668,22 @@ impl OptionsDialog {
             .fields
             .iter()
             .enumerate()
-            .find(|(choice_index, field)| field.key() == key && *choice_index != index)
-            .filter(|(choice_index, _)| self.is_shown(*choice_index))
+            .find(|(choice_index, field)| field.key() == *key && *choice_index != index)
+            .filter(|(choice_index, _)| self.is_shown(*choice_index, cx))
             .and_then(|(choice_index, field)| match &field.kind {
                 FieldKind::Choice { choices, .. } => self
                     .selections
                     .get(choice_index)
-                    .and_then(|selection| choices.get(*selection)),
+                    .and_then(|selection| choices.get(*selection))
+                    .cloned(),
+                FieldKind::Text { .. } => self
+                    .inputs
+                    .get(choice_index)
+                    .and_then(Option::as_ref)
+                    .map(|input| input.read(cx).text(cx).trim().to_string()),
                 _ => None,
             })
-            .is_some_and(|choice| shown_choices.contains(&choice.as_str()))
+            .is_some_and(|value| condition(&value))
     }
 
     fn list_rows(&self, index: usize, columns: &[ListColumn], cx: &App) -> Vec<Vec<String>> {
@@ -850,6 +891,44 @@ impl OptionsDialog {
         }
     }
 
+    /// Refills the fields that follow another field's value when that value
+    /// changed, leaving alone any text typed in them.
+    fn update_filled_fields(&mut self, values: &OptionValues, window: &mut Window, cx: &mut App) {
+        for (index, field) in self.spec.fields.iter().enumerate() {
+            let Some((source, text)) = &field.text_from else {
+                continue;
+            };
+            let Some(input) = self.inputs.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            let source_value = values.text(source);
+            let last = self
+                .filled
+                .iter()
+                .find(|(field, _, _)| *field == index)
+                .map(|(_, value, filled)| (value.clone(), filled.clone()));
+            if last
+                .as_ref()
+                .is_some_and(|(value, _)| value == source_value)
+            {
+                continue;
+            }
+            let current = input.read(cx).text(cx);
+            let untouched = current.trim().is_empty()
+                || last.as_ref().is_some_and(|(_, filled)| *filled == current);
+            let mut filled = last.map(|(_, filled)| filled).unwrap_or_default();
+            if untouched {
+                filled = text(source_value);
+                if filled != current {
+                    let editor = input.read(cx).editor().clone();
+                    editor.set_text(&filled, window, cx);
+                }
+            }
+            self.filled.retain(|(field, _, _)| *field != index);
+            self.filled.push((index, source_value.to_string(), filled));
+        }
+    }
+
     fn values(&self, cx: &App) -> OptionValues {
         OptionValues(
             self.spec
@@ -858,7 +937,7 @@ impl OptionsDialog {
                 .enumerate()
                 // A hidden field's value is left out, so what was typed in it
                 // before its choice changed doesn't reach the command.
-                .filter(|(index, _)| self.is_shown(*index))
+                .filter(|(index, _)| self.is_shown(*index, cx))
                 .map(|(index, field)| {
                     let value = match &field.kind {
                         FieldKind::Text { .. } => OptionValue::Text(
@@ -1084,12 +1163,15 @@ impl OptionsDialog {
     }
 
     fn render_fields(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let shown = (0..self.spec.fields.len())
+            .map(|index| self.is_shown(index, cx))
+            .collect::<Vec<_>>();
         let rows = self
             .spec
             .fields
             .iter()
             .enumerate()
-            .filter(|(index, _)| self.is_shown(*index))
+            .filter(|(index, _)| shown.get(*index).copied().unwrap_or(false))
             .map(|(index, field)| match &field.kind {
                 FieldKind::Text {
                     key,
@@ -1244,7 +1326,7 @@ impl Focusable for OptionsDialog {
         self.inputs
             .iter()
             .enumerate()
-            .filter(|(index, _)| self.is_shown(*index))
+            .filter(|(index, _)| self.is_shown(*index, cx))
             .find_map(|(_, input)| input.as_ref())
             .or_else(|| self.lists.iter().find_map(ListState::first_input))
             .map(|input| input.read(cx).focus_handle(cx))
@@ -1256,6 +1338,7 @@ impl Render for OptionsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let values = self.values(cx);
         self.update_placeholders(&values, window, cx);
+        self.update_filled_fields(&values, window, cx);
         let command = (self.spec.build)(&values);
         let can_run = command.is_ok();
         let items = self.render_fields(window, cx);

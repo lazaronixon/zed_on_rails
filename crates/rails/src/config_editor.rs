@@ -5,7 +5,7 @@
 //! Settings are edited, added and deleted in dialogs that change only their
 //! own lines.
 
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc, sync::LazyLock};
 
 use anyhow::Result;
 use gpui::{
@@ -25,6 +25,7 @@ use workspace::{
 };
 
 use crate::options_dialog::{self, DialogCommand, InsertHandler, OptionField, OptionsSpec};
+use crate::project_facts::Source;
 
 actions!(
     config_editor,
@@ -44,45 +45,462 @@ const GENERAL: &str = "General";
 const COLUMN_COUNT: usize = 3;
 /// The widths of Setting and Value; Description takes the rest of the row.
 const COLUMN_WIDTHS: [Pixels; COLUMN_COUNT - 1] = [px(300.), px(280.)];
-/// The values offered for settings that take one of a few, by the setting's
-/// name after `config.`.
-const VALUE_CHOICES: &[(&str, &[&str])] = &[
-    (
-        "cache_store",
-        &[
-            ":memory_store",
-            ":null_store",
-            ":file_store",
-            ":mem_cache_store",
-            ":redis_cache_store",
-            ":solid_cache_store",
-        ],
-    ),
-    (
-        "log_level",
-        &[":debug", ":info", ":warn", ":error", ":fatal", ":unknown"],
-    ),
-    (
-        "active_support.deprecation",
-        &[":log", ":stderr", ":raise", ":notify", ":silence"],
-    ),
-    (
-        "active_record.migration_error",
-        &[":page_load", ":app_start", "false"],
-    ),
-    (
-        "action_dispatch.show_exceptions",
-        &[":all", ":rescuable", ":none"],
-    ),
-    (
-        "action_mailer.delivery_method",
-        &[":smtp", ":sendmail", ":file", ":test"],
-    ),
-    (
-        "active_job.queue_adapter",
-        &[":async", ":inline", ":solid_queue", ":sidekiq", ":test"],
-    ),
-];
+
+/// The kind of value a setting Rails knows takes.
+#[derive(Debug, PartialEq, Eq)]
+enum KnownValue {
+    /// `true` or `false`.
+    Boolean,
+    /// One of a few values.
+    Choices(Vec<&'static str>),
+    /// Any Ruby, such as the example given.
+    Ruby(&'static str),
+}
+
+/// A setting from the Rails configuration guide.
+struct KnownSetting {
+    /// Its name after `config.`.
+    path: &'static str,
+    value: KnownValue,
+    description: &'static str,
+}
+
+/// The settings the Rails configuration guide documents that are assigned,
+/// in its order: name after `config.` | BOOL, CHOICES or RUBY | the choices,
+/// or an example of the Ruby | what it does.
+const KNOWN_SETTINGS_TABLE: &str = r##"
+add_autoload_paths_to_load_path | BOOL | | Whether autoload paths are added to the load path; false is recommended with Zeitwerk.
+allow_concurrency | BOOL | | Whether requests run concurrently; set false only if the code is not thread safe.
+asset_host | RUBY | "cdn.example.com" | Host used for assets, useful when a CDN serves them.
+assume_ssl | BOOL | | Makes the app treat every request as HTTPS, for use behind an SSL-terminating proxy.
+autoflush_log | BOOL | | Whether log output is written immediately instead of being buffered.
+autoload_once_paths | RUBY | [] | Paths whose autoloaded constants are not wiped on each reload.
+autoload_paths | RUBY | [] | Paths Rails autoloads constants from; changing them is discouraged since Rails 6.
+beginning_of_week | CHOICES | :monday, :tuesday, :wednesday, :thursday, :friday, :saturday, :sunday | The default beginning of the week for the application.
+cache_classes | BOOL | | Old setting equal to the inverse of enable_reloading, kept for compatibility.
+cache_store | CHOICES | :memory_store, :file_store, :mem_cache_store, :null_store, :redis_cache_store, :solid_cache_store | Which store backs Rails.cache.
+colorize_logging | BOOL | | Whether log output uses ANSI color codes.
+consider_all_requests_local | BOOL | | Whether errors show detailed debugging information in the HTTP response.
+console | RUBY | Pry | The class used as the console when running bin/rails console.
+content_security_policy_nonce_auto | BOOL | | Whether CSP nonces are added automatically.
+content_security_policy_nonce_directives | RUBY | %w[ script-src style-src ] | Which CSP directives receive nonces.
+content_security_policy_nonce_generator | RUBY | ->(request) { SecureRandom.base64(16) } | Generates the CSP nonce value.
+content_security_policy_report_only | BOOL | | Whether CSP violations are only reported instead of blocked.
+credentials.content_path | RUBY | "config/credentials/production.yml.enc" | Path of the encrypted credentials file.
+credentials.key_path | RUBY | "config/credentials/production.key" | Path of the encrypted credentials key file.
+debug_exception_response_format | CHOICES | :api, :default | Response format for errors in development; :api for API-only apps by default.
+disable_sandbox | BOOL | | Whether starting a console in sandbox mode is prohibited, to avoid long sessions.
+dom_testing_default_html_version | CHOICES | :html4, :html5 | Whether test helpers parse HTML with the HTML4 or HTML5 parser by default.
+eager_load | BOOL | | Whether all registered eager load namespaces are loaded at boot.
+eager_load_paths | RUBY | ["app/services"] | Paths eager loaded at boot when eager_load is true; defaults to every app folder.
+enable_reloading | BOOL | | Whether application classes are reloaded between web requests when they change.
+encoding | RUBY | "UTF-8" | The application-wide encoding.
+exceptions_app | RUBY | MyExceptionsApp | Rack app that ShowExceptions calls when an exception happens.
+file_watcher | RUBY | ActiveSupport::EventedFileUpdateChecker | Class used to detect file changes when reload_classes_only_on_change is set.
+filter_parameters | RUBY | [:passw, :secret, :token] | Parameter names filtered out of logs and out of Active Record inspect output.
+filter_redirect | RUBY | ["s3.amazonaws.com", /private-match/] | Redirect URLs, as strings or regexps, filtered out of application logs.
+force_ssl | BOOL | | Forces all requests over HTTPS and makes https the default URL protocol.
+helpers_paths | RUBY | ["lib/helpers"] | Additional paths from which view helpers are loaded.
+host_authorization | RUBY | { exclude: ->(request) { request.path == "/up" } } | Options for the HostAuthorization middleware, such as excluded requests.
+javascript_path | RUBY | "javascript" | Path of the app's JavaScript, relative to the app directory.
+log_file_size | RUBY | 104_857_600 | Maximum size of the Rails log file in bytes.
+log_formatter | RUBY | ActiveSupport::Logger::SimpleFormatter.new | Formatter used by the Rails logger.
+log_level | CHOICES | :debug, :info, :warn, :error, :fatal, :unknown | How verbose the Rails logger is; :info in production, :debug elsewhere by default.
+log_tags | RUBY | [:request_id] | Request details, such as request id or subdomain, added as tags to log lines.
+logger | RUBY | ActiveSupport::Logger.new(STDOUT) | The logger used for Rails.logger and related Active Record logging.
+precompile_filter_parameters | BOOL | | Whether filter_parameters is precompiled up front for faster filtering.
+public_file_server.enabled | BOOL | | Whether Rails serves static files from public; set false if the web server should.
+railties_order | RUBY | [:all] | The order in which Railties and engines are loaded.
+rake_eager_load | BOOL | | Whether the application is eager loaded when running Rake tasks.
+relative_url_root | RUBY | "/app1" | Path prefix used when the app is deployed to a subdirectory.
+reload_classes_only_on_change | BOOL | | Whether reloading happens only when tracked files change; ignored if reloading is off.
+require_master_key | BOOL | | Whether the app refuses to boot without a master key.
+sandbox_by_default | BOOL | | Whether the Rails console starts in sandbox mode unless --no-sandbox is given.
+secret_key_base | RUBY | ENV["SECRET_KEY_BASE"] | Fallback secret for the key generator; credentials are recommended instead.
+server_timing | BOOL | | Whether the ServerTiming middleware adds performance headers to responses.
+silence_healthcheck_path | RUBY | "/up" | Health check path whose requests are kept out of the logs.
+ssl_options | RUBY | {} | Options for the ActionDispatch::SSL middleware.
+time_zone | RUBY | "Central Time (US & Canada)" | The application's default time zone, which also makes Active Record zone aware.
+yjit | RUBY | { stats: true } | Enables YJIT on Ruby 3.3 and later; can also take a hash of YJIT options.
+assets.css_compressor | CHOICES | :yui | CSS compressor; sass-rails sets the default and :yui is the listed alternative.
+assets.js_compressor | CHOICES | :terser, :closure, :uglifier, :yui | JavaScript compressor, each option needing its matching gem.
+assets.gzip | BOOL | | Whether gzipped copies of compiled assets are created alongside plain ones.
+assets.paths | RUBY | ["vendor/assets/fonts"] | Extra directories searched when looking up assets.
+assets.precompile | RUBY | ["admin.css", "admin.js"] | Extra assets precompiled by assets:precompile.
+assets.unknown_asset_fallback | BOOL | | Controls pipeline behavior when a requested asset is missing from the pipeline.
+assets.prefix | RUBY | "/assets" | URL prefix from which assets are served.
+assets.manifest | RUBY | "public/assets/manifest.json" | Full path of the asset precompiler's manifest file.
+assets.digest | BOOL | | Whether asset names include SHA256 fingerprints.
+assets.debug | BOOL | | Whether asset concatenation and compression are disabled.
+assets.version | RUBY | "1.0" | String mixed into the hash so all assets are recompiled when it changes.
+assets.compile | BOOL | | Whether live Sprockets compilation is enabled in production.
+assets.logger | RUBY | Logger.new(STDOUT) | Logger for asset requests; false turns off asset request logging.
+assets.quiet | BOOL | | Whether logging of asset requests is disabled.
+i18n.available_locales | RUBY | [:en, :es] | Permitted locales for the app; defaults to all locale keys found in locale files.
+i18n.default_locale | RUBY | :en | The default locale used for internationalization.
+i18n.enforce_available_locales | BOOL | | Whether locales missing from available_locales raise an error.
+i18n.load_path | RUBY | Rails.root.glob("config/locales/**/*.{yml,rb}") | Where Rails looks for locale files.
+i18n.raise_on_missing_translations | CHOICES | true, false, :strict | Whether missing translations raise; :strict also raises in models.
+i18n.fallbacks | RUBY | true | Fallback locales for missing translations; can be true, a list or a per-locale hash.
+active_model.i18n_customize_full_message | BOOL | | Whether locale files can override the format used by full error messages.
+active_record.logger | RUBY | ActiveSupport::Logger.new(STDOUT) | Logger passed to new database connections; nil disables logging.
+active_record.primary_key_prefix_type | CHOICES | nil, :table_name, :table_name_with_underscore | How primary key columns are named; nil keeps the default id name.
+active_record.table_name_prefix | RUBY | "northwest_" | A string prepended to all table names.
+active_record.table_name_suffix | RUBY | "_northwest" | A string appended to all table names.
+active_record.schema_migrations_table_name | RUBY | "schema_migrations" | Name of the schema migrations table.
+active_record.internal_metadata_table_name | RUBY | "ar_internal_metadata" | Name of the internal metadata table.
+active_record.protected_environments | RUBY | ["production"] | Environments where destructive actions are prohibited.
+active_record.pluralize_table_names | BOOL | | Whether model class names map to plural table names.
+active_record.default_timezone | CHOICES | :utc, :local | Whether dates read from the database are treated as UTC or local time.
+active_record.schema_format | CHOICES | :ruby, :sql | Format used when dumping the database schema to a file.
+active_record.error_on_ignored_order | BOOL | | Whether an ignored order in a batch query raises an error instead of warning.
+active_record.timestamped_migrations | BOOL | | Whether migrations are named with timestamps instead of serial numbers.
+active_record.automatically_invert_plural_associations | BOOL | | Whether inverse association lookups also try plural association names.
+active_record.validate_migration_timestamps | BOOL | | Whether migrations dated more than a day ahead raise an error.
+active_record.db_warnings_action | CHOICES | :ignore, :log, :raise, :report | What happens on SQL warnings; a custom proc is also accepted.
+active_record.db_warnings_ignore | RUBY | [/Invalid utf8mb4 character string/, "1062"] | Warning codes or messages to ignore, given as strings or regexps.
+active_record.migration_error | CHOICES | :page_load, :app_start, false | Raises an error when migrations are pending.
+active_record.migration_strategy | RUBY | CustomMigrationStrategy | Class that performs the schema statements used inside migrations.
+active_record.schema_versions_formatter | RUBY | CustomSchemaVersionsFormatter | Class that formats the version rows written by the schema dumper.
+active_record.lock_optimistically | BOOL | | Whether Active Record uses optimistic locking.
+active_record.cache_timestamp_format | RUBY | :usec | Format of the timestamp value used in cache keys.
+active_record.record_timestamps | BOOL | | Whether create and update operations set timestamps on records.
+active_record.partial_inserts | BOOL | | Whether new records insert only attributes that differ from the defaults.
+active_record.partial_updates | BOOL | | Whether updates write only changed attributes; pair it with optimistic locking.
+active_record.maintain_test_schema | BOOL | | Whether the test database schema is kept in sync with the schema file.
+active_record.dump_schema_after_migration | BOOL | | Whether the schema file is dumped after running migrations.
+active_record.dump_schemas | CHOICES | :schema_search_path, :all | Which schemas are dumped; comma-separated schema names also work.
+active_record.before_committed_on_all_records | BOOL | | Whether before_committed callbacks run on every enrolled copy of a record.
+active_record.belongs_to_required_by_default | BOOL | | Whether belongs_to associations are required, so records fail validation without them.
+active_record.belongs_to_required_validates_foreign_key | BOOL | | Whether required belongs_to validation checks only the foreign key columns.
+active_record.marshalling_format_version | CHOICES | 6.1, 7.1 | Marshal format for records; 7.1 is faster but unreadable by Rails older than 7.1.
+active_record.action_on_strict_loading_violation | CHOICES | :raise, :log | Whether strict loading violations raise an exception or are logged.
+active_record.strict_loading_by_default | BOOL | | Whether strict loading mode is enabled by default.
+active_record.strict_loading_mode | CHOICES | :all, :n_plus_one_only | Which strict loading violations are reported.
+active_record.index_nested_attribute_errors | BOOL | | Whether errors for nested has_many records are shown with their index.
+active_record.use_schema_cache_dump | BOOL | | Whether schema information is read from the schema cache dump file.
+active_record.cache_versioning | BOOL | | Whether cache_key stays stable while the changing part moves into cache_version.
+active_record.collection_cache_versioning | BOOL | | Lets relation cache keys be reused by moving changing data into the cache version.
+active_record.has_many_inversing | BOOL | | Whether traversing belongs_to also sets the inverse on has_many associations.
+active_record.automatic_scope_inversing | BOOL | | Whether inverse_of is inferred automatically for associations with a scope.
+active_record.destroy_association_async_job | RUBY | ActiveRecord::DestroyAssociationAsyncJob | Job class used to destroy associated records in the background.
+active_record.destroy_association_async_batch_size | RUBY | nil | Maximum records destroyed per background job for dependent destroy_async.
+active_record.queues.destroy | RUBY | nil | Active Job queue for destroy jobs; nil uses the default queue.
+active_record.enumerate_columns_in_select_statements | BOOL | | Whether SELECT statements list columns explicitly instead of using a wildcard.
+active_record.verify_foreign_keys_for_fixtures | BOOL | | Whether foreign keys are checked after test fixtures load; PostgreSQL and SQLite only.
+active_record.raise_on_assign_to_attr_readonly | BOOL | | Whether assigning attr_readonly attributes raises instead of being silently ignored.
+active_record.run_commit_callbacks_on_first_saved_instances_in_transaction | BOOL | | Whether transaction callbacks run on the first saving instance, not the freshest.
+active_record.default_column_serializer | RUBY | nil | Serializer for serialize and store columns that do not name one.
+active_record.run_after_transaction_callbacks_in_order_defined | BOOL | | Whether after_commit callbacks run in the order they are defined.
+active_record.query_log_tags_enabled | BOOL | | Whether adapter-level SQL query comments are added; disables prepared statements.
+active_record.query_log_tags | RUBY | [:application, :controller, :action, :job] | Key/value tags inserted as SQL comments.
+active_record.query_log_tags_format | CHOICES | :sqlcommenter, :legacy | Formatter used for query log tags.
+active_record.cache_query_log_tags | BOOL | | Whether query log tags are cached for the lifetime of a request or job.
+active_record.query_log_tags_prepend_comment | BOOL | | Whether query log comments go at the start of the query instead of the end.
+active_record.schema_cache_ignored_tables | RUBY | ["ar_internal_metadata"] | Tables, as names or regexps, left out of the schema cache.
+active_record.verbose_query_logs | BOOL | | Whether source locations of queries are logged below each query.
+active_record.sqlite3_adapter_strict_strings_by_default | BOOL | | Whether SQLite runs in strict strings mode, which disables double-quoted literals.
+active_record.postgresql_adapter_decode_dates | BOOL | | Whether PostgreSQL date columns are decoded into Date objects.
+active_record.async_query_executor | CHOICES | nil, :global_thread_pool, :multi_thread_pool | Pool for async queries; nil runs load_async in the foreground.
+active_record.global_executor_concurrency | RUBY | 4 | How many async queries can run at once with the global thread pool.
+active_record.yaml_column_permitted_classes | RUBY | [Symbol] | Extra classes permitted when loading YAML columns safely.
+active_record.use_yaml_unsafe_load | BOOL | | Whether YAML columns may use unsafe_load.
+active_record.raise_int_wider_than_64bit | BOOL | | Whether an integer wider than 64 bits raises in the PostgreSQL adapter.
+active_record.generate_secure_token_on | CHOICES | :create, :initialize | When has_secure_token values are generated.
+active_record.permanent_connection_checkout | CHOICES | :disallowed, :deprecated, true | Whether ActiveRecord::Base.connection raises, warns, or does neither.
+active_record.database_cli | RUBY | { postgresql: "pgcli", mysql: %w[ mycli mysql ] } | Command-line tool per database used by bin/rails dbconsole.
+active_record.use_legacy_signed_id_verifier | CHOICES | :generate_and_verify, :verify, false | Whether signed IDs use legacy verifier options or the unified message verifiers.
+active_record.attributes_for_inspect | RUBY | [:id] | The attributes inspect shows.
+active_record.encryption.support_unencrypted_data | BOOL | | Whether unencrypted data can be read; false makes it raise errors.
+active_record.encryption.extend_queries | BOOL | | Whether queries on deterministic attributes also match older encrypted values.
+active_record.encryption.encrypt_fixtures | BOOL | | Whether encryptable attributes in fixtures are encrypted when loaded.
+active_record.encryption.store_key_references | BOOL | | Whether encrypted messages store a key reference for faster decryption.
+active_record.encryption.add_to_filter_parameters | BOOL | | Whether encrypted attribute names are added to filter_parameters.
+active_record.encryption.excluded_from_filter_parameters | RUBY | [] | Parameters left unfiltered even when encrypted attribute names are filtered.
+active_record.encryption.validate_column_size | BOOL | | Whether a column size validation guards against huge, compressible payloads.
+active_record.encryption.primary_key | RUBY | ENV["AR_ENCRYPTION_PRIMARY_KEY"] | Keys used to derive root encryption keys; credentials are the preferred source.
+active_record.encryption.deterministic_key | RUBY | ENV["AR_ENCRYPTION_DETERMINISTIC_KEY"] | Key or keys for deterministic encryption; credentials are the preferred source.
+active_record.encryption.key_derivation_salt | RUBY | ENV["AR_ENCRYPTION_KEY_DERIVATION_SALT"] | Salt used when deriving keys; credentials are the preferred source.
+active_record.encryption.forced_encoding_for_deterministic_encryption | RUBY | Encoding::UTF_8 | Encoding forced on deterministically encrypted attributes; nil disables it.
+active_record.encryption.hash_digest_class | RUBY | OpenSSL::Digest::SHA256 | Digest algorithm used by Active Record Encryption.
+active_record.encryption.support_sha1_for_non_deterministic_encryption | BOOL | | Whether data encrypted with a SHA-1 digest can still be decrypted.
+active_record.encryption.compressor | RUBY | Zlib | Compressor for encrypted payloads; any class with deflate and inflate works.
+active_record.protocol_adapters | RUBY | { mysql: "trilogy" } | Maps URL protocols to database adapters, such as mysql to trilogy.
+active_record.deprecated_associations_options | RUBY | { mode: :notify, backtrace: true } | Mode and backtrace settings for accessing deprecated associations.
+active_record.raise_on_missing_required_finder_order_columns | BOOL | | Whether order-dependent finders like first raise when no order column exists.
+action_controller.asset_host | RUBY | "cdn.example.com" | Asset host, needed only if it differs from the Action Mailer setting.
+action_controller.perform_caching | BOOL | | Whether Action Controller caching features run; off in development, on in production.
+action_controller.default_static_extension | RUBY | ".html" | Extension used for cached pages.
+action_controller.include_all_helpers | BOOL | | Whether all view helpers are available everywhere, not just in their own controller.
+action_controller.logger | RUBY | Logger.new(STDOUT) | Logger for Action Controller messages; nil disables logging.
+action_controller.request_forgery_protection_token | RUBY | :authenticity_token | Parameter name used for the CSRF token.
+action_controller.allow_forgery_protection | BOOL | | Whether CSRF protection is enabled; off in test by default.
+action_controller.forgery_protection_origin_check | BOOL | | Whether the Origin header is checked against the site as extra CSRF defense.
+action_controller.per_form_csrf_tokens | BOOL | | Whether CSRF tokens are valid only for the method and action they were made for.
+action_controller.default_protect_from_forgery | BOOL | | Whether forgery protection is added to ActionController::Base by default.
+action_controller.relative_url_root | RUBY | "/app1" | Subdirectory prefix; defaults to the app-wide relative_url_root.
+action_controller.permit_all_parameters | BOOL | | Whether all parameters are permitted for mass assignment by default.
+action_controller.action_on_unpermitted_parameters | CHOICES | false, :log, :raise | What happens to parameters that were not explicitly permitted.
+action_controller.always_permitted_parameters | RUBY | ["controller", "action"] | Parameter names that are always permitted.
+action_controller.enable_fragment_cache_logging | BOOL | | Whether fragment cache reads and writes are logged in verbose form.
+action_controller.raise_on_missing_callback_actions | BOOL | | Whether a callback naming a missing action raises an error.
+action_controller.raise_on_open_redirects | BOOL | | Whether redirects to external hosts raise; deprecated for action_on_open_redirect.
+action_controller.action_on_open_redirect | CHOICES | :log, :notify, :raise | How redirects to external hosts are handled.
+action_controller.action_on_path_relative_redirect | CHOICES | :log, :notify, :raise | How path-relative redirects that may be unsafe are handled.
+action_controller.log_query_tags_around_actions | BOOL | | Whether controller context for query tags is updated automatically around actions.
+action_controller.wrap_parameters_by_default | BOOL | | Enables JSON parameter wrapping, replacing the old wrap_parameters initializer.
+action_controller.allowed_redirect_hosts | RUBY | ["example.com"] | Hosts that redirect_to may send users to without raising an error.
+action_controller.escape_json_responses | BOOL | | Whether JSON responses escape HTML and characters invalid in JavaScript.
+action_dispatch.cookies_serializer | CHOICES | :marshal, :json, :json_allow_marshal, :message_pack, :message_pack_allow_marshal, :hybrid | Serializer used for cookie values.
+action_dispatch.debug_exception_log_level | RUBY | :error | Log level for uncaught exceptions logged by the DebugExceptions middleware.
+action_dispatch.default_headers | RUBY | { "X-Frame-Options" => "SAMEORIGIN" } | HTTP headers set by default on every response.
+action_dispatch.default_charset | RUBY | nil | Default character set for all renders.
+action_dispatch.tld_length | RUBY | 1 | Top-level domain length used when parsing host names.
+action_dispatch.domain_extractor | RUBY | CustomDomainExtractor | Object that splits host names into domain and subdomain parts.
+action_dispatch.ignore_accept_header | BOOL | | Whether the Accept header is ignored when determining the request format.
+action_dispatch.x_sendfile_header | RUBY | "X-Sendfile" | Server-specific header for accelerated file sending, such as on Apache.
+action_dispatch.http_auth_salt | RUBY | "http authentication" | Salt used for HTTP authentication.
+action_dispatch.signed_cookie_salt | RUBY | "signed cookie" | Salt used for signed cookies.
+action_dispatch.encrypted_cookie_salt | RUBY | "encrypted cookie" | Salt used for encrypted cookies.
+action_dispatch.encrypted_signed_cookie_salt | RUBY | "signed encrypted cookie" | Salt used for signed encrypted cookies.
+action_dispatch.authenticated_encrypted_cookie_salt | RUBY | "authenticated encrypted cookie" | Salt used for authenticated encrypted cookies.
+action_dispatch.encrypted_cookie_cipher | RUBY | "aes-256-gcm" | Cipher used for encrypted cookies.
+action_dispatch.signed_cookie_digest | RUBY | "SHA1" | Digest used for signed cookies.
+action_dispatch.use_authenticated_cookie_encryption | BOOL | | Whether cookies use AES-256-GCM instead of the older AES-256-CBC cipher.
+action_dispatch.use_cookies_with_metadata | BOOL | | Whether cookies are written with their purpose metadata embedded.
+action_dispatch.perform_deep_munge | BOOL | | Whether deep_munge runs on request parameters.
+action_dispatch.rescue_responses | RUBY | { "MyAuthenticationError" => :unauthorized } | Maps exception class names to HTTP status symbols.
+action_dispatch.cookies_same_site_protection | CHOICES | nil, :lax, :strict | Default SameSite attribute for cookies; nil omits it, and a proc is also accepted.
+action_dispatch.ssl_default_redirect_status | RUBY | 308 | HTTP status used when redirecting non-GET requests from HTTP to HTTPS.
+action_dispatch.log_rescued_responses | BOOL | | Whether exceptions mapped in rescue_responses are logged.
+action_dispatch.show_exceptions | CHOICES | :all, :rescuable, :none | Which exceptions render error pages; :none raises all of them.
+action_dispatch.strict_freshness | BOOL | | Whether the ETag takes precedence over Last-Modified when both are present.
+action_dispatch.always_write_cookie | BOOL | | Whether cookies are written even when the request is not secure, SSL, or onion.
+action_dispatch.verbose_redirect_logs | BOOL | | Whether the source location of redirects is logged below the relevant lines.
+action_view.cache_template_loading | BOOL | | Whether templates are cached instead of reloaded on each request.
+action_view.field_error_proc | RUBY | ->(html_tag, _instance) { html_tag } | Proc that generates the HTML wrapping fields with Active Model errors.
+action_view.default_form_builder | RUBY | "MyFormBuilder" | Form builder used by default; a string loads it after initialization.
+action_view.logger | RUBY | Logger.new(STDOUT) | Logger for Action View messages; nil disables logging.
+action_view.erb_trim_mode | RUBY | "-" | ERB trimming mode; any other value turns off trimming of tail spaces and newlines.
+action_view.frozen_string_literal | BOOL | | Whether templates compile with the frozen string literal magic comment.
+action_view.embed_authenticity_token_in_remote_forms | BOOL | | Whether remote forms embed the authenticity token; off by default.
+action_view.prefix_partial_path_with_controller_namespace | BOOL | | Whether partials in namespaced controllers are looked up in a matching subdirectory.
+action_view.automatically_disable_submit_tag | BOOL | | Whether submit_tag disables itself when clicked.
+action_view.debug_missing_translation | BOOL | | Whether missing translation keys are wrapped in a span tag.
+action_view.form_with_generates_remote_forms | BOOL | | Whether form_with generates remote forms.
+action_view.form_with_generates_ids | BOOL | | Whether form_with generates ids on inputs.
+action_view.default_enforce_utf8 | BOOL | | Whether forms include a hidden tag that forces old Internet Explorer to submit UTF-8.
+action_view.image_loading | CHOICES | nil, "lazy", "eager" | Default loading attribute for images rendered by image_tag.
+action_view.image_decoding | RUBY | nil | Default decoding attribute for images rendered by image_tag.
+action_view.annotate_rendered_view_with_filenames | BOOL | | Whether rendered views are annotated with their template file names.
+action_view.preload_links_header | BOOL | | Whether asset include tags generate a preload link header.
+action_view.button_to_generates_button_tag | BOOL | | Whether button_to always renders a button tag inside the form.
+action_view.apply_stylesheet_media_default | BOOL | | Whether stylesheet_link_tag uses screen media when none is given.
+action_view.prepend_content_exfiltration_prevention | BOOL | | Whether form_tag and button_to prepend HTML that guards against content capture.
+action_view.sanitizer_vendor | CHOICES | Rails::HTML4::Sanitizer, Rails::HTML5::Sanitizer | HTML sanitizer used by Action View; the default parses HTML5 from 7.1 on.
+action_view.remove_hidden_field_autocomplete | BOOL | | Whether hidden inputs omit the autocomplete off attribute.
+action_view.render_tracker | CHOICES | :regex, :ruby | Strategy for tracking dependencies between templates.
+action_mailbox.logger | RUBY | ActiveSupport::Logger.new(STDOUT) | Logger used by Action Mailbox; defaults to Rails.logger.
+action_mailbox.incinerate_after | RUBY | 30.days | How long processed inbound emails are kept before they are destroyed.
+action_mailbox.queues.incineration | RUBY | nil | Active Job queue for incineration jobs; nil uses the default queue.
+action_mailbox.queues.routing | RUBY | nil | Active Job queue for routing jobs; nil uses the default queue.
+action_mailbox.storage_service | RUBY | :amazon | Active Storage service used to upload emails; nil uses the default service.
+action_mailer.asset_host | RUBY | "cdn.example.com" | Host for mailer assets, needed only if it differs from the controller setting.
+action_mailer.logger | RUBY | Logger.new(STDOUT) | Logger for Action Mailer messages; nil disables logging.
+action_mailer.smtp_settings | RUBY | { address: "smtp.example.com", port: 587, enable_starttls: true } | Options for the SMTP delivery method, such as address, port, and credentials.
+action_mailer.smtp_timeout | RUBY | 5 | Default open and read timeouts in seconds for SMTP requests.
+action_mailer.sendmail_settings | RUBY | { location: "/usr/sbin/sendmail", arguments: %w[ -i ] } | Options for the sendmail delivery method.
+action_mailer.file_settings | RUBY | { location: "tmp/mails", extension: ".eml" } | Options for the file delivery method, such as where files are saved.
+action_mailer.raise_delivery_errors | BOOL | | Whether a failed email delivery raises an error.
+action_mailer.delivery_method | CHOICES | :smtp, :sendmail, :file, :test | Delivery method used to send mail.
+action_mailer.perform_deliveries | BOOL | | Whether mail is actually delivered; often turned off in tests.
+action_mailer.default_options | RUBY | { from: "noreply@example.com" } | Default options such as from or reply_to applied to every mailer.
+action_mailer.default_url_options | RUBY | { host: "example.com" } | The host and port of the links in emails.
+action_mailer.observers | RUBY | ["MailObserver"] | Observers notified when mail is delivered.
+action_mailer.interceptors | RUBY | ["MailInterceptor"] | Interceptors called before mail is sent.
+action_mailer.preview_interceptors | RUBY | ["MyPreviewMailInterceptor"] | Interceptors called before mail is previewed.
+action_mailer.show_previews | BOOL | | Whether mailer previews are shown; true by default in development.
+action_mailer.perform_caching | BOOL | | Whether mailer templates perform fragment caching.
+action_mailer.deliver_later_queue_name | RUBY | nil | Active Job queue for the default delivery job; nil uses the default queue.
+action_mailer.delivery_job | RUBY | "ActionMailer::MailDeliveryJob" | The job class used to deliver mail.
+active_support.bare | BOOL | | Whether loading active_support/all at boot is skipped.
+active_support.test_order | CHOICES | :random, :sorted | Order in which test cases run.
+active_support.escape_html_entities_in_json | BOOL | | Whether HTML entities are escaped during JSON serialization.
+active_support.use_standard_json_time_format | BOOL | | Whether dates serialize to ISO 8601 format.
+active_support.time_precision | RUBY | 3 | Precision of JSON encoded time values.
+active_support.hash_digest_class | RUBY | OpenSSL::Digest::SHA256 | Digest class for non-sensitive digests, such as the ETag header.
+active_support.key_generator_hash_digest_class | RUBY | OpenSSL::Digest::SHA256 | Digest class for deriving secrets from the secret base, such as for cookies.
+active_support.use_authenticated_message_encryption | BOOL | | Whether AES-256-GCM replaces AES-256-CBC as the default message cipher.
+active_support.message_serializer | CHOICES | :marshal, :json, :json_allow_marshal, :message_pack, :message_pack_allow_marshal | Default serializer for message encryptors and verifiers.
+active_support.use_message_serializer_for_metadata | BOOL | | Whether message data and metadata are serialized together for speed.
+active_support.cache_format_version | CHOICES | 7.0, 7.1 | Serialization format used for cache entries.
+active_support.deprecation | CHOICES | :log, :stderr, :raise, :notify, :silence | How deprecation warnings behave.
+active_support.disallowed_deprecation | CHOICES | :raise, :log, :stderr, :notify, :silence | How disallowed deprecation warnings behave, mainly in development and test.
+active_support.disallowed_deprecation_warnings | RUBY | ["Old API is deprecated"] | Deprecation warnings the app treats as disallowed, so they can fail hard.
+active_support.report_deprecations | BOOL | | When false, disables all deprecation warnings from the application's deprecators.
+active_support.isolation_level | CHOICES | :thread, :fiber | Locality of most Rails internal state; use :fiber with fiber-based servers.
+active_support.executor_around_test_case | BOOL | | Whether test cases are wrapped in the executor so they behave like requests.
+active_support.raise_on_invalid_cache_expiration_time | BOOL | | Whether an invalid expires_in or expires_at on cache calls raises an error.
+active_support.event_reporter_context_store | RUBY | nil | Custom context store class for the Event Reporter; nil uses the default store.
+active_support.escape_js_separators_in_json | BOOL | | Whether U+2028 and U+2029 are escaped in generated JSON.
+active_job.queue_adapter | CHOICES | :async, :inline, :solid_queue, :sidekiq, :test | Backend adapter for queuing jobs.
+active_job.default_queue_name | RUBY | "default" | Name of the default queue.
+active_job.queue_name_prefix | RUBY | Rails.env | Prefix added to all queue names; blank and unused by default.
+active_job.queue_name_delimiter | RUBY | "_" | Separator placed between the prefix and the queue name.
+active_job.logger | RUBY | Logger.new(STDOUT) | Logger for Active Job messages; nil disables logging.
+active_job.custom_serializers | RUBY | [] | Extra serializers for custom job argument types.
+active_job.log_arguments | BOOL | | Whether job arguments are logged.
+active_job.verbose_enqueue_logs | BOOL | | Whether enqueue log lines include source locations; on in development only.
+active_job.retry_jitter | RUBY | 0.15 | Random variation applied to the delay before retrying failed jobs.
+active_job.log_query_tags_around_perform | BOOL | | Whether job context for query tags is updated automatically around perform.
+action_cable.url | RUBY | "wss://cable.example.com/cable" | URL of a separately hosted Action Cable server.
+action_cable.mount_path | RUBY | "/cable" | Path where Action Cable is mounted; nil skips mounting it.
+action_cable.precompile_assets | BOOL | | Whether Action Cable assets are added to precompilation; needs Sprockets.
+action_cable.allow_same_origin_as_host | BOOL | | Whether an origin matching the cable server itself is permitted.
+action_cable.allowed_request_origins | RUBY | [/https?:\/\/localhost:\d+/] | Request origins the cable server accepts.
+action_cable.disable_request_forgery_protection | BOOL | | Accepts Action Cable connections from any origin.
+active_storage.service | RUBY | :local | The service in config/storage.yml files are stored with.
+active_storage.variant_processor | CHOICES | :mini_magick, :vips, :disabled | Library used for variant transformations and blob analysis.
+active_storage.analyzers | RUBY | [] | Analyzer classes for blobs; an empty array disables analysis.
+active_storage.previewers | RUBY | [ActiveStorage::Previewer::VideoPreviewer] | Classes that generate preview images for blobs.
+active_storage.paths | RUBY | { ffprobe: "/usr/local/bin/ffprobe" } | Locations of the ffprobe, mutool, and ffmpeg executables.
+active_storage.variable_content_types | RUBY | %w(image/png image/gif image/jpeg) | Content types the variant processor can transform.
+active_storage.web_image_content_types | RUBY | %w(image/png image/jpeg image/gif image/webp) | Image types that can be variants without conversion to PNG.
+active_storage.content_types_to_serve_as_binary | RUBY | %w(text/html image/svg+xml) | Content types always served as an attachment rather than inline.
+active_storage.content_types_allowed_inline | RUBY | %w(image/webp image/png application/pdf) | Content types allowed to be served inline.
+active_storage.queues.analysis | RUBY | nil | Active Job queue for analysis jobs; nil uses the default queue.
+active_storage.queues.mirror | RUBY | nil | Active Job queue for direct upload mirroring jobs; nil uses the default queue.
+active_storage.queues.preview_image | RUBY | nil | Active Job queue for image preview jobs; nil uses the default queue.
+active_storage.queues.purge | RUBY | nil | Active Job queue for purge jobs; nil uses the default queue.
+active_storage.queues.transform | RUBY | nil | Active Job queue for variant preprocessing; nil uses the default queue.
+active_storage.logger | RUBY | ActiveSupport::Logger.new(STDOUT) | Logger used by Active Storage.
+active_storage.service_urls_expire_in | RUBY | 5.minutes | Default expiry of generated service URLs for blobs, previews, and variants.
+active_storage.urls_expire_in | RUBY | nil | Default expiry of URLs the application generates for Active Storage.
+active_storage.touch_attachment_records | BOOL | | Whether updating an attachment touches the record that owns it.
+active_storage.routes_prefix | RUBY | "/rails/active_storage" | Route prefix for Active Storage routes.
+active_storage.track_variants | BOOL | | Whether variants are recorded in the database.
+active_storage.draw_routes | BOOL | | Whether Active Storage routes are generated.
+active_storage.resolve_model_to_route | CHOICES | :rails_storage_redirect, :rails_storage_proxy | How files are delivered: a redirect to their URL, or a proxied download.
+active_storage.video_preview_arguments | RUBY | "-y -vframes 1 -f image2" | ffmpeg arguments used when generating video preview images.
+active_storage.ffmpeg_allowed_formats | RUBY | %w[ mov matroska avi mpeg ] | Formats ffmpeg may demux for previews and analysis; nil allows any it supports.
+active_storage.multiple_file_field_include_hidden | BOOL | | Whether file fields render a hidden field so an empty collection can be submitted.
+active_storage.precompile_assets | BOOL | | Whether Active Storage assets are added to precompilation; needs Sprockets.
+active_storage.streaming_max_ranges | RUBY | 1 | Maximum number of byte ranges one range request may contain.
+action_text.attachment_tag_name | RUBY | "action-text-attachment" | HTML tag used to wrap attachments.
+action_text.sanitizer_vendor | CHOICES | Rails::HTML4::Sanitizer, Rails::HTML5::Sanitizer | HTML sanitizer used by Action Text; the default parses HTML5 from 7.1 on.
+"##;
+
+static KNOWN_SETTINGS: LazyLock<Vec<KnownSetting>> = LazyLock::new(|| {
+    KNOWN_SETTINGS_TABLE
+        .lines()
+        .filter_map(parse_known_setting)
+        .collect()
+});
+
+/// A line of `KNOWN_SETTINGS_TABLE`.
+fn parse_known_setting(line: &'static str) -> Option<KnownSetting> {
+    let mut columns = line.split('|').map(str::trim);
+    let path = columns.next().filter(|path| !path.is_empty())?;
+    let kind = columns.next()?;
+    let values = columns.next()?;
+    let description = columns.next()?;
+    if columns.next().is_some() {
+        return None;
+    }
+    let value = match kind {
+        "BOOL" => KnownValue::Boolean,
+        "CHOICES" => KnownValue::Choices(values.split(',').map(str::trim).collect()),
+        "RUBY" => KnownValue::Ruby(values),
+        _ => return None,
+    };
+    Some(KnownSetting {
+        path,
+        value,
+        description,
+    })
+}
+
+/// The field the Edit dialog gives a setting's value.
+#[derive(Clone, Copy)]
+enum ValueField {
+    /// It has no value to edit there.
+    None,
+    Switch,
+    Choice(&'static [&'static str]),
+    Text,
+}
+
+/// The names of `KNOWN_SETTINGS`, which the setting field suggests.
+static KNOWN_SETTING_PATHS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| KNOWN_SETTINGS.iter().map(|setting| setting.path).collect());
+
+/// The Add Setting dialog's fields: the setting, with Rails' own suggested,
+/// then the value field that fits the one named, then its description.
+fn add_setting_fields() -> Vec<OptionField> {
+    let mut fields = vec![
+        OptionField::text(
+            "name",
+            "Setting",
+            "Its name after config., one of Rails' own or one of yours.",
+            "time_zone",
+        )
+        .suggest(Source::Fixed(&KNOWN_SETTING_PATHS), false),
+    ];
+    // A value field for each setting Rails knows, keyed by its name, shows
+    // only while that setting is named.
+    for known in KNOWN_SETTINGS.iter() {
+        let path = known.path;
+        let field = match &known.value {
+            KnownValue::Boolean => OptionField::switch(path, "Value", known.description, false),
+            KnownValue::Choices(choices) => OptionField::choice(
+                path,
+                "Value",
+                known.description,
+                choices.iter().map(|choice| choice.to_string()).collect(),
+            ),
+            KnownValue::Ruby(example) => {
+                OptionField::text(path, "Value", known.description, example)
+            }
+        };
+        fields.push(field.shown_if("name", move |name| {
+            known_setting(name).is_some_and(|named| named.path == path)
+        }));
+    }
+    fields.push(
+        OptionField::text(
+            "value",
+            "Value",
+            "Ruby, as it goes in the file, such as true, :local or \"example.com\".",
+            "\"example.com\"",
+        )
+        .shown_if("name", |name| known_setting(name).is_none()),
+    );
+    fields.push(
+        OptionField::text(
+            "description",
+            "Description",
+            "What it's for. It's written as a comment above the setting.",
+            "",
+        )
+        .text_from("name", |name| {
+            known_setting(name)
+                .map(|known| known.description.to_string())
+                .unwrap_or_default()
+        }),
+    );
+    fields
+}
+
+fn known_setting(path: &str) -> Option<&'static KnownSetting> {
+    let path = path.trim();
+    let path = path.strip_prefix("config.").unwrap_or(path);
+    KNOWN_SETTINGS.iter().find(|setting| setting.path == path)
+}
+
+/// The kind of value `path` takes, if Rails knows it.
+fn known_value(path: &str) -> Option<&'static KnownValue> {
+    known_setting(path).map(|setting| &setting.value)
+}
 
 // The file
 
@@ -811,34 +1229,51 @@ impl ConfigEditor {
             return;
         };
         let editable_value = setting.takes_value() && !setting.multiline;
+        let description_text = known_setting(&setting.path)
+            .map(|known| known.description)
+            .unwrap_or("The value it takes.");
         let mut fields = Vec::new();
-        let choices = VALUE_CHOICES
-            .iter()
-            .find(|(path, _)| *path == setting.path)
-            .map(|(_, choices)| choices.to_vec())
-            .or_else(|| {
-                matches!(setting.value.as_str(), "true" | "false").then(|| vec!["true", "false"])
-            })
-            .filter(|_| editable_value);
-        let choice_value = choices.is_some();
-        if editable_value {
-            fields.push(match choices {
-                Some(choices) => {
-                    let mut choices = choices.into_iter().map(str::to_string).collect::<Vec<_>>();
-                    if !choices.contains(&setting.value) {
-                        choices.insert(0, setting.value.clone());
-                    }
-                    OptionField::choice("value", "Value", "The value it takes.", choices)
-                        .initial(setting.value.clone())
+        // A switch only for a literal true or false, so a value worked out in
+        // Ruby, such as ENV["CI"].present?, stays as written.
+        let value_field = if !editable_value {
+            ValueField::None
+        } else if matches!(setting.value.as_str(), "true" | "false") {
+            ValueField::Switch
+        } else if let Some(KnownValue::Choices(choices)) = known_value(&setting.path) {
+            ValueField::Choice(choices.as_slice())
+        } else {
+            ValueField::Text
+        };
+        match value_field {
+            ValueField::None => {}
+            ValueField::Switch => fields.push(OptionField::switch(
+                "value",
+                "Value",
+                description_text,
+                setting.value == "true",
+            )),
+            ValueField::Choice(choices) => {
+                let mut choices = choices
+                    .iter()
+                    .map(|choice| choice.to_string())
+                    .collect::<Vec<_>>();
+                if !choices.contains(&setting.value) {
+                    choices.insert(0, setting.value.clone());
                 }
-                None => OptionField::text(
+                fields.push(
+                    OptionField::choice("value", "Value", description_text, choices)
+                        .initial(setting.value.clone()),
+                );
+            }
+            ValueField::Text => fields.push(
+                OptionField::text(
                     "value",
                     "Value",
                     "Ruby, as it goes in the file, such as true, :local or \"example.com\".",
                     "",
                 )
                 .initial(setting.value.clone()),
-            });
+            ),
         }
         fields.push(
             OptionField::text(
@@ -866,12 +1301,11 @@ impl ConfigEditor {
             run_label: "Save",
             fields,
             build: Rc::new(move |values| {
-                let value = if !editable_value {
-                    String::new()
-                } else if choice_value {
-                    values.choice("value").to_string()
-                } else {
-                    values.text("value").trim().to_string()
+                let value = match value_field {
+                    ValueField::None => String::new(),
+                    ValueField::Switch => values.switch("value").to_string(),
+                    ValueField::Choice(_) => values.choice("value").to_string(),
+                    ValueField::Text => values.text("value").to_string(),
                 };
                 if editable_value && needs_value && value.is_empty() {
                     return Err("Give it a value.");
@@ -912,26 +1346,7 @@ impl ConfigEditor {
             description: "Adds `config.name = value` at the end of the file's configuration."
                 .into(),
             run_label: "Add",
-            fields: vec![
-                OptionField::text(
-                    "name",
-                    "Setting",
-                    "Its name after config., such as action_mailer.raise_delivery_errors.",
-                    "time_zone",
-                ),
-                OptionField::text(
-                    "value",
-                    "Value",
-                    "Ruby, as it goes in the file, such as true, :local or \"example.com\".",
-                    "\"Central Time (US & Canada)\"",
-                ),
-                OptionField::text(
-                    "description",
-                    "Description",
-                    "What it's for. It's written as a comment above the setting.",
-                    "",
-                ),
-            ],
+            fields: add_setting_fields(),
             build: Rc::new(move |values| {
                 let name = values.text("name").trim();
                 let name = name.strip_prefix("config.").unwrap_or(name);
@@ -943,7 +1358,14 @@ impl ConfigEditor {
                 if existing.iter().any(|path| path == name) {
                     return Err("The file sets that already. Edit it instead.");
                 }
-                let value = values.text("value").trim();
+                let value = match known_setting(name) {
+                    Some(known) => match &known.value {
+                        KnownValue::Boolean => values.switch(known.path).to_string(),
+                        KnownValue::Choices(_) => values.choice(known.path).to_string(),
+                        KnownValue::Ruby(_) => values.text(known.path).to_string(),
+                    },
+                    None => values.text("value").to_string(),
+                };
                 if value.is_empty() {
                     return Err("Give it a value.");
                 }
@@ -1494,6 +1916,37 @@ end
             setting_edits(autoload, Some("ignore: %w[assets]"), ""),
         );
         assert!(edited.contains("    config.autoload_lib(ignore: %w[assets])\n"));
+    }
+
+    #[test]
+    fn test_known_settings() {
+        let mut paths = Vec::new();
+        let table_lines = KNOWN_SETTINGS_TABLE
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        assert_eq!(KNOWN_SETTINGS.len(), table_lines, "a line doesn't parse");
+        assert!(KNOWN_SETTINGS.len() > 300);
+        for known in KNOWN_SETTINGS.iter() {
+            assert!(is_setting_path(known.path), "{}", known.path);
+            // Their value fields are keyed by their names.
+            assert!(!["name", "value", "description"].contains(&known.path));
+            assert!(
+                !paths.contains(&known.path),
+                "{} is listed twice",
+                known.path
+            );
+            paths.push(known.path);
+        }
+        assert_eq!(
+            known_value(" config.force_ssl "),
+            Some(&KnownValue::Boolean)
+        );
+        assert_eq!(
+            known_value("active_record.schema_format"),
+            Some(&KnownValue::Choices(vec![":ruby", ":sql"]))
+        );
+        assert_eq!(known_value("my_app.feature"), None);
     }
 
     #[test]
