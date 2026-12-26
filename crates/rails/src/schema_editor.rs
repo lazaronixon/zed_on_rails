@@ -1,14 +1,15 @@
 //! A read-only view of the schemas Active Record dumps in `db`, such as
-//! `db/schema.rb` and `db/queue_schema.rb`: their tables, with columns,
-//! indexes and foreign keys. The schema changes through migrations, so the
-//! view only shows it.
+//! `db/schema.rb` and `db/queue_schema.rb`: a list of their tables beside
+//! the selected table's columns, indexes, foreign keys and the tables that
+//! reference it. The schema changes through migrations, so the view only
+//! shows it.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use gpui::{
     Action as _, Anchor, App, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, Font, FontWeight, KeyContext, MouseButton, MouseDownEvent, Pixels, Render,
+    Focusable, Font, FontWeight, Hsla, KeyContext, MouseButton, MouseDownEvent, Pixels, Render,
     ScrollHandle, Subscription, Task, WeakEntity, Window, actions, anchored, deferred, px,
 };
 use language::{Buffer, BufferEvent, HighlightedText, Point};
@@ -22,7 +23,6 @@ use workspace::{
     item::{Item, ItemEvent, SaveOptions},
 };
 
-use crate::migration_generator_dialog::MigrationGeneratorDialog;
 use crate::project_facts::singularize;
 
 actions!(
@@ -30,9 +30,6 @@ actions!(
     [
         /// Shows the code, with the cursor on the selected table.
         ShowTableInCode,
-        /// Opens the migration generator, on a migration that changes the
-        /// selected table.
-        NewMigration,
         /// Opens the model of the selected table.
         OpenModel,
         /// Puts the cursor in the search field.
@@ -40,10 +37,17 @@ actions!(
     ]
 );
 
-const NAME_COLUMN_WIDTH: Pixels = px(220.);
+const SIDEBAR_WIDTH: Pixels = px(260.);
+const NAME_COLUMN_WIDTH: Pixels = px(200.);
 const TYPE_COLUMN_WIDTH: Pixels = px(110.);
 const NULL_COLUMN_WIDTH: Pixels = px(80.);
 const DEFAULT_COLUMN_WIDTH: Pixels = px(160.);
+const REFERENCES_COLUMN_WIDTH: Pixels = px(160.);
+// The widths of the other tables line up with the columns table's: an
+// index's columns take its Column and Type, for example.
+const WIDE_COLUMN_WIDTH: Pixels = px(310.);
+const REFERENCES_TABLE_COLUMN_WIDTH: Pixels = px(190.);
+const INDEX_NAME_COLUMN_WIDTH: Pixels = px(320.);
 
 // The file
 
@@ -136,6 +140,37 @@ pub(crate) struct ForeignKey {
     pub(crate) to_table: String,
     /// Its options, such as `column: "job_id"` and `on_delete: :cascade`.
     pub(crate) options: Vec<String>,
+}
+
+impl ForeignKey {
+    /// The column that holds the key: its `column:` option, or Rails'
+    /// default, `author_id` for a key to `authors`.
+    pub(crate) fn column(&self) -> String {
+        self.options
+            .iter()
+            .find_map(|option| unquote(option.strip_prefix("column:")?))
+            .unwrap_or_else(|| format!("{}_id", singularize(&self.to_table)))
+    }
+}
+
+impl Schema {
+    /// The tables with a foreign key to `table`, with the column that holds
+    /// it, in the schema's order.
+    fn references_to(&self, table: &str) -> Vec<(String, String)> {
+        self.tables
+            .iter()
+            .flat_map(|from| {
+                from.foreign_keys
+                    .iter()
+                    .filter(move |foreign_key| foreign_key.to_table == table)
+                    .map(move |foreign_key| (from.name.clone(), foreign_key.column()))
+            })
+            .collect()
+    }
+
+    fn table_index(&self, name: &str) -> Option<usize> {
+        self.tables.iter().position(|table| table.name == name)
+    }
 }
 
 /// The parts of `arguments` between the commas outside strings and
@@ -411,10 +446,11 @@ pub(crate) struct SchemaView {
     project: Entity<Project>,
     buffer: Entity<Buffer>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
+    detail_scroll: ScrollHandle,
     search: Entity<InputField>,
     schema: Schema,
-    /// The selected table, by index.
+    /// The table the detail shows, by index.
     selected: Option<usize>,
     context_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     _subscriptions: Vec<Subscription>,
@@ -455,7 +491,8 @@ impl SchemaView {
             project,
             buffer,
             focus_handle: cx.focus_handle(),
-            scroll_handle: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
             search,
             schema: Schema::default(),
             selected: None,
@@ -478,15 +515,45 @@ impl SchemaView {
             .collect()
     }
 
+    /// Keeps a shown table selected: the one that was, or else the first.
     fn search_changed(&mut self, cx: &mut Context<Self>) {
         let shown = self.shown_tables(cx);
-        if self
+        if !self
             .selected
-            .is_some_and(|selected| !shown.contains(&selected))
+            .is_some_and(|selected| shown.contains(&selected))
         {
-            self.selected = None;
+            self.select(shown.first().copied(), cx);
         }
         cx.notify();
+    }
+
+    fn select(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if self.selected != index {
+            self.selected = index;
+            self.detail_scroll.set_offset(gpui::Point::default());
+        }
+        if let Some(index) = index
+            && let Some(position) = self
+                .shown_tables(cx)
+                .iter()
+                .position(|shown| *shown == index)
+        {
+            self.sidebar_scroll.scroll_to_item(position);
+        }
+        cx.notify();
+    }
+
+    /// Selects the table named `name`, as a link to it does, clearing a
+    /// search that hides it.
+    fn go_to_table(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.schema.table_index(name) else {
+            return;
+        };
+        if !self.shown_tables(cx).contains(&index) {
+            let editor = self.search.read(cx).editor().clone();
+            editor.set_text("", window, cx);
+        }
+        self.select(Some(index), cx);
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -512,37 +579,6 @@ impl SchemaView {
     fn schema_path(&self, cx: &App) -> Option<PathBuf> {
         let file = self.buffer.read(cx).file()?.as_local()?;
         Some(file.abs_path(cx))
-    }
-
-    fn new_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project_root) = self.schema_path(cx).as_deref().and_then(project_root) else {
-            self.show_error("Migrations can only be generated in a local project.", cx);
-            return;
-        };
-        let table = self
-            .selected
-            .and_then(|selected| self.schema.tables.get(selected))
-            .map(|table| table.name.clone());
-        let workspace = self.workspace.clone();
-        window.defer(cx, move |window, cx| {
-            workspace
-                .update(cx, |workspace, cx| {
-                    let workspace_handle = cx.weak_entity();
-                    workspace.toggle_modal(window, cx, |window, cx| {
-                        let mut dialog = MigrationGeneratorDialog::new(
-                            workspace_handle,
-                            project_root,
-                            window,
-                            cx,
-                        );
-                        if let Some(table) = table {
-                            dialog.set_table(&table, window, cx);
-                        }
-                        dialog
-                    })
-                })
-                .log_err();
-        });
     }
 
     fn open_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -611,12 +647,10 @@ impl SchemaView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected = Some(index);
+        self.select(Some(index), cx);
         let focus_handle = self.focus_handle.clone();
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             menu.context(focus_handle)
-                .action("New Migration…", NewMigration.boxed_clone())
-                .separator()
                 .action("Show in Code", ShowTableInCode.boxed_clone())
                 .action("Open Model", OpenModel.boxed_clone())
         });
@@ -637,24 +671,6 @@ impl SchemaView {
         cx.notify();
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
-            .child(div().flex_1().min_w_0().child(self.search.clone()))
-            .child(
-                Button::new("new-migration", "New Migration…")
-                    .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
-                    .tooltip(Tooltip::text(
-                        "Generates a migration, such as one that adds columns to the selected table.",
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| this.new_migration(window, cx))),
-            )
-    }
-
     fn reparse(&mut self, cx: &mut Context<Self>) {
         self.schema = parse_schema(&self.buffer.read(cx).text());
         if self
@@ -662,6 +678,9 @@ impl SchemaView {
             .is_some_and(|selected| selected >= self.schema.tables.len())
         {
             self.selected = None;
+        }
+        if self.selected.is_none() {
+            self.select(self.shown_tables(cx).first().copied(), cx);
         }
         cx.notify();
     }
@@ -679,8 +698,7 @@ impl SchemaView {
             None if offset < 0 => last,
             None => 0,
         };
-        self.selected = shown.get(position).copied();
-        cx.notify();
+        self.select(shown.get(position).copied(), cx);
     }
 
     fn selected_point(&self, cx: &App) -> Option<Point> {
@@ -705,7 +723,21 @@ impl SchemaView {
         }
     }
 
-    fn render_summary(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors().clone();
+        let shown = self.shown_tables(cx);
+        let rows = shown
+            .iter()
+            .filter_map(|index| Some((*index, self.schema.tables.get(*index)?)))
+            .map(|(index, table)| self.render_table_row(index, table, cx))
+            .collect::<Vec<_>>();
+        let message = if self.schema.tables.is_empty() {
+            Some("The schema has no tables yet.")
+        } else if shown.is_empty() {
+            Some("No tables match the search.")
+        } else {
+            None
+        };
         let mut parts = vec![format!(
             "{} {}",
             self.schema.tables.len(),
@@ -718,48 +750,75 @@ impl SchemaView {
         if let Some(version) = &self.schema.version {
             parts.push(format!("version {version}"));
         }
-        if !self.schema.extensions.is_empty() {
-            parts.push(format!("extensions: {}", self.schema.extensions.join(", ")));
-        }
         v_flex()
             .flex_none()
-            .gap_0p5()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
-            .child(Self::muted(parts.join(" · ")))
-            .children(
-                self.schema.enums.iter().map(|(name, values)| {
-                    Self::muted(format!("enum {name}: {}", values.join(", ")))
-                }),
+            .w(SIDEBAR_WIDTH)
+            .h_full()
+            .min_h_0()
+            .border_r_1()
+            .border_color(colors.border_variant)
+            .child(div().flex_none().p_2().child(self.search.clone()))
+            // The scrollbar goes on a wrapper rather than on the list: on the
+            // list it would scroll with the rows and count toward their height.
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .id("schema-tables")
+                            .size_full()
+                            .pb_2()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sidebar_scroll)
+                            .children(rows)
+                            .when_some(message, |list, message| {
+                                list.child(div().p_2().child(Self::muted(message)))
+                            }),
+                    )
+                    .vertical_scrollbar_for(&self.sidebar_scroll, window, cx),
+            )
+            .child(
+                v_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(colors.border_variant)
+                    .child(Self::muted(parts.join(" · ")))
+                    .when(!self.schema.extensions.is_empty(), |footer| {
+                        footer.child(Self::muted(format!(
+                            "Extensions: {}",
+                            self.schema.extensions.join(", ")
+                        )))
+                    })
+                    .children(self.schema.enums.iter().map(|(name, values)| {
+                        Self::muted(format!("Enum {name}: {}", values.join(", ")))
+                    })),
             )
             .into_any_element()
     }
 
-    fn render_table(&self, index: usize, table: &Table, cx: &mut Context<Self>) -> AnyElement {
+    fn render_table_row(&self, index: usize, table: &Table, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors().clone();
         let selected = self.selected == Some(index);
-        let heading = h_flex()
+        h_flex()
             .id(("schema-table", index))
             .flex_none()
             .w_full()
-            .gap_2()
             .px_2()
-            .py_1()
+            .py_0p5()
             .when(selected, |row| row.bg(colors.element_selected))
             .when(!selected, |row| {
                 row.hover(|style| style.bg(colors.ghost_element_hover))
             })
             .child(
                 Label::new(table.name.clone())
-                    .color(Color::Accent)
-                    .weight(FontWeight::SEMIBOLD)
-                    .buffer_font(cx),
+                    .size(LabelSize::Small)
+                    .buffer_font(cx)
+                    .truncate(),
             )
-            .when(!table.options.is_empty(), |row| {
-                row.child(Self::muted(table.options.join(", ")))
-            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -769,12 +828,95 @@ impl SchemaView {
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.focus_handle, cx);
-                this.selected = Some(index);
-                cx.notify();
+                this.select(Some(index), cx);
                 if event.click_count() >= 2 {
                     this.show_in_code(window, cx);
                 }
-            }));
+            }))
+            .into_any_element()
+    }
+
+    fn header_row(cells: &[(Option<Pixels>, &'static str)], border: Hsla) -> Div {
+        h_flex()
+            .w_full()
+            .pb_0p5()
+            .border_b_1()
+            .border_color(border)
+            .children(
+                cells
+                    .iter()
+                    .map(|(width, title)| Self::cell(*width, Self::muted(*title))),
+            )
+    }
+
+    fn section(title: &'static str, count: usize) -> Div {
+        v_flex().w_full().pt_4().child(
+            h_flex()
+                .px_2()
+                .pb_1()
+                .gap_1p5()
+                .child(
+                    Label::new(title)
+                        .size(LabelSize::Small)
+                        .weight(FontWeight::SEMIBOLD)
+                        .color(Color::Muted),
+                )
+                .child(Self::muted(count.to_string())),
+        )
+    }
+
+    fn table_link(
+        id: impl Into<ElementId>,
+        table: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target = table.to_string();
+        Button::new(id, table.to_string())
+            .label_size(LabelSize::Small)
+            .color(Color::Accent)
+            .tooltip(Tooltip::text(format!("Shows {table}")))
+            .on_click(cx.listener(move |this, _, window, cx| this.go_to_table(&target, window, cx)))
+    }
+
+    fn render_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(table) = self
+            .selected
+            .and_then(|selected| self.schema.tables.get(selected))
+        else {
+            return div().flex_1().into_any_element();
+        };
+        let colors = cx.theme().colors().clone();
+        let heading = h_flex()
+            .w_full()
+            .gap_2()
+            .px_2()
+            .pb_1()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        Label::new(table.name.clone())
+                            .size(LabelSize::Large)
+                            .weight(FontWeight::SEMIBOLD)
+                            .buffer_font(cx)
+                            .truncate(),
+                    )
+                    .when(!table.options.is_empty(), |row| {
+                        row.child(Self::muted(table.options.join(", ")).truncate())
+                    }),
+            )
+            .child(
+                Button::new("schema-show-in-code", "Show in Code")
+                    .tooltip(Tooltip::text("Shows the table's create_table in the code."))
+                    .on_click(cx.listener(|this, _, window, cx| this.show_in_code(window, cx))),
+            )
+            .child(
+                Button::new("schema-open-model", "Open Model")
+                    .tooltip(Tooltip::text("Opens the table's model in app/models."))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_model(window, cx))),
+            );
         let primary_key = table.implicit_primary_key().map(|(name, column_type)| {
             h_flex()
                 .w_full()
@@ -796,96 +938,230 @@ impl SchemaView {
                 ))
                 .child(Self::cell(Some(NULL_COLUMN_WIDTH), Self::muted("not null")))
                 .child(Self::cell(Some(DEFAULT_COLUMN_WIDTH), Self::muted("")))
+                .child(Self::cell(Some(REFERENCES_COLUMN_WIDTH), Self::muted("")))
                 .child(Self::cell(None, Self::muted("primary key")))
         });
-        let column_header = h_flex()
-            .w_full()
-            .child(Self::cell(Some(NAME_COLUMN_WIDTH), Self::muted("Column")))
-            .child(Self::cell(Some(TYPE_COLUMN_WIDTH), Self::muted("Type")))
-            .child(Self::cell(Some(NULL_COLUMN_WIDTH), Self::muted("Null")))
-            .child(Self::cell(
-                Some(DEFAULT_COLUMN_WIDTH),
-                Self::muted("Default"),
-            ))
-            .child(Self::cell(None, Self::muted("Options")));
-        let columns = table.columns.iter().map(|column| {
-            h_flex()
-                .w_full()
-                .py_0p5()
-                .child(Self::cell(
-                    Some(NAME_COLUMN_WIDTH),
-                    Label::new(column.name.clone())
+        let border = colors.border_variant;
+        let column_header = Self::header_row(
+            &[
+                (Some(NAME_COLUMN_WIDTH), "Column"),
+                (Some(TYPE_COLUMN_WIDTH), "Type"),
+                (Some(NULL_COLUMN_WIDTH), "Null"),
+                (Some(DEFAULT_COLUMN_WIDTH), "Default"),
+                (Some(REFERENCES_COLUMN_WIDTH), "References"),
+                (None, "Options"),
+            ],
+            border,
+        );
+        let column_count = table.columns.len() + usize::from(primary_key.is_some());
+        let mut columns = Vec::new();
+        for (row, column) in table.columns.iter().enumerate() {
+            let reference = table
+                .foreign_keys
+                .iter()
+                .find(|foreign_key| foreign_key.column() == column.name)
+                .map(|foreign_key| {
+                    Self::table_link(("schema-column-reference", row), &foreign_key.to_table, cx)
+                        .into_any_element()
+                })
+                .unwrap_or_else(|| Self::muted("").into_any_element());
+            columns.push(
+                h_flex()
+                    .w_full()
+                    .py_0p5()
+                    .child(Self::cell(
+                        Some(NAME_COLUMN_WIDTH),
+                        Label::new(column.name.clone())
+                            .size(LabelSize::Small)
+                            .buffer_font(cx)
+                            .truncate(),
+                    ))
+                    .child(Self::cell(
+                        Some(TYPE_COLUMN_WIDTH),
+                        Label::new(column.column_type.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Accent)
+                            .buffer_font(cx),
+                    ))
+                    .child(Self::cell(
+                        Some(NULL_COLUMN_WIDTH),
+                        Self::muted(if column.null { "" } else { "not null" }),
+                    ))
+                    .child(Self::cell(
+                        Some(DEFAULT_COLUMN_WIDTH),
+                        Label::new(column.default.clone().unwrap_or_default())
+                            .size(LabelSize::Small)
+                            .buffer_font(cx)
+                            .truncate(),
+                    ))
+                    .child(Self::cell(Some(REFERENCES_COLUMN_WIDTH), reference))
+                    .child(Self::cell(
+                        None,
+                        Self::muted(column.options.join(", ")).truncate(),
+                    )),
+            );
+        }
+        let code = |text: String, cx: &App| {
+            Label::new(text)
+                .size(LabelSize::Small)
+                .buffer_font(cx)
+                .truncate()
+        };
+        let index_header = Self::header_row(
+            &[
+                (Some(WIDE_COLUMN_WIDTH), "Columns"),
+                (Some(NULL_COLUMN_WIDTH), "Unique"),
+                (Some(INDEX_NAME_COLUMN_WIDTH), "Name"),
+                (None, "Options"),
+            ],
+            border,
+        );
+        let indexes = table
+            .indexes
+            .iter()
+            .map(|index| {
+                let (name, options) = take_option(index.options.clone(), "name");
+                h_flex()
+                    .w_full()
+                    .py_0p5()
+                    .child(Self::cell(
+                        Some(WIDE_COLUMN_WIDTH),
+                        code(index.columns.join(", "), cx),
+                    ))
+                    .child(Self::cell(
+                        Some(NULL_COLUMN_WIDTH),
+                        Self::muted(if index.unique { "unique" } else { "" }),
+                    ))
+                    .child(Self::cell(
+                        Some(INDEX_NAME_COLUMN_WIDTH),
+                        Self::muted(
+                            name.map(|name| unquote(&name).unwrap_or(name))
+                                .unwrap_or_default(),
+                        )
+                        .truncate(),
+                    ))
+                    .child(Self::cell(None, Self::muted(options.join(", ")).truncate()))
+            })
+            .collect::<Vec<_>>();
+        let foreign_key_header = Self::header_row(
+            &[
+                (Some(NAME_COLUMN_WIDTH), "Column"),
+                (Some(REFERENCES_TABLE_COLUMN_WIDTH), "References"),
+                (Some(DEFAULT_COLUMN_WIDTH), "On delete"),
+                (Some(REFERENCES_COLUMN_WIDTH), "On update"),
+                (None, "Options"),
+            ],
+            border,
+        );
+        let foreign_keys = table
+            .foreign_keys
+            .iter()
+            .enumerate()
+            .map(|(row, foreign_key)| {
+                let (_, options) = take_option(foreign_key.options.clone(), "column");
+                let (on_delete, options) = take_option(options, "on_delete");
+                let (on_update, options) = take_option(options, "on_update");
+                let action = |action: Option<String>| {
+                    Self::muted(
+                        action
+                            .map(|action| action.trim_start_matches(':').to_string())
+                            .unwrap_or_default(),
+                    )
+                };
+                h_flex()
+                    .w_full()
+                    .py_0p5()
+                    .child(Self::cell(
+                        Some(NAME_COLUMN_WIDTH),
+                        code(foreign_key.column(), cx),
+                    ))
+                    .child(Self::cell(
+                        Some(REFERENCES_TABLE_COLUMN_WIDTH),
+                        Self::table_link(("schema-foreign-key", row), &foreign_key.to_table, cx),
+                    ))
+                    .child(Self::cell(Some(DEFAULT_COLUMN_WIDTH), action(on_delete)))
+                    .child(Self::cell(Some(REFERENCES_COLUMN_WIDTH), action(on_update)))
+                    .child(Self::cell(None, Self::muted(options.join(", ")).truncate()))
+            })
+            .collect::<Vec<_>>();
+        let referenced_by_header = Self::header_row(
+            &[(Some(WIDE_COLUMN_WIDTH), "Table"), (None, "Column")],
+            border,
+        );
+        let referenced_by = self
+            .schema
+            .references_to(&table.name)
+            .into_iter()
+            .enumerate()
+            .map(|(row, (from_table, column))| {
+                h_flex()
+                    .w_full()
+                    .py_0p5()
+                    .child(Self::cell(
+                        Some(WIDE_COLUMN_WIDTH),
+                        Self::table_link(("schema-referenced-by", row), &from_table, cx),
+                    ))
+                    .child(Self::cell(None, code(column, cx)))
+            })
+            .collect::<Vec<_>>();
+        let constraints = table
+            .constraints
+            .iter()
+            .map(|constraint| {
+                h_flex().w_full().py_0p5().px_2().child(
+                    Label::new(constraint.clone())
                         .size(LabelSize::Small)
                         .buffer_font(cx)
                         .truncate(),
-                ))
-                .child(Self::cell(
-                    Some(TYPE_COLUMN_WIDTH),
-                    Label::new(column.column_type.clone())
-                        .size(LabelSize::Small)
-                        .color(Color::Accent)
-                        .buffer_font(cx),
-                ))
-                .child(Self::cell(
-                    Some(NULL_COLUMN_WIDTH),
-                    Self::muted(if column.null { "" } else { "not null" }),
-                ))
-                .child(Self::cell(
-                    Some(DEFAULT_COLUMN_WIDTH),
-                    Label::new(column.default.clone().unwrap_or_default())
-                        .size(LabelSize::Small)
-                        .buffer_font(cx)
-                        .truncate(),
-                ))
-                .child(Self::cell(
-                    None,
-                    Self::muted(column.options.join(", ")).truncate(),
-                ))
-        });
-        let indexes = table.indexes.iter().map(|index| {
-            let mut text = format!("index on {}", index.columns.join(", "));
-            if index.unique {
-                text.push_str(", unique");
-            }
-            for option in &index.options {
-                text.push_str(", ");
-                text.push_str(option);
-            }
-            h_flex()
-                .w_full()
-                .py_0p5()
-                .child(Self::cell(None, Self::muted(text).truncate()))
-        });
-        let foreign_keys = table.foreign_keys.iter().map(|foreign_key| {
-            let mut text = format!("references {}", foreign_key.to_table);
-            for option in &foreign_key.options {
-                text.push_str(", ");
-                text.push_str(option);
-            }
-            h_flex()
-                .w_full()
-                .py_0p5()
-                .child(Self::cell(None, Self::muted(text).truncate()))
-        });
-        let constraints = table.constraints.iter().map(|constraint| {
-            h_flex()
-                .w_full()
-                .py_0p5()
-                .child(Self::cell(None, Self::muted(constraint.clone()).truncate()))
-        });
-        v_flex()
-            .flex_none()
-            .w_full()
-            .pb_2()
-            .border_b_1()
-            .border_color(colors.border_variant)
+                )
+            })
+            .collect::<Vec<_>>();
+        let content = v_flex()
+            .id("schema-detail")
+            .size_full()
+            .p_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.detail_scroll)
             .child(heading)
-            .child(column_header)
-            .children(primary_key)
-            .children(columns)
-            .children(indexes)
-            .children(foreign_keys)
-            .children(constraints)
+            .child(
+                Self::section("Columns", column_count)
+                    .child(column_header)
+                    .children(primary_key)
+                    .children(columns),
+            )
+            .when(!table.indexes.is_empty(), |content| {
+                content.child(
+                    Self::section("Indexes", table.indexes.len())
+                        .child(index_header)
+                        .children(indexes),
+                )
+            })
+            .when(!foreign_keys.is_empty(), |content| {
+                content.child(
+                    Self::section("Foreign keys", foreign_keys.len())
+                        .child(foreign_key_header)
+                        .children(foreign_keys),
+                )
+            })
+            .when(!referenced_by.is_empty(), |content| {
+                content.child(
+                    Self::section("Referenced by", referenced_by.len())
+                        .child(referenced_by_header)
+                        .children(referenced_by),
+                )
+            })
+            .when(!table.constraints.is_empty(), |content| {
+                content.child(
+                    Self::section("Constraints", table.constraints.len()).children(constraints),
+                )
+            });
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .child(content)
+            .vertical_scrollbar_for(&self.detail_scroll, window, cx)
             .into_any_element()
     }
 }
@@ -955,20 +1231,7 @@ impl Render for SchemaView {
         if !self.search.focus_handle(cx).contains_focused(window, cx) {
             key_context.add("not_editing");
         }
-        let shown = self.shown_tables(cx);
-        let rows = shown
-            .iter()
-            .filter_map(|index| Some((*index, self.schema.tables.get(*index)?.clone())))
-            .map(|(index, table)| self.render_table(index, &table, cx))
-            .collect::<Vec<_>>();
-        let message = if self.schema.tables.is_empty() {
-            Some("The schema has no tables yet.")
-        } else if shown.is_empty() {
-            Some("No tables match the search.")
-        } else {
-            None
-        };
-        v_flex()
+        h_flex()
             .size_full()
             // The pane puts its toolbar above the item, so the item has to
             // shrink to fit under it rather than keep its content's height.
@@ -984,35 +1247,12 @@ impl Render for SchemaView {
             .on_action(
                 cx.listener(|this, _: &ShowTableInCode, window, cx| this.show_in_code(window, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &NewMigration, window, cx| this.new_migration(window, cx)),
-            )
             .on_action(cx.listener(|this, _: &OpenModel, window, cx| this.open_model(window, cx)))
             .on_action(
                 cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)),
             )
-            .child(self.render_toolbar(cx))
-            .child(self.render_summary(cx))
-            // The scrollbar goes on a wrapper rather than on the list: on the
-            // list it would scroll with the rows and count toward their height.
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        v_flex()
-                            .id("schema-tables")
-                            .size_full()
-                            .pb_2()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll_handle)
-                            .children(rows)
-                            .when_some(message, |list, message| {
-                                list.child(div().p_2().child(Self::muted(message)))
-                            }),
-                    )
-                    .vertical_scrollbar_for(&self.scroll_handle, window, cx),
-            )
+            .child(self.render_sidebar(window, cx))
+            .child(self.render_detail(window, cx))
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
                 deferred(
                     anchored()
@@ -1151,6 +1391,37 @@ end
         assert!(products.matches("price"));
         assert!(products.matches("prod"));
         assert!(!products.matches("state"));
+    }
+
+    #[test]
+    fn test_references() {
+        let schema = parse_schema(
+            r#"ActiveRecord::Schema[8.1].define(version: 1) do
+  create_table "authors", force: :cascade do |t|
+  end
+
+  create_table "posts", force: :cascade do |t|
+    t.bigint "author_id"
+    t.bigint "editor_id"
+  end
+
+  add_foreign_key "posts", "authors"
+  add_foreign_key "posts", "authors", column: "editor_id"
+end
+"#,
+        );
+        let posts = &schema.tables[1];
+        assert_eq!(posts.foreign_keys[0].column(), "author_id");
+        assert_eq!(posts.foreign_keys[1].column(), "editor_id");
+        assert_eq!(
+            schema.references_to("authors"),
+            vec![
+                ("posts".to_string(), "author_id".to_string()),
+                ("posts".to_string(), "editor_id".to_string()),
+            ]
+        );
+        assert!(schema.references_to("posts").is_empty());
+        assert_eq!(schema.table_index("posts"), Some(1));
     }
 
     #[test]

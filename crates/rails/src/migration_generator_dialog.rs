@@ -457,16 +457,6 @@ impl MigrationGeneratorDialog {
     }
 }
 
-impl MigrationGeneratorDialog {
-    /// Starts the dialog on a migration that changes `table`, as the schema
-    /// view opens it for the table selected there.
-    pub(crate) fn set_table(&mut self, table: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let editor = self.table_input.read(cx).editor().clone();
-        editor.set_text(table, window, cx);
-        cx.notify();
-    }
-}
-
 impl EventEmitter<DismissEvent> for MigrationGeneratorDialog {}
 
 impl ModalView for MigrationGeneratorDialog {}
