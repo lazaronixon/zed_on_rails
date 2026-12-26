@@ -699,6 +699,11 @@
     "bindings": {
       "cmd-ctrl-r": "rails::Server",
       "cmd-ctrl-t": "rails::RunAllTests",
+      "cmd-ctrl-shift-t": "rails::RunTestFile",
+      "cmd-ctrl-alt-t": "rails::RunTestAtCursor",
+      "cmd-ctrl-g": "rails::Generate",
+      "cmd-ctrl-m": "rails::DatabaseMigrate",
+      "cmd-ctrl-c": "rails::Console",
       "cmd-o": "workspace::Open",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open

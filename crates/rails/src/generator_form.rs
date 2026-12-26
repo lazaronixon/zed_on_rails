@@ -20,7 +20,14 @@ pub struct GeneratorHelp {
     /// The positional arguments from the usage line, such as `NAME`.
     pub arguments: Vec<GeneratorArgument>,
     pub option_groups: Vec<GeneratorOptionGroup>,
+    /// The first paragraph of the help's description, on one line.
+    pub description: String,
 }
+
+/// The option groups every generator shares, which are about how Thor runs
+/// rather than what the generator makes; `--pretend` and `--force` are
+/// offered as the Run group's switches instead.
+const RUNNER_OPTION_GROUPS: &[&str] = &["Runtime options", "Rails options"];
 
 #[derive(Debug, PartialEq)]
 pub struct GeneratorArgument {
@@ -90,6 +97,18 @@ pub fn parse_generator_help(generator: &str, help: &str) -> GeneratorHelp {
         if section == "Usage" {
             if let Some((_, rest)) = trimmed.split_once(&usage_prefix) {
                 parsed.arguments = parse_usage_arguments(rest);
+            }
+        } else if section == "Description" {
+            // Only the first paragraph, which says what the generator makes.
+            if trimmed.is_empty() {
+                if !parsed.description.is_empty() {
+                    section = "";
+                }
+            } else {
+                if !parsed.description.is_empty() {
+                    parsed.description.push(' ');
+                }
+                parsed.description.push_str(trimmed);
             }
         } else if section.ends_with("options") || section == "Options" {
             let Some(group) = parsed.option_groups.last_mut() else {
@@ -219,13 +238,73 @@ pub fn argument_label(name: &str) -> String {
     label
 }
 
-/// The label for an option: its description.
-fn option_label(option: &GeneratorOption) -> String {
-    if option.description.is_empty() {
-        argument_label(option.flag.trim_start_matches("--"))
-    } else {
-        option.description.clone()
+/// The title for an option, from its flag: `--test-framework` becomes
+/// "Test framework".
+fn option_title(option: &GeneratorOption) -> String {
+    argument_label(&option.flag.trim_start_matches("--").replace('-', "_"))
+}
+
+/// What an option's row says under its title: Thor's description, as a
+/// sentence, and its default.
+fn option_description(option: &GeneratorOption) -> String {
+    let mut description = option.description.trim().trim_end_matches('.').to_string();
+    if let Some(first) = description.get(..1) {
+        description = format!("{}{}", first.to_uppercase(), &description[1..]);
     }
+    if !description.is_empty() {
+        description.push('.');
+    }
+    match option.default.as_deref() {
+        Some(default) if !option.is_boolean() && !default.is_empty() => {
+            if !description.is_empty() {
+                description.push(' ');
+            }
+            description.push_str(&format!("Leave empty for {default}."));
+        }
+        _ => {}
+    }
+    description
+}
+
+/// What an argument's row says under its title, and its placeholder.
+fn argument_text(generator: &str, argument: &GeneratorArgument) -> (String, String) {
+    let optional = if argument.required {
+        ""
+    } else {
+        " Leave empty for none."
+    };
+    if argument.name.contains(":type") {
+        (
+            format!("Each as name:type, such as title:string or user:references.{optional}"),
+            "title:string body:text".to_string(),
+        )
+    } else if argument.name.eq_ignore_ascii_case("NAME") {
+        (
+            format!("The {generator}'s name, in snake_case or CamelCase.{optional}"),
+            argument_label(&argument.name).to_lowercase(),
+        )
+    } else {
+        (
+            format!("Written as {}.{optional}", argument.name),
+            argument.name.clone(),
+        )
+    }
+}
+
+/// A generator's name for a dialog's title: `scaffold_controller` becomes
+/// "Scaffold Controller".
+fn title_case(generator: &str) -> String {
+    generator
+        .split('_')
+        .map(|word| {
+            let mut characters = word.chars();
+            match characters.next() {
+                Some(first) => first.to_uppercase().chain(characters).collect(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What the user entered for one option.
@@ -287,7 +366,13 @@ pub(crate) struct GeneratorForm {
     argument_inputs: Vec<Entity<InputField>>,
     /// One control per option, in the order of `help.option_groups`.
     option_controls: Vec<OptionControl>,
-    error: Option<SharedString>,
+    /// Whether to only list the files it would write, with `--pretend`.
+    preview_only: bool,
+    /// Whether to overwrite files that exist, with `--force`.
+    overwrite: bool,
+    /// Whether the footer says why it can't run yet: once a field has
+    /// changed or Enter was pressed.
+    show_error: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -295,28 +380,18 @@ impl GeneratorForm {
     pub(crate) fn new(
         workspace: WeakEntity<Workspace>,
         generator: String,
-        help: GeneratorHelp,
+        mut help: GeneratorHelp,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        help.option_groups
+            .retain(|group| !RUNNER_OPTION_GROUPS.contains(&group.title.as_str()));
         let argument_inputs: Vec<Entity<InputField>> = help
             .arguments
             .iter()
-            .enumerate()
-            .map(|(position, argument)| {
-                // The usage line only shows what an argument looks like, not
-                // what it means, so the label stays neutral and the usage
-                // text becomes the placeholder.
-                let label = if argument.required {
-                    format!("Argument {}", position + 1)
-                } else {
-                    format!("Argument {} (optional)", position + 1)
-                };
-                cx.new(|cx| {
-                    InputField::new(window, cx, &argument.name)
-                        .label(label)
-                        .tab_index(0)
-                })
+            .map(|argument| {
+                let (_, placeholder) = argument_text(&generator, argument);
+                cx.new(|cx| InputField::new(window, cx, &placeholder).tab_index(0))
             })
             .collect();
         let option_controls = help
@@ -340,8 +415,9 @@ impl GeneratorForm {
             OptionControl::Input(input) => Some(input),
             _ => None,
         });
-        let subscriptions = settings_layout::redraw_on_edit(
+        let subscriptions = settings_layout::on_edit(
             argument_inputs.iter().chain(option_inputs),
+            |this: &mut Self| this.show_error = true,
             window,
             cx,
         );
@@ -353,7 +429,9 @@ impl GeneratorForm {
             help,
             argument_inputs,
             option_controls,
-            error: None,
+            preview_only: false,
+            overwrite: false,
+            show_error: false,
             _subscriptions: subscriptions,
         }
     }
@@ -376,13 +454,19 @@ impl GeneratorForm {
     /// Names the first required field left empty, if any.
     fn missing_field_error(&self, cx: &App) -> Option<SharedString> {
         let positional = self.positional_values(cx);
-        let position = self
+        let (argument, _) = self
             .help
             .arguments
             .iter()
             .zip(&positional)
-            .position(|(argument, value)| argument.required && value.trim().is_empty())?;
-        Some(format!("Argument {} is required.", position + 1).into())
+            .find(|(argument, value)| argument.required && value.trim().is_empty())?;
+        Some(
+            format!(
+                "Enter the {}.",
+                argument_label(&argument.name).to_lowercase()
+            )
+            .into(),
+        )
     }
 
     fn command(&self, cx: &App) -> Result<Vec<String>, SharedString> {
@@ -405,19 +489,21 @@ impl GeneratorForm {
                 (option, value)
             })
             .collect();
-        Ok(generator_form_arguments(
-            &self.generator,
-            &positional,
-            &options,
-        ))
+        let mut arguments = generator_form_arguments(&self.generator, &positional, &options);
+        if self.preview_only {
+            arguments.push("--pretend".to_string());
+        }
+        if self.overwrite {
+            arguments.push("--force".to_string());
+        }
+        Ok(arguments)
     }
 
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let arguments = match self.command(cx) {
             Ok(arguments) => arguments,
-            Err(error) => {
-                self.error = Some(error);
-                self.content.scroll_handle().set_offset(Default::default());
+            Err(_) => {
+                self.show_error = true;
                 cx.notify();
                 return;
             }
@@ -433,6 +519,7 @@ impl GeneratorForm {
     fn set_option_control(&mut self, index: usize, control: OptionControl, cx: &mut Context<Self>) {
         if let Some(slot) = self.option_controls.get_mut(index) {
             *slot = control;
+            self.show_error = true;
             cx.notify();
         }
     }
@@ -446,7 +533,7 @@ impl GeneratorForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let label = option_label(option);
+        let label = option_title(option);
         let control = match self.option_controls.get(index)? {
             OptionControl::Switch(enabled) => {
                 let this = cx.weak_entity();
@@ -492,7 +579,7 @@ impl GeneratorForm {
                     })
                     .collect();
                 let selected_label = if choice.is_empty() {
-                    "Choose…".to_string()
+                    "Default".to_string()
                 } else {
                     choice.clone()
                 };
@@ -505,7 +592,12 @@ impl GeneratorForm {
                 )
             }
         };
-        Some(settings_layout::row(label, None, control))
+        let description = option_description(option);
+        Some(settings_layout::row(
+            label,
+            (!description.is_empty()).then(|| description.into()),
+            control,
+        ))
     }
 }
 
@@ -526,19 +618,26 @@ impl Render for GeneratorForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let command = self.command(cx);
         let can_run = command.is_ok();
-        let mut items: Vec<AnyElement> = self
-            .argument_inputs
+        let error = command.as_ref().err().cloned().filter(|_| self.show_error);
+        let argument_rows = self
+            .help
+            .arguments
             .iter()
-            .map(|input| input.clone().into_any_element())
-            .collect();
-        if let Some(error) = self.error.clone().filter(|_| !can_run) {
-            items.push(
-                Label::new(error)
-                    .size(LabelSize::Small)
-                    .color(Color::Error)
-                    .into_any_element(),
-            );
-        }
+            .zip(&self.argument_inputs)
+            .map(|(argument, input)| {
+                let (description, _) = argument_text(&self.generator, argument);
+                settings_layout::row(
+                    argument_label(&argument.name),
+                    Some(description.into()),
+                    settings_layout::text_input(input),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut items = if argument_rows.is_empty() {
+            Vec::new()
+        } else {
+            settings_layout::group("Generator", argument_rows, cx)
+        };
 
         let mut index = 0;
         for group in &self.help.option_groups {
@@ -551,6 +650,33 @@ impl Render for GeneratorForm {
             }
             items.extend(settings_layout::group(group.title.clone(), rows, cx));
         }
+        let this = cx.weak_entity();
+        items.extend(settings_layout::group(
+            "Run",
+            vec![
+                settings_layout::row(
+                    "Preview only",
+                    Some("List the files it would write, without writing them.".into()),
+                    settings_layout::switch(
+                        "generator-preview-only",
+                        self.preview_only,
+                        this.clone(),
+                        |this: &mut Self, on| this.preview_only = on,
+                    ),
+                ),
+                settings_layout::row(
+                    "Overwrite existing files",
+                    Some("Replace files that exist instead of asking about each.".into()),
+                    settings_layout::switch(
+                        "generator-overwrite",
+                        self.overwrite,
+                        this,
+                        |this: &mut Self, on| this.overwrite = on,
+                    ),
+                ),
+            ],
+            cx,
+        ));
         let items = settings_layout::with_command_preview(
             items,
             command.map(|arguments| command_preview("bin/rails", &arguments)),
@@ -558,20 +684,31 @@ impl Render for GeneratorForm {
         );
         let items = self.content.render(items, cx);
 
+        let mut header = ModalHeader::new()
+            .headline(format!("Generate {}", title_case(&self.generator)))
+            .show_dismiss_button(true);
+        if !self.help.description.is_empty() {
+            header = header.description(self.help.description.clone());
+        }
         let modal = Modal::new("rails-generator-form", Some(self.content.scroll_handle()))
-            .header(
-                ModalHeader::new()
-                    .headline(format!("Generate {}", self.generator))
-                    .show_dismiss_button(true),
-            )
+            .header(header)
             .children(items);
 
-        let footer = ModalFooter::new().end_slot(
-            Button::new("generate", "Generate")
-                .style(ButtonStyle::Subtle)
-                .disabled(!can_run)
-                .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
-        );
+        let footer = ModalFooter::new()
+            .start_slot::<Label>(error.map(settings_layout::error_label))
+            .end_slot(
+                h_flex()
+                    .gap_1()
+                    .child(settings_layout::documentation_button(
+                        settings_layout::guide_url("command_line.html#bin-rails-generate"),
+                    ))
+                    .child(
+                        Button::new("generate", "Generate")
+                            .style(ButtonStyle::Subtle)
+                            .disabled(!can_run)
+                            .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+                    ),
+            );
 
         v_flex()
             .key_context("RailsGeneratorForm")
@@ -579,23 +716,15 @@ impl Render for GeneratorForm {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(40.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(modal.footer(footer))
     }
@@ -701,6 +830,36 @@ Examples:
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_help_text() {
+        let help = parse_generator_help("job", JOB_HELP);
+        assert_eq!(
+            help.description,
+            "Generates a new job. Pass the job name, either CamelCased or under_scored."
+        );
+        let test_framework = option(
+            "--test-framework",
+            Some("NAME"),
+            "Test framework to be invoked",
+            Some("test_unit"),
+        );
+        assert_eq!(option_title(&test_framework), "Test framework");
+        assert_eq!(
+            option_description(&test_framework),
+            "Test framework to be invoked. Leave empty for test_unit."
+        );
+        assert_eq!(title_case("scaffold_controller"), "Scaffold Controller");
+        let (description, placeholder) = argument_text(
+            "job",
+            &GeneratorArgument {
+                name: "NAME".to_string(),
+                required: true,
+            },
+        );
+        assert_eq!(description, "The job's name, in snake_case or CamelCase.");
+        assert_eq!(placeholder, "name");
     }
 
     #[test]

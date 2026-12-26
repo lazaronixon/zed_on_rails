@@ -22,6 +22,7 @@ use crate::{
     project_facts::{self, ProjectFacts, Source},
     run_bundle_command, run_interactive_command, run_kamal_command, run_rails_command,
     settings_layout::{self, DropdownEntry, ScrollingContent},
+    test_tasks::{TestFramework, detect_test_framework},
     with_rails_project_root,
 };
 
@@ -481,7 +482,9 @@ pub(crate) struct OptionsDialog {
     /// For the fields filled from another field's value, by index: the value
     /// last filled from, and the text filled in.
     filled: Vec<(usize, String, String)>,
-    error: Option<&'static str>,
+    /// Whether the footer says why the dialog can't run yet: once a field
+    /// has changed or Enter was pressed, not while it's still untouched.
+    show_error: bool,
     project_root: Option<PathBuf>,
     facts: ProjectFacts,
     _load_facts: Task<()>,
@@ -596,7 +599,7 @@ impl OptionsDialog {
             picked,
             placeholders: Vec::new(),
             filled: Vec::new(),
-            error: None,
+            show_error: false,
             project_root,
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
@@ -613,7 +616,7 @@ impl OptionsDialog {
                 None => picked.push(item),
             }
         }
-        self.error = None;
+        self.show_error = true;
         cx.notify();
     }
 
@@ -642,7 +645,7 @@ impl OptionsDialog {
             Box::new(move |event, _, cx| {
                 if event == ErasedEditorEvent::BufferEdited {
                     this.update(cx, |this, cx| {
-                        this.error = None;
+                        this.show_error = true;
                         cx.notify();
                     })
                     .log_err();
@@ -990,8 +993,8 @@ impl OptionsDialog {
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let command = match (self.spec.build)(&self.values(cx)) {
             Ok(command) => command,
-            Err(error) => {
-                self.error = Some(error);
+            Err(_) => {
+                self.show_error = true;
                 cx.notify();
                 return;
             }
@@ -1120,19 +1123,6 @@ impl OptionsDialog {
         cx: &App,
     ) -> Vec<AnyElement> {
         if !self.show_preview {
-            let mut items = items;
-            if let Err(error) = command {
-                items.push(
-                    div()
-                        .py_1()
-                        .child(
-                            Label::new(*error)
-                                .size(LabelSize::Small)
-                                .color(Color::Error),
-                        )
-                        .into_any_element(),
-                );
-            }
             return items;
         }
         if self.editor.is_some() || self.insert_with.is_some() {
@@ -1250,6 +1240,7 @@ impl OptionsDialog {
                                     if let Some(switch) = this.switches.get_mut(index) {
                                         *switch = on;
                                     }
+                                    this.show_error = true;
                                     cx.notify();
                                 })
                                 .log_err();
@@ -1276,6 +1267,7 @@ impl OptionsDialog {
                                         if let Some(selection) = this.selections.get_mut(index) {
                                             *selection = choice_index;
                                         }
+                                        this.show_error = true;
                                         cx.notify();
                                     })
                                     .log_err();
@@ -1341,6 +1333,7 @@ impl Render for OptionsDialog {
         self.update_filled_fields(&values, window, cx);
         let command = (self.spec.build)(&values);
         let can_run = command.is_ok();
+        let error = command.as_ref().err().copied().filter(|_| self.show_error);
         let items = self.render_fields(window, cx);
         let items = self.render_preview(items, &command, cx);
         let items = self.content.render(items, cx);
@@ -1350,23 +1343,15 @@ impl Render for OptionsDialog {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(40.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(
                 Modal::new(self.spec.id, Some(self.content.scroll_handle()))
@@ -1379,9 +1364,7 @@ impl Render for OptionsDialog {
                     .children(items)
                     .footer(
                         ModalFooter::new()
-                            .start_slot::<Label>(self.error.map(|error| {
-                                Label::new(error).size(LabelSize::Small).color(Color::Error)
-                            }))
+                            .start_slot::<Label>(error.map(settings_layout::error_label))
                             .end_slot(
                                 h_flex()
                                     .gap_1()
@@ -1412,17 +1395,53 @@ fn open(
     cx: &mut Context<Workspace>,
 ) {
     let workspace_handle = cx.weak_entity();
+    let documentation = command_documentation(spec.id);
     workspace.toggle_modal(window, cx, |window, cx| {
         OptionsDialog::new(
             workspace_handle,
             None,
             Some(project_root),
-            None,
+            documentation,
             spec,
             window,
             cx,
         )
     });
+}
+
+/// The guide that explains the command a dialog runs, by the dialog's id.
+fn command_documentation(id: &str) -> Option<String> {
+    let page = match id {
+        "rails-server-options" => "command_line.html#bin-rails-server",
+        "rails-runner-options" => "command_line.html#bin-rails-runner",
+        "rails-test-options" | "rails-rspec-options" => "testing.html#running-tests",
+        "rails-credentials-fetch" | "rails-credentials-edit" | "rails-credentials-show" => {
+            "security.html#custom-credentials"
+        }
+        "rails-notes" => "command_line.html#bin-rails-notes",
+        "rails-time-zones" => "command_line.html#bin-rails-time-zones-all",
+        "rails-assets-clean" => "asset_pipeline.html",
+        "rails-template-dependencies" => "caching_with_rails.html#dependencies",
+        "rails-plugin-new" => "engines.html#generating-an-engine",
+        "kamal-logs" | "kamal-exec" => {
+            return Some("https://kamal-deploy.org/docs/commands/app/".to_string());
+        }
+        "kamal-secrets-fetch" | "kamal-secrets-extract" => {
+            return Some("https://kamal-deploy.org/docs/commands/secrets/".to_string());
+        }
+        "bundle-outdated" => {
+            return Some("https://bundler.io/man/bundle-outdated.1.html".to_string());
+        }
+        "bundle-update" => return Some("https://bundler.io/man/bundle-update.1.html".to_string()),
+        "bundle-install" => {
+            return Some("https://bundler.io/man/bundle-install.1.html".to_string());
+        }
+        "bundle-config-set" => {
+            return Some("https://bundler.io/man/bundle-config.1.html".to_string());
+        }
+        _ => return None,
+    };
+    Some(settings_layout::guide_url(page))
 }
 
 fn insert_code(
@@ -2082,12 +2101,16 @@ fn server_command(values: &OptionValues) -> Result<DialogCommand, &'static str> 
     let mut arguments = vec!["server".to_string()];
     if let Some(port) = number(
         values.text("port"),
-        "The port must be a number, such as 3001.",
+        "Port takes a whole number, such as 3001.",
     )? {
         arguments.push(format!("--port={port}"));
     }
     if values.choice("binding") == OTHER_DEVICES {
         arguments.push("--binding=0.0.0.0".to_string());
+    }
+    let environment = values.text("environment");
+    if !environment.is_empty() {
+        arguments.push(format!("--environment={environment}"));
     }
     // The server runs in its own terminal tab, like Run Project.
     Ok(DialogCommand::RailsInteractive {
@@ -2098,20 +2121,35 @@ fn server_command(values: &OptionValues) -> Result<DialogCommand, &'static str> 
 
 const OTHER_DEVICES: &str = "This computer and other devices";
 
+/// The environments every Rails app has, offered before one's own.
+const ENVIRONMENTS: &[&str] = &["development", "test", "production"];
+
 fn server_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-server-options",
         title: "Start Server".into(),
-        description: "Starts rails server. Leave a field empty to use its default.".into(),
+        description: "Starts the app's server, with bin/rails server.".into(),
         run_label: "Start",
         fields: vec![
-            OptionField::text("port", "Port", "The port to listen on.", "3000"),
+            OptionField::text(
+                "port",
+                "Port",
+                "The port to listen on. Leave empty for 3000.",
+                "3000",
+            ),
             OptionField::choice(
                 "binding",
                 "Reachable from",
                 "Other devices on the network, such as a phone, need the second.",
                 vec!["This computer".to_string(), OTHER_DEVICES.to_string()],
             ),
+            OptionField::text(
+                "environment",
+                "Environment",
+                "The environment the app runs in. Leave empty for development.",
+                "development",
+            )
+            .suggest(Source::Fixed(ENVIRONMENTS), false),
         ],
         build: Rc::new(server_command),
     }
@@ -2120,7 +2158,7 @@ fn server_spec() -> OptionsSpec {
 fn run_code_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let code = values.text("code");
     if code.is_empty() {
-        return Err("Type the Ruby code to run.");
+        return Err("Enter the code to run.");
     }
     // The code is one argument, so `runner` gets it as typed.
     Ok(DialogCommand::Rails(vec![
@@ -2133,7 +2171,7 @@ fn run_code_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-runner-options",
         title: "Run Code".into(),
-        description: "Runs Ruby code with the app loaded, with rails runner.".into(),
+        description: "Runs Ruby code with the app loaded, with bin/rails runner.".into(),
         run_label: "Run",
         fields: vec![OptionField::text(
             "code",
@@ -2145,53 +2183,95 @@ fn run_code_spec() -> OptionsSpec {
     }
 }
 
-fn test_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
-    let mut arguments = vec!["test".to_string()];
-    arguments.extend(split_words(values.text("paths")));
+fn test_command(
+    framework: TestFramework,
+    values: &OptionValues,
+) -> Result<DialogCommand, &'static str> {
+    let paths = split_words(values.text("paths"));
     let name = values.text("name");
-    if !name.is_empty() {
-        arguments.push(format!("--name={name}"));
-    }
-    if let Some(seed) = number(
+    let seed = number(
         values.text("seed"),
-        "The seed must be a number, such as 12345.",
-    )? {
-        arguments.push(format!("--seed={seed}"));
+        "Seed takes a whole number, such as 12345.",
+    )?;
+    match framework {
+        TestFramework::Minitest => {
+            let mut arguments = vec!["test".to_string()];
+            arguments.extend(paths);
+            if !name.is_empty() {
+                arguments.push(format!("--name={name}"));
+            }
+            if let Some(seed) = seed {
+                arguments.push(format!("--seed={seed}"));
+            }
+            if values.switch("fail_fast") {
+                arguments.push("--fail-fast".to_string());
+            }
+            if values.switch("verbose") {
+                arguments.push("--verbose".to_string());
+            }
+            Ok(DialogCommand::Rails(arguments))
+        }
+        TestFramework::Rspec => {
+            let mut arguments = vec!["exec".to_string(), "rspec".to_string()];
+            arguments.extend(paths);
+            if !name.is_empty() {
+                arguments.push(format!("--example={name}"));
+            }
+            if let Some(seed) = seed {
+                arguments.push(format!("--seed={seed}"));
+            }
+            if values.switch("fail_fast") {
+                arguments.push("--fail-fast".to_string());
+            }
+            if values.switch("verbose") {
+                arguments.push("--format=documentation".to_string());
+            }
+            Ok(DialogCommand::Bundle(arguments))
+        }
     }
-    if values.switch("fail_fast") {
-        arguments.push("--fail-fast".to_string());
-    }
-    if values.switch("verbose") {
-        arguments.push("--verbose".to_string());
-    }
-    Ok(DialogCommand::Rails(arguments))
 }
 
-fn test_spec() -> OptionsSpec {
+fn test_spec(framework: TestFramework) -> OptionsSpec {
+    let (id, description, paths_description, paths_placeholder) = match framework {
+        TestFramework::Minitest => (
+            "rails-test-options",
+            "Runs the tests, with bin/rails test.",
+            "Folders or files to run. A file with :line, such as \
+             test/models/user_test.rb:12, runs one test. Leave empty for all.",
+            "All tests",
+        ),
+        TestFramework::Rspec => (
+            "rails-rspec-options",
+            "Runs the specs, with bundle exec rspec.",
+            "Folders or files to run. A file with :line, such as \
+             spec/models/user_spec.rb:12, runs one example. Leave empty for all.",
+            "All specs",
+        ),
+    };
+    let paths = OptionField::text("paths", "Paths", paths_description, paths_placeholder);
+    let paths = match framework {
+        TestFramework::Minitest => paths.suggest(Source::TestPaths, true),
+        TestFramework::Rspec => paths,
+    };
     OptionsSpec {
-        id: "rails-test-options",
+        id,
         title: "Run Tests".into(),
-        description: "Runs rails test. Leave a field empty to use its default.".into(),
+        description: description.into(),
         run_label: "Run",
         fields: vec![
-            OptionField::text(
-                "paths",
-                "Paths",
-                "Folders or files to run. Type a file with :line, such as \
-                 test/models/user_test.rb:12, to run one test. Leave empty for all.",
-                "All tests",
-            )
-            .suggest(Source::TestPaths, true),
+            paths,
             OptionField::text(
                 "name",
                 "Name",
-                "Only the tests with this name, or matching this /pattern/.",
+                "Only the tests with this name, or matching this /pattern/. Leave empty \
+                 for all.",
                 "/valid/",
             ),
             OptionField::text(
                 "seed",
                 "Seed",
-                "The seed a run printed, to run the tests in its order again.",
+                "The seed a run printed, to run the tests in its order again. Leave empty \
+                 for a random order.",
                 "12345",
             ),
             OptionField::switch(
@@ -2203,38 +2283,98 @@ fn test_spec() -> OptionsSpec {
             OptionField::switch(
                 "verbose",
                 "Verbose",
-                "Print each test's name and how long it took.",
+                "Print each test's name as it runs.",
                 false,
             ),
         ],
-        build: Rc::new(test_command),
+        build: Rc::new(move |values| test_command(framework, values)),
     }
+}
+
+/// `--environment` for the credentials of `environment`, or nothing for the
+/// shared ones in config/credentials.yml.enc.
+fn credentials_environment(values: &OptionValues) -> Vec<String> {
+    let environment = values.text("environment");
+    if environment.is_empty() {
+        Vec::new()
+    } else {
+        vec!["--environment".to_string(), environment.to_string()]
+    }
+}
+
+fn credentials_environment_field() -> OptionField {
+    OptionField::text(
+        "environment",
+        "Environment",
+        "The environment whose own credentials, in config/credentials, to use. Leave empty \
+         for the shared ones in config/credentials.yml.enc.",
+        "Shared",
+    )
+    .suggest(Source::Fixed(ENVIRONMENTS), false)
 }
 
 fn credentials_fetch_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let key = values.text("key");
     if key.is_empty() {
-        return Err("Type the key to fetch.");
+        return Err("Enter the key.");
     }
-    Ok(DialogCommand::Rails(vec![
-        "credentials:fetch".to_string(),
-        key.to_string(),
-    ]))
+    let mut arguments = vec!["credentials:fetch".to_string(), key.to_string()];
+    arguments.extend(credentials_environment(values));
+    Ok(DialogCommand::Rails(arguments))
 }
 
 fn credentials_fetch_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-credentials-fetch",
         title: "Fetch Credential".into(),
-        description: "Prints one value from the credentials with rails credentials:fetch.".into(),
+        description: "Prints one value from the credentials, with bin/rails credentials:fetch."
+            .into(),
         run_label: "Fetch",
-        fields: vec![OptionField::text(
-            "key",
-            "Key",
-            "The value's key, with dots between nested keys.",
-            "aws.access_key_id",
-        )],
+        fields: vec![
+            OptionField::text(
+                "key",
+                "Key",
+                "The value's key, with dots between nested keys.",
+                "aws.access_key_id",
+            ),
+            credentials_environment_field(),
+        ],
         build: Rc::new(credentials_fetch_command),
+    }
+}
+
+fn credentials_show_spec() -> OptionsSpec {
+    OptionsSpec {
+        id: "rails-credentials-show",
+        title: "Show Credentials".into(),
+        description: "Prints the decrypted credentials, with bin/rails credentials:show.".into(),
+        run_label: "Show",
+        fields: vec![credentials_environment_field()],
+        build: Rc::new(|values| {
+            let mut arguments = vec!["credentials:show".to_string()];
+            arguments.extend(credentials_environment(values));
+            Ok(DialogCommand::Rails(arguments))
+        }),
+    }
+}
+
+fn credentials_edit_spec() -> OptionsSpec {
+    OptionsSpec {
+        id: "rails-credentials-edit",
+        title: "Edit Credentials".into(),
+        description: "Opens the decrypted credentials in a tab, with bin/rails \
+                      credentials:edit. Close the tab to encrypt them again."
+            .into(),
+        run_label: "Edit",
+        fields: vec![credentials_environment_field()],
+        build: Rc::new(|values| {
+            let mut arguments = vec!["credentials:edit".to_string()];
+            arguments.extend(credentials_environment(values));
+            Ok(DialogCommand::RailsInteractive {
+                arguments,
+                new_terminal: true,
+            })
+        }),
     }
 }
 
@@ -2251,8 +2391,8 @@ fn notes_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
 fn notes_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-notes",
-        title: "Notes".into(),
-        description: "Lists the annotated comments in the code, with rails notes.".into(),
+        title: "List Notes".into(),
+        description: "Lists the annotated comments in the code, with bin/rails notes.".into(),
         run_label: "List",
         fields: vec![
             OptionField::text(
@@ -2282,13 +2422,13 @@ fn time_zones_command(values: &OptionValues) -> Result<DialogCommand, &'static s
 fn time_zones_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-time-zones",
-        title: "Time Zones".into(),
-        description: "Lists the time zone names Rails knows, with rails time:zones.".into(),
+        title: "List Time Zones".into(),
+        description: "Lists the time zone names Rails knows, with bin/rails time:zones.".into(),
         run_label: "List",
         fields: vec![OptionField::text(
             "filter",
             "Filter",
-            "A country code or UTC offset. Leave it empty for every zone.",
+            "A country code or UTC offset. Leave empty for every zone.",
             "US",
         )],
         build: Rc::new(time_zones_command),
@@ -2298,7 +2438,7 @@ fn time_zones_spec() -> OptionsSpec {
 fn assets_clean_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let keep = number(
         values.text("keep"),
-        "Type how many versions to keep, such as 2.",
+        "Versions to keep takes a whole number, such as 2.",
     )?;
     Ok(DialogCommand::Rails(vec![match keep {
         Some(keep) => format!("assets:clean[{keep}]"),
@@ -2310,12 +2450,12 @@ fn assets_clean_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-assets-clean",
         title: "Clean Assets".into(),
-        description: "Removes old compiled assets with rails assets:clean.".into(),
+        description: "Removes old compiled assets, with bin/rails assets:clean.".into(),
         run_label: "Clean",
         fields: vec![OptionField::text(
             "keep",
             "Versions to keep",
-            "How many old versions of each asset to keep. Leave it empty to keep 2.",
+            "How many old versions of each asset to keep. Leave empty to keep 2.",
             "2",
         )],
         build: Rc::new(assets_clean_command),
@@ -2325,7 +2465,7 @@ fn assets_clean_spec() -> OptionsSpec {
 fn template_dependencies_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let template = values.text("template");
     if template.is_empty() {
-        return Err("Type the template.");
+        return Err("Pick the template.");
     }
     let task = if values.switch("nested") {
         "cache_digests:nested_dependencies"
@@ -2341,8 +2481,9 @@ fn template_dependencies_command(values: &OptionValues) -> Result<DialogCommand,
 fn template_dependencies_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-template-dependencies",
-        title: "Template Dependencies".into(),
-        description: "Lists the templates a template renders, which its cache key depends on."
+        title: "List Template Dependencies".into(),
+        description: "Lists the templates a template renders, which its cache key depends on, \
+                      with bin/rails cache_digests:dependencies."
             .into(),
         run_label: "List",
         fields: vec![
@@ -2368,7 +2509,7 @@ fn kamal_logs_command(values: &OptionValues) -> Result<DialogCommand, &'static s
     let mut arguments = vec!["app".to_string(), "logs".to_string()];
     if let Some(lines) = number(
         values.text("lines"),
-        "The line count must be a number, such as 100.",
+        "Lines takes a whole number, such as 100.",
     )? {
         arguments.push(format!("--lines={lines}"));
     }
@@ -2395,8 +2536,8 @@ fn kamal_logs_command(values: &OptionValues) -> Result<DialogCommand, &'static s
 fn kamal_logs_spec() -> OptionsSpec {
     OptionsSpec {
         id: "kamal-logs",
-        title: "Logs".into(),
-        description: "Shows the app's logs from the servers, with kamal app logs.".into(),
+        title: "Show App Logs".into(),
+        description: "Shows the app's logs from the servers, with bin/kamal app logs.".into(),
         run_label: "Show",
         fields: vec![
             OptionField::text(
@@ -2427,7 +2568,7 @@ fn kamal_logs_spec() -> OptionsSpec {
             ),
             OptionField::text(
                 "since",
-                "Custom Since",
+                "Since when",
                 "A while back, such as 42m or 3h, or a time, such as 2026-01-02T13:00.",
                 "42m",
             )
@@ -2449,7 +2590,7 @@ fn kamal_exec_command(
 ) -> Result<DialogCommand, &'static str> {
     let command = values.text("command");
     if command.is_empty() {
-        return Err("Type the command to run.");
+        return Err("Enter the command.");
     }
     let mut arguments = match accessory {
         Some(accessory) => vec![
@@ -2472,12 +2613,12 @@ fn kamal_exec_command(
 fn kamal_exec_spec(accessory: Option<String>) -> OptionsSpec {
     let (title, description) = match &accessory {
         Some(accessory) => (
-            format!("Exec in {accessory}"),
-            format!("Runs a command in the {accessory} accessory, with kamal accessory exec."),
+            format!("Run in {accessory}"),
+            format!("Runs a command in the {accessory} accessory, with bin/kamal accessory exec."),
         ),
         None => (
-            "Exec".to_string(),
-            "Runs a command in the app container, with kamal app exec.".to_string(),
+            "Run in App Container".to_string(),
+            "Runs a command in the app container, with bin/kamal app exec.".to_string(),
         ),
     };
     OptionsSpec {
@@ -2526,7 +2667,7 @@ fn bundle_outdated_command(values: &OptionValues) -> Result<DialogCommand, &'sta
 fn bundle_outdated_spec() -> OptionsSpec {
     OptionsSpec {
         id: "bundle-outdated",
-        title: "Outdated Gems".into(),
+        title: "List Outdated Gems".into(),
         description: "Lists the gems that have newer versions, with bundle outdated.".into(),
         run_label: "List",
         fields: vec![
@@ -2583,7 +2724,7 @@ fn bundle_update_spec() -> OptionsSpec {
             OptionField::text(
                 "gems",
                 "Gems",
-                "The Gemfile's gems to update. Leave it empty to update every gem.",
+                "The Gemfile's gems to update. Leave empty to update every gem.",
                 "Every gem",
             )
             .select(Source::Gems, true),
@@ -2608,10 +2749,7 @@ fn bundle_update_spec() -> OptionsSpec {
 
 fn bundle_install_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let mut arguments = vec!["install".to_string()];
-    if let Some(jobs) = number(
-        values.text("jobs"),
-        "The job count must be a number, such as 4.",
-    )? {
+    if let Some(jobs) = number(values.text("jobs"), "Jobs takes a whole number, such as 4.")? {
         arguments.push(format!("--jobs={jobs}"));
     }
     if values.switch("prefer_local") {
@@ -2633,7 +2771,7 @@ fn bundle_install_spec() -> OptionsSpec {
             OptionField::text(
                 "jobs",
                 "Jobs",
-                "How many gems to install at once. Leave it empty for Bundler's default.",
+                "How many gems to install at once. Leave empty for Bundler's default.",
                 "4",
             ),
             OptionField::switch(
@@ -2656,7 +2794,7 @@ fn bundle_install_spec() -> OptionsSpec {
 fn plugin_new_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let path = values.text("path");
     if !is_path_inside_project(path) {
-        return Err("Type a path inside the project, such as engines/billing.");
+        return Err("Enter a path inside the project, such as engines/billing.");
     }
     let mut arguments = vec!["plugin".to_string(), "new".to_string(), path.to_string()];
     match values.choice("kind") {
@@ -2671,7 +2809,8 @@ fn plugin_new_spec() -> OptionsSpec {
     OptionsSpec {
         id: "rails-plugin-new",
         title: "New Plugin".into(),
-        description: "Creates a plugin or engine inside the project, with rails plugin new.".into(),
+        description: "Creates a plugin or engine inside the project, with bin/rails plugin new."
+            .into(),
         run_label: "Create",
         fields: vec![
             OptionField::text(
@@ -2716,7 +2855,7 @@ fn bundle_config_set_command(values: &OptionValues) -> Result<DialogCommand, &'s
     }
     let value = split_words(values.text("value"));
     if value.is_empty() {
-        return Err("Type the value.");
+        return Err("Enter the value.");
     }
     let mut arguments = vec![
         "config".to_string(),
@@ -2731,7 +2870,7 @@ fn bundle_config_set_command(values: &OptionValues) -> Result<DialogCommand, &'s
 fn bundle_config_set_spec() -> OptionsSpec {
     OptionsSpec {
         id: "bundle-config-set",
-        title: "Set Config".into(),
+        title: "Set Bundler Setting".into(),
         description: "Sets a Bundler setting for this project, with bundle config set --local."
             .into(),
         run_label: "Set",
@@ -2746,7 +2885,7 @@ fn bundle_config_set_spec() -> OptionsSpec {
             OptionField::text(
                 "value",
                 "Value",
-                "Groups, such as for without, are separated by spaces.",
+                "The setting's value; for without and with, the groups.",
                 "4",
             ),
         ],
@@ -2771,7 +2910,7 @@ const SECRETS_ADAPTERS: &[(&str, &str)] = &[
 fn kamal_secrets_fetch_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let secrets = split_words(values.text("secrets"));
     if secrets.is_empty() {
-        return Err("Type the secrets to fetch.");
+        return Err("Enter the secrets.");
     }
     let adapter = SECRETS_ADAPTERS
         .iter()
@@ -2803,7 +2942,7 @@ fn kamal_secrets_fetch_spec() -> OptionsSpec {
         fields: vec![
             OptionField::choice(
                 "adapter",
-                "Password Manager",
+                "Password manager",
                 "Where the secrets are kept.",
                 SECRETS_ADAPTERS
                     .iter()
@@ -2825,7 +2964,7 @@ fn kamal_secrets_fetch_spec() -> OptionsSpec {
             OptionField::text(
                 "secrets",
                 "Secrets",
-                "Their names, separated by spaces.",
+                "The names of the secrets to fetch.",
                 "REGISTRY_PASSWORD DB_PASSWORD",
             ),
         ],
@@ -2836,7 +2975,7 @@ fn kamal_secrets_fetch_spec() -> OptionsSpec {
 fn kamal_secrets_extract_command(values: &OptionValues) -> Result<DialogCommand, &'static str> {
     let name = values.text("name");
     if name.is_empty() || name.contains(char::is_whitespace) {
-        return Err("Type the name of the secret.");
+        return Err("Enter the secret's name.");
     }
     let secrets = fetched_secrets(values.text("secrets"))
         .ok_or("Paste the JSON that Fetch Secrets printed.")?;
@@ -2942,7 +3081,23 @@ pub(crate) fn toggle_tests(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    open_in_project(workspace, test_spec, window, cx);
+    with_rails_project_root(
+        workspace,
+        window,
+        cx,
+        move |workspace, project_root, window, cx| {
+            let fs = workspace.app_state().fs.clone();
+            cx.spawn_in(window, async move |workspace, cx| {
+                let framework = detect_test_framework(&fs, &project_root).await;
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        open(workspace, test_spec(framework), project_root, window, cx)
+                    })
+                    .log_err();
+            })
+            .detach();
+        },
+    );
 }
 
 pub(crate) fn toggle_credentials_fetch(
@@ -2951,6 +3106,22 @@ pub(crate) fn toggle_credentials_fetch(
     cx: &mut Context<Workspace>,
 ) {
     open_in_project(workspace, credentials_fetch_spec, window, cx);
+}
+
+pub(crate) fn toggle_credentials_show(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_in_project(workspace, credentials_show_spec, window, cx);
+}
+
+pub(crate) fn toggle_credentials_edit(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_in_project(workspace, credentials_edit_spec, window, cx);
 }
 
 pub(crate) fn toggle_notes(
@@ -3290,6 +3461,10 @@ end
             server_command(&values(&[("binding", choice("This computer"))])),
             Ok(interactive(&["server"], false))
         );
+        assert_eq!(
+            server_command(&values(&[("environment", text("production"))])),
+            Ok(interactive(&["server", "--environment=production"], false))
+        );
         assert!(server_command(&values(&[("port", text("abc"))])).is_err());
     }
 
@@ -3408,9 +3583,31 @@ end
 
     #[test]
     fn test_test_command() {
-        assert_eq!(arguments(test_command(&OptionValues::default())), ["test"]);
+        let minitest = |values: &OptionValues| test_command(TestFramework::Minitest, values);
+        assert_eq!(arguments(minitest(&OptionValues::default())), ["test"]);
         assert_eq!(
-            arguments(test_command(&values(&[
+            test_command(
+                TestFramework::Rspec,
+                &values(&[
+                    ("paths", text("spec/models")),
+                    ("name", text("saves")),
+                    ("verbose", OptionValue::Switch(true)),
+                ])
+            ),
+            Ok(DialogCommand::Bundle(
+                [
+                    "exec",
+                    "rspec",
+                    "spec/models",
+                    "--example=saves",
+                    "--format=documentation"
+                ]
+                .map(str::to_string)
+                .to_vec()
+            ))
+        );
+        assert_eq!(
+            arguments(minitest(&values(&[
                 ("paths", text("test/models test/models/user_test.rb:12")),
                 ("name", text("/valid/")),
                 ("seed", text("12345")),
@@ -3427,7 +3624,7 @@ end
                 "--verbose"
             ]
         );
-        assert!(test_command(&values(&[("seed", text("one"))])).is_err());
+        assert!(minitest(&values(&[("seed", text("one"))])).is_err());
     }
 
     #[test]
@@ -3436,6 +3633,18 @@ end
         assert_eq!(
             credentials_fetch_command(&values(&[("key", text("aws.access_key_id"))])),
             Ok(rails(&["credentials:fetch", "aws.access_key_id"]))
+        );
+        assert_eq!(
+            credentials_fetch_command(&values(&[
+                ("key", text("aws.access_key_id")),
+                ("environment", text("production")),
+            ])),
+            Ok(rails(&[
+                "credentials:fetch",
+                "aws.access_key_id",
+                "--environment",
+                "production"
+            ]))
         );
     }
 

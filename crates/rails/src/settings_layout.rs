@@ -35,6 +35,36 @@ pub(crate) fn redraw_on_edit<'a, T: 'static>(
         .collect()
 }
 
+/// Like [`redraw_on_edit`], and also calls `on_edit`, such as to start
+/// showing why the dialog can't run yet once the user has typed.
+pub(crate) fn on_edit<'a, T: 'static>(
+    inputs: impl IntoIterator<Item = &'a Entity<InputField>>,
+    on_edit: fn(&mut T),
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> Vec<Subscription> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            let this = cx.weak_entity();
+            let editor = input.read(cx).editor().clone();
+            editor.subscribe(
+                Box::new(move |event, _, cx| {
+                    if event == ErasedEditorEvent::BufferEdited {
+                        this.update(cx, |this, cx| {
+                            on_edit(this);
+                            cx.notify();
+                        })
+                        .log_err();
+                    }
+                }),
+                window,
+                cx,
+            )
+        })
+        .collect()
+}
+
 /// The command the dialog will run, or why it can't run yet, as its last
 /// group.
 pub(crate) fn with_command_preview(
@@ -108,6 +138,48 @@ impl ScrollingContent {
             self.scroll_handle.scroll_to_item(index);
         }
     }
+
+    /// Moves focus to the next tab stop of the dialog `container` tracks, or
+    /// the previous one when `forward` is false, in the window's tab order,
+    /// going round to the dialog's first (or last) one, and scrolls it into
+    /// view.
+    pub(crate) fn move_focus(
+        &self,
+        container: &FocusHandle,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // The window's tab order also holds the stops behind the dialog, so
+        // focus moves on past them until it is back inside it.
+        const MAX_TAB_STOPS: usize = 512;
+        for _ in 0..MAX_TAB_STOPS {
+            if forward {
+                window.focus_next(cx);
+            } else {
+                window.focus_prev(cx);
+            }
+            if container.contains_focused(window, cx) {
+                break;
+            }
+        }
+        self.reveal_focused(window, cx);
+    }
+}
+
+/// The width of every Rails dialog.
+pub(crate) fn dialog_width() -> Rems {
+    rems(44.)
+}
+
+/// The footer's message for why the dialog can't run yet.
+pub(crate) fn error_label(error: impl Into<SharedString>) -> Label {
+    Label::new(error).size(LabelSize::Small).color(Color::Error)
+}
+
+/// The Rails Guides page at `page`, such as `command_line.html#bin-rails-generate`.
+pub(crate) fn guide_url(page: &str) -> String {
+    format!("https://guides.rubyonrails.org/{page}")
 }
 
 /// The Rails API documentation, for the page at `page` such as

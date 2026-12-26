@@ -1,4 +1,4 @@
-use std::{path::PathBuf, rc::Rc};
+use std::path::PathBuf;
 
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
@@ -10,11 +10,11 @@ use util::ResultExt as _;
 use workspace::{ModalView, Workspace};
 
 use crate::{
-    combo_box::combo_box,
+    combo_box::{combo_box, select_box},
     command_preview,
     project_facts::{ProjectFacts, Source},
     run_rails_command,
-    settings_layout::{self, DropdownEntry, ScrollingContent},
+    settings_layout::{self, ScrollingContent},
 };
 
 /// Where the names of what `generator` made come from, for the generators
@@ -34,10 +34,20 @@ fn names_source(generator: &str) -> Option<Source> {
     }
 }
 
+/// Whether what `generator` made includes a migration, which should be rolled
+/// back before its file is deleted.
+fn makes_migration(generator: &str) -> bool {
+    matches!(
+        generator,
+        "model" | "scaffold" | "resource" | "migration" | "authentication"
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DestroyOptions {
     pub generator: String,
     pub name: String,
+    pub pretend: bool,
 }
 
 impl DestroyOptions {
@@ -48,20 +58,27 @@ impl DestroyOptions {
         if !name.is_empty() {
             arguments.push(name.to_string());
         }
+        if self.pretend {
+            arguments.push("--pretend".to_string());
+        }
         arguments
     }
 }
-
-/// The generator picked when the dialog opens, if the project has it.
-const DEFAULT_GENERATOR: &str = "scaffold";
 
 pub(crate) struct DestroyDialog {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     content: ScrollingContent,
     generators: Vec<String>,
-    selected_generator: usize,
+    generator_input: Entity<InputField>,
+    /// The generator the name was entered for, to clear the name when the
+    /// generator changes, since it would name something else.
+    name_generator: String,
     name_input: Entity<InputField>,
+    pretend: bool,
+    /// Whether the footer says why it can't run yet: once a field has
+    /// changed or Enter was pressed.
+    show_error: bool,
     facts: ProjectFacts,
     _load_facts: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -75,16 +92,18 @@ impl DestroyDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let selected_generator = generators
-            .iter()
-            .position(|generator| generator == DEFAULT_GENERATOR)
-            .unwrap_or(0);
         let load_facts =
             ProjectFacts::load_root_into(project_root, cx, |this: &mut Self, facts| {
                 this.facts = facts
             });
+        let generator_input = cx.new(|cx| InputField::new(window, cx, "scaffold").tab_index(0));
         let name_input = cx.new(|cx| InputField::new(window, cx, "Post").tab_index(0));
-        let subscriptions = settings_layout::redraw_on_edit([&name_input], window, cx);
+        let subscriptions = settings_layout::on_edit(
+            [&generator_input, &name_input],
+            |this: &mut Self| this.show_error = true,
+            window,
+            cx,
+        );
         Self {
             facts: ProjectFacts::default(),
             _load_facts: load_facts,
@@ -93,8 +112,11 @@ impl DestroyDialog {
             focus_handle: cx.focus_handle(),
             content: ScrollingContent::new(cx),
             generators,
-            selected_generator,
+            generator_input,
+            name_generator: String::new(),
             name_input,
+            pretend: false,
+            show_error: false,
         }
     }
 
@@ -102,23 +124,27 @@ impl DestroyDialog {
     /// the project's files tell need the name of what to destroy.
     fn command(&self, cx: &App) -> Result<Vec<String>, SharedString> {
         let options = self.options(cx);
+        if options.generator.is_empty() {
+            return Err("Pick the generator.".into());
+        }
+        if !self.generators.contains(&options.generator) {
+            return Err("Pick one of the project's generators.".into());
+        }
         if options.name.trim().is_empty() && names_source(&options.generator).is_some() {
-            return Err(format!("Enter the name of the {} to destroy.", options.generator).into());
+            return Err(format!("Pick the {} to destroy.", options.generator).into());
         }
         Ok(options.arguments())
     }
 
-    fn generator(&self) -> String {
-        self.generators
-            .get(self.selected_generator)
-            .cloned()
-            .unwrap_or_default()
+    fn generator(&self, cx: &App) -> String {
+        self.generator_input.read(cx).text(cx).trim().to_string()
     }
 
     fn options(&self, cx: &App) -> DestroyOptions {
         DestroyOptions {
-            generator: self.generator(),
+            generator: self.generator(cx),
             name: self.name_input.read(cx).text(cx),
+            pretend: self.pretend,
         }
     }
 
@@ -132,7 +158,8 @@ impl DestroyDialog {
 
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(arguments) = self.command(cx) else {
-            window.focus(&self.name_input.read(cx).focus_handle(cx), cx);
+            self.show_error = true;
+            cx.notify();
             return;
         };
         cx.emit(DismissEvent);
@@ -148,30 +175,7 @@ impl DestroyDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let generator_entries = self
-            .generators
-            .iter()
-            .enumerate()
-            .map(|(index, generator)| {
-                let this = cx.weak_entity();
-                DropdownEntry {
-                    label: generator.clone().into(),
-                    on_select: Rc::new(move |window, cx| {
-                        this.update(cx, |this, cx| {
-                            if this.selected_generator != index {
-                                // A name picked for another generator names something else.
-                                let editor = this.name_input.read(cx).editor().clone();
-                                editor.set_text("", window, cx);
-                            }
-                            this.selected_generator = index;
-                            cx.notify();
-                        })
-                        .log_err();
-                    }),
-                }
-            })
-            .collect();
-        let generator = self.generator();
+        let generator = self.generator(cx);
         let name = match names_source(&generator) {
             Some(source) => combo_box(
                 &format!("destroy-name-{generator}"),
@@ -183,14 +187,21 @@ impl DestroyDialog {
             ),
             None => settings_layout::text_input(&self.name_input).into_any_element(),
         };
+        let generator_description = if makes_migration(&generator) {
+            "The generator that made the code. Roll back its migration first: destroying it \
+             deletes the migration file, but not the tables or columns it made."
+        } else {
+            "The generator that made the code."
+        };
         let rows = vec![
             settings_layout::row(
                 "Generator",
-                Some("The generator that made the code.".into()),
-                settings_layout::dropdown(
+                Some(generator_description.into()),
+                select_box(
                     "destroy-generator",
-                    generator,
-                    generator_entries,
+                    &self.generator_input,
+                    self.generators.clone(),
+                    false,
                     window,
                     cx,
                 ),
@@ -198,11 +209,21 @@ impl DestroyDialog {
             settings_layout::row(
                 "Name",
                 Some(
-                    "The name the code was generated with. Leave it empty for a generator \
-                     that takes none, such as authentication."
+                    "The name the code was generated with. Leave empty for a generator that \
+                     takes none, such as authentication."
                         .into(),
                 ),
                 name,
+            ),
+            settings_layout::row(
+                "Preview only",
+                Some("List the files it would delete, without deleting them.".into()),
+                settings_layout::switch(
+                    "destroy-pretend",
+                    self.pretend,
+                    cx.weak_entity(),
+                    |this: &mut Self, value| this.pretend = value,
+                ),
             ),
         ];
         settings_layout::group("Destroy", rows, cx)
@@ -215,14 +236,21 @@ impl ModalView for DestroyDialog {}
 
 impl Focusable for DestroyDialog {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.name_input.read(cx).focus_handle(cx)
+        self.generator_input.read(cx).focus_handle(cx)
     }
 }
 
 impl Render for DestroyDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let generator = self.generator(cx);
+        if generator != self.name_generator {
+            self.name_generator = generator;
+            let editor = self.name_input.read(cx).editor().clone();
+            editor.set_text("", window, cx);
+        }
         let command = self.command(cx);
         let can_run = command.is_ok();
+        let error = command.as_ref().err().cloned().filter(|_| self.show_error);
         let items = self.render_destroy_section(window, cx);
         let items = settings_layout::with_command_preview(
             items,
@@ -236,40 +264,38 @@ impl Render for DestroyDialog {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.focus_handle.focus(window, cx);
-                    window.focus_next(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                if !this.focus_handle.contains_focused(window, cx) {
-                    this.content.end_focus_handle().focus(window, cx);
-                    window.focus_prev(cx);
-                }
-                this.content.reveal_focused(window, cx);
+                this.content
+                    .move_focus(&this.focus_handle, false, window, cx);
             }))
             .elevation_3(cx)
-            .w(rems(40.))
+            .w(settings_layout::dialog_width())
             .max_h(rems(44.))
             .child(
                 Modal::new("rails-destroy", Some(self.content.scroll_handle()))
                     .header(
                         ModalHeader::new()
                             .headline("Destroy")
-                            .description("Removes the code a generator made, with rails destroy.")
+                            .description(
+                                "Removes the code a generator made, with bin/rails destroy.",
+                            )
                             .show_dismiss_button(true),
                     )
                     .children(items)
                     .footer(
-                        ModalFooter::new().end_slot(
-                            Button::new("destroy", "Destroy")
-                                .style(ButtonStyle::Subtle)
-                                .disabled(!can_run)
-                                .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
-                        ),
+                        ModalFooter::new()
+                            .start_slot::<Label>(error.map(settings_layout::error_label))
+                            .end_slot(
+                                Button::new("destroy", "Destroy")
+                                    .style(ButtonStyle::Subtle)
+                                    .disabled(!can_run)
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.run(window, cx)),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -284,13 +310,18 @@ mod tests {
         let options = DestroyOptions {
             generator: "model".to_string(),
             name: " Post ".to_string(),
+            pretend: false,
         };
         assert_eq!(options.arguments(), ["destroy", "model", "Post"]);
 
         let options = DestroyOptions {
             generator: "authentication".to_string(),
             name: "  ".to_string(),
+            pretend: true,
         };
-        assert_eq!(options.arguments(), ["destroy", "authentication"]);
+        assert_eq!(
+            options.arguments(),
+            ["destroy", "authentication", "--pretend"]
+        );
     }
 }
