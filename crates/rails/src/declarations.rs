@@ -326,22 +326,56 @@ impl Declaration {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        options_dialog::open_insert(workspace, self.spec(), self.documentation_url(), window, cx);
+    }
+
+    /// Opens the dialog, which hands its code to `insert` instead of writing
+    /// it at the cursor.
+    pub(crate) fn open_with(
+        &'static self,
+        workspace: &mut Workspace,
+        insert: options_dialog::InsertHandler,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        options_dialog::open_insert_with(
+            workspace,
+            self.spec(),
+            self.documentation_url(),
+            insert,
+            window,
+            cx,
+        );
+    }
+
+    fn spec(&self) -> OptionsSpec {
         let build = self.build;
-        let spec = OptionsSpec {
+        OptionsSpec {
             id: "rails-declaration",
             title: self.title.into(),
             description: self.description.into(),
             run_label: "Insert",
             fields: (self.fields)(),
             build: Rc::new(move |values| build(values).map(DialogCommand::Insert)),
-        };
-        let documentation = if self.documentation.starts_with("https://") {
+        }
+    }
+
+    fn documentation_url(&self) -> String {
+        if self.documentation.starts_with("https://") {
             self.documentation.to_string()
         } else {
             format!("https://api.rubyonrails.org/{}", self.documentation)
-        };
-        options_dialog::open_insert(workspace, spec, documentation, window, cx);
+        }
     }
+}
+
+/// The Insert Code… entries that go in a routes file, with their names
+/// without the framework, such as `Resources`.
+pub(crate) fn route_declarations() -> impl Iterator<Item = (&'static str, &'static Declaration)> {
+    DECLARATIONS.iter().filter_map(|declaration| {
+        let (_, framework, name) = framework(declaration.label);
+        (framework == "Routes").then_some((name, declaration))
+    })
 }
 
 fn choices(names: &[&str]) -> Vec<String> {

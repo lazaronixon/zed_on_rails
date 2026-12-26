@@ -710,6 +710,7 @@ fn main() {
 
         repl::init(app_state.fs.clone(), cx);
         recent_projects::init(cx);
+        visual_editor::init(cx);
         rails::init(cx);
         dev_container::init(cx);
 

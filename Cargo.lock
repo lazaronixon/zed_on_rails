@@ -15245,9 +15245,11 @@ dependencies = [
  "settings",
  "shlex 2.0.1",
  "task",
+ "theme_settings",
  "ui",
  "ui_input",
  "util",
+ "visual_editor",
  "workspace",
  "zed_actions",
 ]
@@ -20456,6 +20458,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "visual_editor"
+version = "0.1.0"
+dependencies = [
+ "collections",
+ "editor",
+ "gpui",
+ "language",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "vscode_theme"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23416,6 +23431,7 @@ dependencies = [
  "uuid",
  "vim",
  "vim_mode_setting",
+ "visual_editor",
  "web_search",
  "web_search_providers",
  "which_key",

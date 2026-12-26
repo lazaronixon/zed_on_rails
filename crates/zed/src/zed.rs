@@ -1478,6 +1478,9 @@ fn initialize_pane(
             toolbar.add_item(solo_diff_style_toolbar, window, cx);
             let file_diff_style_toolbar = cx.new(FileDiffStyleToolbar::new);
             toolbar.add_item(file_diff_style_toolbar, window, cx);
+            let visual_editor_switch =
+                cx.new(|_| visual_editor::VisualEditorSwitch::new(workspace_handle.clone()));
+            toolbar.add_item(visual_editor_switch, window, cx);
             let breadcrumbs = cx.new(|_| Breadcrumbs::new());
             toolbar.add_item(breadcrumbs, window, cx);
             let buffer_search_bar = cx.new(|cx| {

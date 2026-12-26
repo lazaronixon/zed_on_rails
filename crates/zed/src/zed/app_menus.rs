@@ -818,6 +818,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             ],
         },
     ];
-    rails::hide_unavailable_commands(&mut menus, cx);
+    rails::disable_unavailable_commands(&mut menus, cx);
     menus
 }

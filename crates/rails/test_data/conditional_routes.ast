@@ -1,0 +1,365 @@
+@ ProgramNode (location: (1,0)-(11,3))
+├── flags: ∅
+├── locals: []
+└── statements:
+    @ StatementsNode (location: (1,0)-(11,3))
+    ├── flags: ∅
+    └── body: (length: 1)
+        └── @ CallNode (location: (1,0)-(11,3))
+            ├── flags: newline
+            ├── receiver:
+            │   @ CallNode (location: (1,0)-(1,24))
+            │   ├── flags: ∅
+            │   ├── receiver:
+            │   │   @ CallNode (location: (1,0)-(1,17))
+            │   │   ├── flags: ∅
+            │   │   ├── receiver:
+            │   │   │   @ ConstantReadNode (location: (1,0)-(1,5))
+            │   │   │   ├── flags: ∅
+            │   │   │   └── name: :Rails
+            │   │   ├── call_operator_loc: (1,5)-(1,6) = "."
+            │   │   ├── name: :application
+            │   │   ├── message_loc: (1,6)-(1,17) = "application"
+            │   │   ├── opening_loc: ∅
+            │   │   ├── arguments: ∅
+            │   │   ├── closing_loc: ∅
+            │   │   ├── equal_loc: ∅
+            │   │   └── block: ∅
+            │   ├── call_operator_loc: (1,17)-(1,18) = "."
+            │   ├── name: :routes
+            │   ├── message_loc: (1,18)-(1,24) = "routes"
+            │   ├── opening_loc: ∅
+            │   ├── arguments: ∅
+            │   ├── closing_loc: ∅
+            │   ├── equal_loc: ∅
+            │   └── block: ∅
+            ├── call_operator_loc: (1,24)-(1,25) = "."
+            ├── name: :draw
+            ├── message_loc: (1,25)-(1,29) = "draw"
+            ├── opening_loc: ∅
+            ├── arguments: ∅
+            ├── closing_loc: ∅
+            ├── equal_loc: ∅
+            └── block:
+                @ BlockNode (location: (1,30)-(11,3))
+                ├── flags: ∅
+                ├── locals: []
+                ├── parameters: ∅
+                ├── body:
+                │   @ StatementsNode (location: (2,2)-(10,5))
+                │   ├── flags: ∅
+                │   └── body: (length: 4)
+                │       ├── @ CallNode (location: (2,2)-(2,23))
+                │       │   ├── flags: newline, ignore_visibility
+                │       │   ├── receiver: ∅
+                │       │   ├── call_operator_loc: ∅
+                │       │   ├── name: :root
+                │       │   ├── message_loc: (2,2)-(2,6) = "root"
+                │       │   ├── opening_loc: ∅
+                │       │   ├── arguments:
+                │       │   │   @ ArgumentsNode (location: (2,7)-(2,23))
+                │       │   │   ├── flags: contains_keywords
+                │       │   │   └── arguments: (length: 1)
+                │       │   │       └── @ KeywordHashNode (location: (2,7)-(2,23))
+                │       │   │           ├── flags: symbol_keys
+                │       │   │           └── elements: (length: 1)
+                │       │   │               └── @ AssocNode (location: (2,7)-(2,23))
+                │       │   │                   ├── flags: ∅
+                │       │   │                   ├── key:
+                │       │   │                   │   @ SymbolNode (location: (2,7)-(2,10))
+                │       │   │                   │   ├── flags: static_literal, forced_us_ascii_encoding
+                │       │   │                   │   ├── opening_loc: ∅
+                │       │   │                   │   ├── content_loc: (2,7)-(2,9) = "to"
+                │       │   │                   │   ├── closing_loc: (2,9)-(2,10) = ":"
+                │       │   │                   │   └── unescaped: "to"
+                │       │   │                   ├── value:
+                │       │   │                   │   @ StringNode (location: (2,11)-(2,23))
+                │       │   │                   │   ├── flags: ∅
+                │       │   │                   │   ├── opening_loc: (2,11)-(2,12) = "\""
+                │       │   │                   │   ├── content_loc: (2,12)-(2,22) = "home#index"
+                │       │   │                   │   ├── closing_loc: (2,22)-(2,23) = "\""
+                │       │   │                   │   └── unescaped: "home#index"
+                │       │   │                   └── operator_loc: ∅
+                │       │   ├── closing_loc: ∅
+                │       │   ├── equal_loc: ∅
+                │       │   └── block: ∅
+                │       ├── @ IfNode (location: (3,2)-(3,64))
+                │       │   ├── flags: newline
+                │       │   ├── if_keyword_loc: (3,39)-(3,41) = "if"
+                │       │   ├── predicate:
+                │       │   │   @ CallNode (location: (3,42)-(3,64))
+                │       │   │   ├── flags: ∅
+                │       │   │   ├── receiver:
+                │       │   │   │   @ CallNode (location: (3,42)-(3,51))
+                │       │   │   │   ├── flags: ∅
+                │       │   │   │   ├── receiver:
+                │       │   │   │   │   @ ConstantReadNode (location: (3,42)-(3,47))
+                │       │   │   │   │   ├── flags: ∅
+                │       │   │   │   │   └── name: :Rails
+                │       │   │   │   ├── call_operator_loc: (3,47)-(3,48) = "."
+                │       │   │   │   ├── name: :env
+                │       │   │   │   ├── message_loc: (3,48)-(3,51) = "env"
+                │       │   │   │   ├── opening_loc: ∅
+                │       │   │   │   ├── arguments: ∅
+                │       │   │   │   ├── closing_loc: ∅
+                │       │   │   │   ├── equal_loc: ∅
+                │       │   │   │   └── block: ∅
+                │       │   │   ├── call_operator_loc: (3,51)-(3,52) = "."
+                │       │   │   ├── name: :development?
+                │       │   │   ├── message_loc: (3,52)-(3,64) = "development?"
+                │       │   │   ├── opening_loc: ∅
+                │       │   │   ├── arguments: ∅
+                │       │   │   ├── closing_loc: ∅
+                │       │   │   ├── equal_loc: ∅
+                │       │   │   └── block: ∅
+                │       │   ├── then_keyword_loc: ∅
+                │       │   ├── statements:
+                │       │   │   @ StatementsNode (location: (3,2)-(3,38))
+                │       │   │   ├── flags: ∅
+                │       │   │   └── body: (length: 1)
+                │       │   │       └── @ CallNode (location: (3,2)-(3,38))
+                │       │   │           ├── flags: newline, ignore_visibility
+                │       │   │           ├── receiver: ∅
+                │       │   │           ├── call_operator_loc: ∅
+                │       │   │           ├── name: :mount
+                │       │   │           ├── message_loc: (3,2)-(3,7) = "mount"
+                │       │   │           ├── opening_loc: ∅
+                │       │   │           ├── arguments:
+                │       │   │           │   @ ArgumentsNode (location: (3,8)-(3,38))
+                │       │   │           │   ├── flags: contains_keywords
+                │       │   │           │   └── arguments: (length: 2)
+                │       │   │           │       ├── @ ConstantPathNode (location: (3,8)-(3,22))
+                │       │   │           │       │   ├── flags: ∅
+                │       │   │           │       │   ├── parent:
+                │       │   │           │       │   │   @ ConstantReadNode (location: (3,8)-(3,14))
+                │       │   │           │       │   │   ├── flags: ∅
+                │       │   │           │       │   │   └── name: :Letter
+                │       │   │           │       │   ├── name: :Engine
+                │       │   │           │       │   ├── delimiter_loc: (3,14)-(3,16) = "::"
+                │       │   │           │       │   └── name_loc: (3,16)-(3,22) = "Engine"
+                │       │   │           │       └── @ KeywordHashNode (location: (3,24)-(3,38))
+                │       │   │           │           ├── flags: symbol_keys
+                │       │   │           │           └── elements: (length: 1)
+                │       │   │           │               └── @ AssocNode (location: (3,24)-(3,38))
+                │       │   │           │                   ├── flags: ∅
+                │       │   │           │                   ├── key:
+                │       │   │           │                   │   @ SymbolNode (location: (3,24)-(3,27))
+                │       │   │           │                   │   ├── flags: static_literal, forced_us_ascii_encoding
+                │       │   │           │                   │   ├── opening_loc: ∅
+                │       │   │           │                   │   ├── content_loc: (3,24)-(3,26) = "at"
+                │       │   │           │                   │   ├── closing_loc: (3,26)-(3,27) = ":"
+                │       │   │           │                   │   └── unescaped: "at"
+                │       │   │           │                   ├── value:
+                │       │   │           │                   │   @ StringNode (location: (3,28)-(3,38))
+                │       │   │           │                   │   ├── flags: ∅
+                │       │   │           │                   │   ├── opening_loc: (3,28)-(3,29) = "\""
+                │       │   │           │                   │   ├── content_loc: (3,29)-(3,37) = "/letters"
+                │       │   │           │                   │   ├── closing_loc: (3,37)-(3,38) = "\""
+                │       │   │           │                   │   └── unescaped: "/letters"
+                │       │   │           │                   └── operator_loc: ∅
+                │       │   │           ├── closing_loc: ∅
+                │       │   │           ├── equal_loc: ∅
+                │       │   │           └── block: ∅
+                │       │   ├── subsequent: ∅
+                │       │   └── end_keyword_loc: ∅
+                │       ├── @ IfNode (location: (4,2)-(8,5))
+                │       │   ├── flags: newline
+                │       │   ├── if_keyword_loc: (4,2)-(4,4) = "if"
+                │       │   ├── predicate:
+                │       │   │   @ CallNode (location: (4,5)-(4,26))
+                │       │   │   ├── flags: ∅
+                │       │   │   ├── receiver:
+                │       │   │   │   @ CallNode (location: (4,5)-(4,14))
+                │       │   │   │   ├── flags: ∅
+                │       │   │   │   ├── receiver:
+                │       │   │   │   │   @ ConstantReadNode (location: (4,5)-(4,10))
+                │       │   │   │   │   ├── flags: ∅
+                │       │   │   │   │   └── name: :Rails
+                │       │   │   │   ├── call_operator_loc: (4,10)-(4,11) = "."
+                │       │   │   │   ├── name: :env
+                │       │   │   │   ├── message_loc: (4,11)-(4,14) = "env"
+                │       │   │   │   ├── opening_loc: ∅
+                │       │   │   │   ├── arguments: ∅
+                │       │   │   │   ├── closing_loc: ∅
+                │       │   │   │   ├── equal_loc: ∅
+                │       │   │   │   └── block: ∅
+                │       │   │   ├── call_operator_loc: (4,14)-(4,15) = "."
+                │       │   │   ├── name: :production?
+                │       │   │   ├── message_loc: (4,15)-(4,26) = "production?"
+                │       │   │   ├── opening_loc: ∅
+                │       │   │   ├── arguments: ∅
+                │       │   │   ├── closing_loc: ∅
+                │       │   │   ├── equal_loc: ∅
+                │       │   │   └── block: ∅
+                │       │   ├── then_keyword_loc: ∅
+                │       │   ├── statements:
+                │       │   │   @ StatementsNode (location: (5,4)-(5,25))
+                │       │   │   ├── flags: ∅
+                │       │   │   └── body: (length: 1)
+                │       │   │       └── @ CallNode (location: (5,4)-(5,25))
+                │       │   │           ├── flags: newline, ignore_visibility
+                │       │   │           ├── receiver: ∅
+                │       │   │           ├── call_operator_loc: ∅
+                │       │   │           ├── name: :get
+                │       │   │           ├── message_loc: (5,4)-(5,7) = "get"
+                │       │   │           ├── opening_loc: ∅
+                │       │   │           ├── arguments:
+                │       │   │           │   @ ArgumentsNode (location: (5,8)-(5,25))
+                │       │   │           │   ├── flags: contains_keywords
+                │       │   │           │   └── arguments: (length: 2)
+                │       │   │           │       ├── @ StringNode (location: (5,8)-(5,11))
+                │       │   │           │       │   ├── flags: ∅
+                │       │   │           │       │   ├── opening_loc: (5,8)-(5,9) = "\""
+                │       │   │           │       │   ├── content_loc: (5,9)-(5,10) = "a"
+                │       │   │           │       │   ├── closing_loc: (5,10)-(5,11) = "\""
+                │       │   │           │       │   └── unescaped: "a"
+                │       │   │           │       └── @ KeywordHashNode (location: (5,13)-(5,25))
+                │       │   │           │           ├── flags: symbol_keys
+                │       │   │           │           └── elements: (length: 1)
+                │       │   │           │               └── @ AssocNode (location: (5,13)-(5,25))
+                │       │   │           │                   ├── flags: ∅
+                │       │   │           │                   ├── key:
+                │       │   │           │                   │   @ SymbolNode (location: (5,13)-(5,16))
+                │       │   │           │                   │   ├── flags: static_literal, forced_us_ascii_encoding
+                │       │   │           │                   │   ├── opening_loc: ∅
+                │       │   │           │                   │   ├── content_loc: (5,13)-(5,15) = "to"
+                │       │   │           │                   │   ├── closing_loc: (5,15)-(5,16) = ":"
+                │       │   │           │                   │   └── unescaped: "to"
+                │       │   │           │                   ├── value:
+                │       │   │           │                   │   @ StringNode (location: (5,17)-(5,25))
+                │       │   │           │                   │   ├── flags: ∅
+                │       │   │           │                   │   ├── opening_loc: (5,17)-(5,18) = "\""
+                │       │   │           │                   │   ├── content_loc: (5,18)-(5,24) = "a#show"
+                │       │   │           │                   │   ├── closing_loc: (5,24)-(5,25) = "\""
+                │       │   │           │                   │   └── unescaped: "a#show"
+                │       │   │           │                   └── operator_loc: ∅
+                │       │   │           ├── closing_loc: ∅
+                │       │   │           ├── equal_loc: ∅
+                │       │   │           └── block: ∅
+                │       │   ├── subsequent:
+                │       │   │   @ ElseNode (location: (6,2)-(8,5))
+                │       │   │   ├── flags: ∅
+                │       │   │   ├── else_keyword_loc: (6,2)-(6,6) = "else"
+                │       │   │   ├── statements:
+                │       │   │   │   @ StatementsNode (location: (7,4)-(7,25))
+                │       │   │   │   ├── flags: ∅
+                │       │   │   │   └── body: (length: 1)
+                │       │   │   │       └── @ CallNode (location: (7,4)-(7,25))
+                │       │   │   │           ├── flags: newline, ignore_visibility
+                │       │   │   │           ├── receiver: ∅
+                │       │   │   │           ├── call_operator_loc: ∅
+                │       │   │   │           ├── name: :get
+                │       │   │   │           ├── message_loc: (7,4)-(7,7) = "get"
+                │       │   │   │           ├── opening_loc: ∅
+                │       │   │   │           ├── arguments:
+                │       │   │   │           │   @ ArgumentsNode (location: (7,8)-(7,25))
+                │       │   │   │           │   ├── flags: contains_keywords
+                │       │   │   │           │   └── arguments: (length: 2)
+                │       │   │   │           │       ├── @ StringNode (location: (7,8)-(7,11))
+                │       │   │   │           │       │   ├── flags: ∅
+                │       │   │   │           │       │   ├── opening_loc: (7,8)-(7,9) = "\""
+                │       │   │   │           │       │   ├── content_loc: (7,9)-(7,10) = "b"
+                │       │   │   │           │       │   ├── closing_loc: (7,10)-(7,11) = "\""
+                │       │   │   │           │       │   └── unescaped: "b"
+                │       │   │   │           │       └── @ KeywordHashNode (location: (7,13)-(7,25))
+                │       │   │   │           │           ├── flags: symbol_keys
+                │       │   │   │           │           └── elements: (length: 1)
+                │       │   │   │           │               └── @ AssocNode (location: (7,13)-(7,25))
+                │       │   │   │           │                   ├── flags: ∅
+                │       │   │   │           │                   ├── key:
+                │       │   │   │           │                   │   @ SymbolNode (location: (7,13)-(7,16))
+                │       │   │   │           │                   │   ├── flags: static_literal, forced_us_ascii_encoding
+                │       │   │   │           │                   │   ├── opening_loc: ∅
+                │       │   │   │           │                   │   ├── content_loc: (7,13)-(7,15) = "to"
+                │       │   │   │           │                   │   ├── closing_loc: (7,15)-(7,16) = ":"
+                │       │   │   │           │                   │   └── unescaped: "to"
+                │       │   │   │           │                   ├── value:
+                │       │   │   │           │                   │   @ StringNode (location: (7,17)-(7,25))
+                │       │   │   │           │                   │   ├── flags: ∅
+                │       │   │   │           │                   │   ├── opening_loc: (7,17)-(7,18) = "\""
+                │       │   │   │           │                   │   ├── content_loc: (7,18)-(7,24) = "b#show"
+                │       │   │   │           │                   │   ├── closing_loc: (7,24)-(7,25) = "\""
+                │       │   │   │           │                   │   └── unescaped: "b#show"
+                │       │   │   │           │                   └── operator_loc: ∅
+                │       │   │   │           ├── closing_loc: ∅
+                │       │   │   │           ├── equal_loc: ∅
+                │       │   │   │           └── block: ∅
+                │       │   │   └── end_keyword_loc: (8,2)-(8,5) = "end"
+                │       │   └── end_keyword_loc: (8,2)-(8,5) = "end"
+                │       └── @ CallNode (location: (9,2)-(10,5))
+                │           ├── flags: newline, ignore_visibility
+                │           ├── receiver: ∅
+                │           ├── call_operator_loc: ∅
+                │           ├── name: :scope
+                │           ├── message_loc: (9,2)-(9,7) = "scope"
+                │           ├── opening_loc: ∅
+                │           ├── arguments:
+                │           │   @ ArgumentsNode (location: (9,8)-(9,45))
+                │           │   ├── flags: contains_keywords
+                │           │   └── arguments: (length: 1)
+                │           │       └── @ KeywordHashNode (location: (9,8)-(9,45))
+                │           │           ├── flags: symbol_keys
+                │           │           └── elements: (length: 3)
+                │           │               ├── @ AssocNode (location: (9,8)-(9,23))
+                │           │               │   ├── flags: ∅
+                │           │               │   ├── key:
+                │           │               │   │   @ SymbolNode (location: (9,8)-(9,15))
+                │           │               │   │   ├── flags: static_literal, forced_us_ascii_encoding
+                │           │               │   │   ├── opening_loc: ∅
+                │           │               │   │   ├── content_loc: (9,8)-(9,14) = "module"
+                │           │               │   │   ├── closing_loc: (9,14)-(9,15) = ":"
+                │           │               │   │   └── unescaped: "module"
+                │           │               │   ├── value:
+                │           │               │   │   @ StringNode (location: (9,16)-(9,23))
+                │           │               │   │   ├── flags: ∅
+                │           │               │   │   ├── opening_loc: (9,16)-(9,17) = "\""
+                │           │               │   │   ├── content_loc: (9,17)-(9,22) = "admin"
+                │           │               │   │   ├── closing_loc: (9,22)-(9,23) = "\""
+                │           │               │   │   └── unescaped: "admin"
+                │           │               │   └── operator_loc: ∅
+                │           │               ├── @ AssocNode (location: (9,25)-(9,34))
+                │           │               │   ├── flags: ∅
+                │           │               │   ├── key:
+                │           │               │   │   @ SymbolNode (location: (9,25)-(9,28))
+                │           │               │   │   ├── flags: static_literal, forced_us_ascii_encoding
+                │           │               │   │   ├── opening_loc: ∅
+                │           │               │   │   ├── content_loc: (9,25)-(9,27) = "as"
+                │           │               │   │   ├── closing_loc: (9,27)-(9,28) = ":"
+                │           │               │   │   └── unescaped: "as"
+                │           │               │   ├── value:
+                │           │               │   │   @ StringNode (location: (9,29)-(9,34))
+                │           │               │   │   ├── flags: ∅
+                │           │               │   │   ├── opening_loc: (9,29)-(9,30) = "\""
+                │           │               │   │   ├── content_loc: (9,30)-(9,33) = "adm"
+                │           │               │   │   ├── closing_loc: (9,33)-(9,34) = "\""
+                │           │               │   │   └── unescaped: "adm"
+                │           │               │   └── operator_loc: ∅
+                │           │               └── @ AssocNode (location: (9,36)-(9,45))
+                │           │                   ├── flags: ∅
+                │           │                   ├── key:
+                │           │                   │   @ SymbolNode (location: (9,36)-(9,41))
+                │           │                   │   ├── flags: static_literal, forced_us_ascii_encoding
+                │           │                   │   ├── opening_loc: ∅
+                │           │                   │   ├── content_loc: (9,36)-(9,40) = "path"
+                │           │                   │   ├── closing_loc: (9,40)-(9,41) = ":"
+                │           │                   │   └── unescaped: "path"
+                │           │                   ├── value:
+                │           │                   │   @ StringNode (location: (9,42)-(9,45))
+                │           │                   │   ├── flags: ∅
+                │           │                   │   ├── opening_loc: (9,42)-(9,43) = "\""
+                │           │                   │   ├── content_loc: (9,43)-(9,44) = "x"
+                │           │                   │   ├── closing_loc: (9,44)-(9,45) = "\""
+                │           │                   │   └── unescaped: "x"
+                │           │                   └── operator_loc: ∅
+                │           ├── closing_loc: ∅
+                │           ├── equal_loc: ∅
+                │           └── block:
+                │               @ BlockNode (location: (9,46)-(10,5))
+                │               ├── flags: ∅
+                │               ├── locals: []
+                │               ├── parameters: ∅
+                │               ├── body: ∅
+                │               ├── opening_loc: (9,46)-(9,48) = "do"
+                │               └── closing_loc: (10,2)-(10,5) = "end"
+                ├── opening_loc: (1,30)-(1,32) = "do"
+                └── closing_loc: (11,0)-(11,3) = "end"
