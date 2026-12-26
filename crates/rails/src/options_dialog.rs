@@ -36,7 +36,13 @@ pub(crate) struct OptionField {
     /// The value the field starts with, such as the one a route being edited
     /// already has.
     initial: Option<String>,
+    /// For a text field: the text field, by key, whose value gives this
+    /// field's placeholder, and how.
+    placeholder_from: Option<(&'static str, PlaceholderFrom)>,
 }
+
+/// The placeholder a text field shows for the value of another field.
+pub(crate) type PlaceholderFrom = Rc<dyn Fn(&str) -> String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectKind {
@@ -110,7 +116,19 @@ impl OptionField {
             shown_when: None,
             suggestions: None,
             initial: None,
+            placeholder_from: None,
         }
+    }
+
+    /// Gives this text field the placeholder `placeholder` makes of the
+    /// value of the text field `key`, as that value changes.
+    pub(crate) fn placeholder_from(
+        mut self,
+        key: &'static str,
+        placeholder: impl Fn(&str) -> String + 'static,
+    ) -> Self {
+        self.placeholder_from = Some((key, Rc::new(placeholder)));
+        self
     }
 
     /// Draws this text field as a filtered select of the items of `source`;
@@ -427,6 +445,8 @@ pub(crate) struct OptionsDialog {
     lists: Vec<ListState>,
     /// The items checked in each picks field.
     picked: Vec<Vec<String>>,
+    /// The placeholders set from other fields' values, by field index.
+    placeholders: Vec<(usize, String)>,
     error: Option<&'static str>,
     project_root: Option<PathBuf>,
     facts: ProjectFacts,
@@ -540,6 +560,7 @@ impl OptionsDialog {
             selections,
             lists,
             picked,
+            placeholders: Vec::new(),
             error: None,
             project_root,
             facts: ProjectFacts::default(),
@@ -801,6 +822,32 @@ impl OptionsDialog {
                 ),
             )
             .into_any_element()
+    }
+
+    /// Sets the placeholders that follow another field's value, where it
+    /// gives a different one than the field shows.
+    fn update_placeholders(&mut self, values: &OptionValues, window: &mut Window, cx: &mut App) {
+        for (index, field) in self.spec.fields.iter().enumerate() {
+            let Some((source, placeholder)) = &field.placeholder_from else {
+                continue;
+            };
+            let Some(input) = self.inputs.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            let wanted = placeholder(values.text(source));
+            let shown = self
+                .placeholders
+                .iter()
+                .find(|(field, _)| *field == index)
+                .map(|(_, shown)| shown);
+            if shown == Some(&wanted) {
+                continue;
+            }
+            let editor = input.read(cx).editor().clone();
+            editor.set_placeholder_text(&wanted, window, cx);
+            self.placeholders.retain(|(field, _)| *field != index);
+            self.placeholders.push((index, wanted));
+        }
     }
 
     fn values(&self, cx: &App) -> OptionValues {
@@ -1207,7 +1254,9 @@ impl Focusable for OptionsDialog {
 
 impl Render for OptionsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let command = (self.spec.build)(&self.values(cx));
+        let values = self.values(cx);
+        self.update_placeholders(&values, window, cx);
+        let command = (self.spec.build)(&values);
         let can_run = command.is_ok();
         let items = self.render_fields(window, cx);
         let items = self.render_preview(items, &command, cx);

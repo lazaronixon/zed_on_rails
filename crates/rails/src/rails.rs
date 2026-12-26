@@ -18,6 +18,7 @@ mod enum_dialog;
 mod gemfile_editor;
 mod generator_form;
 mod kamal;
+mod locale_editor;
 mod migration_generator_dialog;
 mod model_callbacks_dialog;
 mod model_generator_dialog;
@@ -266,6 +267,7 @@ pub fn init(cx: &mut App) {
     visual_editor::register(gemfile_editor::GemfileVisualEditor, cx);
     visual_editor::register(database_editor::DatabaseVisualEditor, cx);
     visual_editor::register(config_editor::ConfigVisualEditor, cx);
+    visual_editor::register(locale_editor::LocaleVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
     // something to insert, so the action is unavailable elsewhere: hidden
     // from the context menu, grayed out in the Edit menu, its key unbound.
