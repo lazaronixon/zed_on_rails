@@ -30,6 +30,7 @@ use crate::options_dialog::{
 };
 use crate::project_facts::Source;
 use crate::validation_dialog::ruby_string;
+use crate::yaml_file_editor::minimal_edit;
 
 actions!(
     ruby_calls_editor,
@@ -40,6 +41,12 @@ actions!(
         DeleteCall,
         /// Shows the code, with the cursor on the selected call.
         ShowCallInCode,
+        /// Turns on the content security policy the generated initializer
+        /// has commented out.
+        EnablePolicy,
+        /// Opens the dialog of the content security policy's settings, such
+        /// as its nonces.
+        EditPolicySettings,
     ]
 );
 
@@ -50,6 +57,11 @@ const CALL_KEY: &str = "call";
 /// The field that edits a call's arguments as Ruby, when they're more than
 /// its fields can show.
 const ARGUMENTS_KEY: &str = "arguments";
+/// The Add dialog's choice, in `config/importmap.rb`, that pins an npm
+/// package with `bin/importmap pin`.
+const PIN_PACKAGE: &str = "pin a package";
+/// The field of the package that choice pins.
+const PACKAGE_KEY: &str = "package";
 
 // The files
 
@@ -142,6 +154,8 @@ pub(crate) struct CallsFile {
     add_label: &'static str,
     add_tooltip: &'static str,
     empty_message: &'static str,
+    /// What the Add dialog says while nothing is picked.
+    pick_message: &'static str,
 }
 
 const PRELOAD: Param = keyword(
@@ -205,6 +219,7 @@ const IMPORTMAP: CallsFile = CallsFile {
     add_label: "Add Pin",
     add_tooltip: "Pins a module, or the modules of a folder.",
     empty_message: "No pins yet. Use Add Pin to add one.",
+    pick_message: "Pick the pin.",
 };
 
 const RULE: Param = positional(
@@ -253,7 +268,7 @@ const INFLECTIONS: CallsFile = CallsFile {
             params: &[positional(
                 "words",
                 "Words",
-                "The words, separated by spaces.",
+                "The words that have no plural.",
                 "fish sheep",
                 ParamKind::Words,
             )],
@@ -289,6 +304,7 @@ const INFLECTIONS: CallsFile = CallsFile {
     add_label: "Add Inflection",
     add_tooltip: "Adds an inflection, such as an irregular plural.",
     empty_message: "No inflections yet. Use Add Inflection to add one.",
+    pick_message: "Pick the inflection.",
 };
 
 const SOURCES: &[Param] = &[positional(
@@ -364,8 +380,203 @@ const CONTENT_SECURITY_POLICY: CallsFile = CallsFile {
     name_title: "Directive",
     add_label: "Add Directive",
     add_tooltip: "Adds a directive, such as where scripts can load from.",
-    empty_message: "No policy yet. Use Add Directive to add one.",
+    empty_message: "No directives yet. Use Add Directive to add one.",
+    pick_message: "Pick the directive.",
 };
+
+/// The settings of the content security policy outside its block, each
+/// `config.content_security_policy_{key} = value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicySettingKind {
+    /// Ruby, as typed.
+    Ruby,
+    /// Directives, written as `%w(script-src style-src)`.
+    Directives,
+    /// `true`, or left out for `false`.
+    Switch,
+}
+
+struct PolicySetting {
+    key: &'static str,
+    title: &'static str,
+    description: &'static str,
+    placeholder: &'static str,
+    kind: PolicySettingKind,
+}
+
+const POLICY_SETTINGS: &[PolicySetting] = &[
+    PolicySetting {
+        key: "nonce_generator",
+        title: "Nonce generator",
+        description: "Makes the nonce that lets the app's own inline scripts and styles run. Leave empty for no nonces.",
+        placeholder: "->(request) { request.session.id.to_s }",
+        kind: PolicySettingKind::Ruby,
+    },
+    PolicySetting {
+        key: "nonce_directives",
+        title: "Nonce directives",
+        description: "The directives the nonce is added to.",
+        placeholder: "",
+        kind: PolicySettingKind::Directives,
+    },
+    PolicySetting {
+        key: "nonce_auto",
+        title: "Nonce on tags",
+        description: "Adds the nonce to javascript_tag, javascript_include_tag and stylesheet_link_tag on its own.",
+        placeholder: "",
+        kind: PolicySettingKind::Switch,
+    },
+    PolicySetting {
+        key: "report_only",
+        title: "Report only",
+        description: "Reports what the policy would block without blocking it, to try a policy out.",
+        placeholder: "",
+        kind: PolicySettingKind::Switch,
+    },
+];
+
+const NONCE_DIRECTIVES: &[&str] = &["script-src", "style-src"];
+
+/// A `config.content_security_policy_{key} = value` line of the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PolicySettingLine {
+    key: String,
+    value: String,
+    /// The line, newline included.
+    lines: Range<usize>,
+    /// Where its code starts, after the indentation and any `# `.
+    code_start: usize,
+    /// Whether it's commented out.
+    commented: bool,
+}
+
+/// The policy settings the file sets or has commented out, in its order.
+fn policy_setting_lines(text: &str) -> Vec<PolicySettingLine> {
+    let mut found = Vec::new();
+    let mut offset = 0;
+    for raw_line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\n', '\r']);
+        let trimmed = line.trim_start();
+        let (code, commented) = match trimmed.strip_prefix('#') {
+            Some(rest) => (rest.trim_start(), true),
+            None => (trimmed, false),
+        };
+        let Some(rest) = code.strip_prefix("config.content_security_policy_") else {
+            continue;
+        };
+        let Some((key, value)) = rest.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !POLICY_SETTINGS.iter().any(|setting| setting.key == key) {
+            continue;
+        }
+        found.push(PolicySettingLine {
+            key: key.to_string(),
+            value: strip_comment(value).trim().to_string(),
+            lines: line_start..offset,
+            code_start: line_start + (line.len() - code.len()),
+            commented,
+        });
+    }
+    found
+}
+
+/// The commented-out `Rails.application.configure do … end` the generated
+/// initializer suggests, as the range of its lines.
+fn commented_policy(text: &str) -> Option<Range<usize>> {
+    let mut start = None;
+    let mut offset = 0;
+    for raw_line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\n', '\r']).trim_start();
+        let Some(code) = line.strip_prefix('#') else {
+            if start.is_some() {
+                return None;
+            }
+            continue;
+        };
+        match start {
+            None if code.trim() == "Rails.application.configure do" => start = Some(line_start),
+            Some(start) if code.trim_end() == " end" || code.trim_end() == "end" => {
+                return Some(start..offset);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `lines` with the `# ` that comments each out taken off.
+fn uncomment(lines: &str) -> String {
+    lines
+        .split_inclusive('\n')
+        .map(|line| {
+            let indent = line.len() - line.trim_start().len();
+            let rest = &line[indent..];
+            let uncommented = rest
+                .strip_prefix("# ")
+                .or_else(|| rest.strip_prefix('#'))
+                .unwrap_or(rest);
+            format!("{}{uncommented}", &line[..indent])
+        })
+        .collect()
+}
+
+/// The text after giving the policy settings the values `values`, by key,
+/// each empty to leave it out: a line the file has is changed or deleted, a
+/// commented-out one is turned on, and a new one goes after the policy's
+/// block.
+fn set_policy_settings(kind: &CallsFile, text: &str, values: &[(&str, String)]) -> Option<String> {
+    let mut text = text.to_string();
+    for (key, value) in values {
+        let lines = policy_setting_lines(&text);
+        let own = lines
+            .iter()
+            .find(|line| line.key == *key && !line.commented);
+        let commented = lines.iter().find(|line| line.key == *key && line.commented);
+        let code = format!("config.content_security_policy_{key} = {value}");
+        let (range, new_text) = match (own, commented) {
+            (Some(line), _) if value.is_empty() => (line.lines.clone(), String::new()),
+            (Some(line), _) if line.value == *value => continue,
+            (Some(line), _) => {
+                let line_end = line.lines.end
+                    - text.get(line.lines.clone()).map_or(0, |line| {
+                        line.len() - line.trim_end_matches(['\n', '\r']).len()
+                    });
+                (line.code_start..line_end, code)
+            }
+            (None, _) if value.is_empty() => continue,
+            (None, Some(line)) => {
+                let indent = text
+                    .get(line.lines.clone())
+                    .map_or(0, |line| line.len() - line.trim_start().len());
+                (
+                    line.lines.clone(),
+                    format!("{}{code}\n", " ".repeat(indent)),
+                )
+            }
+            (None, None) => {
+                let parsed = parse_file(kind, &text);
+                let block_end = parsed.block_end?;
+                let after_end = text
+                    .get(block_end..)
+                    .and_then(|rest| rest.find('\n'))
+                    .map_or(text.len(), |index| block_end + index + 1);
+                (
+                    after_end..after_end,
+                    format!("{}{code}\n", " ".repeat(parsed.block_indent)),
+                )
+            }
+        };
+        text.get(range.clone())?;
+        text.replace_range(range, &new_text);
+    }
+    Some(text)
+}
 
 const FILES: &[&CallsFile] = &[&IMPORTMAP, &INFLECTIONS, &CONTENT_SECURITY_POLICY];
 
@@ -729,7 +940,7 @@ fn arguments_code(call: &Call, values: &OptionValues) -> Result<String, &'static
                 let value = values.text(param.key);
                 if value.is_empty() {
                     if !param.keyword && param.key == first_key(call) {
-                        return Err("Fill in the first field.");
+                        return Err(missing_message(param));
                     }
                     continue;
                 }
@@ -738,7 +949,7 @@ fn arguments_code(call: &Call, values: &OptionValues) -> Result<String, &'static
             ParamKind::Ruby => {
                 let value = values.text(param.key);
                 if value.is_empty() {
-                    return Err("Fill in the rule.");
+                    return Err(missing_message(param));
                 }
                 arguments.push(keyword_code(param, value.to_string()));
             }
@@ -756,24 +967,42 @@ fn arguments_code(call: &Call, values: &OptionValues) -> Result<String, &'static
                         .split_whitespace()
                         .map(|source| format!(":{source}")),
                 );
-                arguments.extend(values.text("hosts").split_whitespace().map(ruby_string));
+                arguments.extend(list_items(values.text("hosts")).map(ruby_string));
                 if arguments.len() == before {
-                    return Err("Check where it's allowed from, or type an origin.");
+                    return Err("Pick where it's allowed from, or enter an origin.");
                 }
             }
             ParamKind::Words => {
-                let words = values
-                    .text(param.key)
-                    .split_whitespace()
-                    .collect::<Vec<_>>();
+                let words = list_items(values.text(param.key)).collect::<Vec<_>>();
                 if words.is_empty() {
-                    return Err("Type the words.");
+                    return Err(missing_message(param));
                 }
                 arguments.push(format!("%w( {} )", words.join(" ")));
             }
         }
     }
     Ok(arguments.join(", "))
+}
+
+/// The items of a list typed in one field, separated by commas or spaces.
+fn list_items(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|item| !item.is_empty())
+}
+
+/// What the dialog says when `param`, which the call needs, is empty.
+fn missing_message(param: &Param) -> &'static str {
+    match param.key {
+        "name" => "Enter the name.",
+        "folder" => "Enter the folder.",
+        "singular" => "Enter the singular.",
+        "plural" => "Enter the plural.",
+        "word" => "Enter the word.",
+        "words" => "Enter the words.",
+        "rule" => "Enter the rule.",
+        "uri" => "Enter the URI.",
+        _ => "Enter the value.",
+    }
 }
 
 fn first_key(call: &Call) -> &'static str {
@@ -845,8 +1074,8 @@ fn param_fields(param: &Param, value: &dyn Fn(&str) -> String) -> Vec<OptionFiel
             .initial(value("sources")),
             OptionField::text(
                 "hosts",
-                "Other Origins",
-                "Origins it's also allowed from, separated by spaces.",
+                "Other origins",
+                "Hosts it's also allowed from, such as a CDN.",
                 "https://cdn.example.com",
             )
             .initial(value("hosts")),
@@ -985,6 +1214,13 @@ pub(crate) struct RubyCallsEditor {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
     statements: Vec<Statement>,
+    /// Whether the file has the block its calls go in, such as the policy's.
+    has_block: bool,
+    /// For the content security policy: whether the file has the generated,
+    /// commented-out policy and no policy of its own.
+    commented_policy: bool,
+    /// For the content security policy: its settings outside the block.
+    policy_settings: Vec<PolicySettingLine>,
     selected: Option<usize>,
     context_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     _subscriptions: Vec<Subscription>,
@@ -1014,6 +1250,9 @@ impl RubyCallsEditor {
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
             statements: Vec::new(),
+            has_block: false,
+            commented_policy: false,
+            policy_settings: Vec::new(),
             selected: None,
             context_menu: None,
             _subscriptions: vec![subscription],
@@ -1022,8 +1261,22 @@ impl RubyCallsEditor {
         this
     }
 
+    fn is_policy(&self) -> bool {
+        self.kind.path == CONTENT_SECURITY_POLICY.path
+    }
+
     fn reparse(&mut self, cx: &mut Context<Self>) {
-        self.statements = parse_file(self.kind, &self.buffer.read(cx).text()).statements;
+        let text = self.buffer.read(cx).text();
+        let parsed = parse_file(self.kind, &text);
+        self.has_block = parsed.variable.is_some();
+        self.statements = parsed.statements;
+        if self.is_policy() {
+            self.commented_policy = !self.has_block && commented_policy(&text).is_some();
+            self.policy_settings = policy_setting_lines(&text)
+                .into_iter()
+                .filter(|line| !line.commented)
+                .collect();
+        }
         if self
             .selected
             .is_some_and(|selected| selected >= self.statements.len())
@@ -1170,12 +1423,35 @@ impl RubyCallsEditor {
     fn add_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.kind;
         let calls = kind.calls();
+        let is_importmap = kind.path == IMPORTMAP.path;
+        let mut choices = Vec::new();
+        if is_importmap {
+            choices.push(PIN_PACKAGE.to_string());
+        }
+        choices.extend(calls.iter().map(|call| call.name.to_string()));
         let mut fields = vec![OptionField::choice(
             CALL_KEY,
             kind.name_title,
             "What it adds.",
-            calls.iter().map(|call| call.name.to_string()).collect(),
+            choices,
         )];
+        if is_importmap {
+            fields.push(
+                OptionField::text(
+                    PACKAGE_KEY,
+                    "Package",
+                    "The npm package, such as local-time, or local-time@3.0.2 for a version. bin/importmap pin downloads it to vendor/javascript and pins it.",
+                    "local-time",
+                )
+                .shown_when(CALL_KEY, &[PIN_PACKAGE]),
+            );
+        }
+        let existing = self
+            .statements
+            .iter()
+            .map(|statement| statement.name.clone())
+            .collect::<Vec<_>>();
+        let unique_calls = self.is_policy();
         // A field several calls take, such as the sources of every
         // directive, is one field shown for each of them.
         let mut keys: Vec<&'static str> = Vec::new();
@@ -1205,14 +1481,155 @@ impl RubyCallsEditor {
             fields,
             build: Rc::new(move |values| {
                 let name = values.choice(CALL_KEY);
-                let call = kind.call(name).ok_or("Pick what it adds.")?;
+                if name == PIN_PACKAGE {
+                    let package = values.text(PACKAGE_KEY);
+                    if package.is_empty() {
+                        return Err("Enter the package.");
+                    }
+                    if package.contains(char::is_whitespace) {
+                        return Err("Package takes one npm package, such as local-time.");
+                    }
+                    return Ok(DialogCommand::Insert(format!("{PIN_PACKAGE}\n{package}")));
+                }
+                let call = kind.call(name).ok_or(kind.pick_message)?;
+                if unique_calls && existing.iter().any(|existing| existing == name) {
+                    return Err("The file has that directive already. Edit it instead.");
+                }
                 let arguments = arguments_code(call, values)?;
                 Ok(DialogCommand::Insert(format!("{name}\n{arguments}")))
             }),
         };
-        let insert = self.edit_handler(cx, move |text, built| {
+        let edit = self.edit_handler(cx, move |text, built| {
             let (name, arguments) = built.split_once('\n')?;
             Some(addition_edit(kind, text, name, arguments))
+        });
+        let workspace = self.workspace.clone();
+        // A package is pinned by bin/importmap, which also downloads it, so
+        // the pin doesn't point at a file the app doesn't have.
+        let insert: InsertHandler = Rc::new(move |built, window, cx| {
+            match built.strip_prefix(&format!("{PIN_PACKAGE}\n")) {
+                Some(package) => {
+                    let package = package.to_string();
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            crate::run_project_command(
+                                workspace,
+                                "bin/importmap",
+                                "importmap",
+                                vec!["pin".to_string(), package],
+                                window,
+                                cx,
+                            )
+                        })
+                        .log_err();
+                }
+                None => edit(built, window, cx),
+            }
+        });
+        self.open_dialog(spec, insert, window, cx);
+    }
+
+    /// Turns on the policy the generated initializer has commented out.
+    fn enable_policy(&mut self, cx: &mut Context<Self>) {
+        let text = self.buffer.read(cx).text();
+        let Some(range) = commented_policy(&text) else {
+            return;
+        };
+        let Some(lines) = text.get(range.clone()) else {
+            return;
+        };
+        let uncommented = uncomment(lines);
+        self.buffer.update(cx, |buffer, cx| {
+            buffer.edit([(range, uncommented)], None, cx)
+        });
+    }
+
+    /// Opens the dialog of the policy's settings outside its block, such as
+    /// the nonces and whether it only reports.
+    fn edit_policy_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_block {
+            self.show_error(
+                "The file has no policy yet. Use Add Directive to start one.",
+                cx,
+            );
+            return;
+        }
+        let current = |key: &str| {
+            self.policy_settings
+                .iter()
+                .find(|line| line.key == key)
+                .map(|line| line.value.clone())
+                .unwrap_or_default()
+        };
+        let fields = POLICY_SETTINGS
+            .iter()
+            .map(|setting| {
+                let value = current(setting.key);
+                match setting.kind {
+                    PolicySettingKind::Ruby => OptionField::text(
+                        setting.key,
+                        setting.title,
+                        setting.description,
+                        setting.placeholder,
+                    )
+                    .initial(value),
+                    PolicySettingKind::Directives => OptionField::picks(
+                        setting.key,
+                        setting.title,
+                        setting.description,
+                        Source::Fixed(NONCE_DIRECTIVES),
+                        "None",
+                    )
+                    .initial(word_list(&value).unwrap_or_default().join(" ")),
+                    PolicySettingKind::Switch => OptionField::switch(
+                        setting.key,
+                        setting.title,
+                        setting.description,
+                        value == "true",
+                    ),
+                }
+            })
+            .collect();
+        let spec = OptionsSpec {
+            id: "rails-content-security-policy-settings",
+            title: "Edit Policy Settings".into(),
+            description: "Settings of the policy outside its directives.".into(),
+            run_label: "Save",
+            fields,
+            build: Rc::new(|values| {
+                let mut built = String::new();
+                for setting in POLICY_SETTINGS {
+                    let value = match setting.kind {
+                        PolicySettingKind::Ruby => values.text(setting.key).to_string(),
+                        PolicySettingKind::Directives => {
+                            let directives = list_items(values.text(setting.key))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if directives.is_empty() {
+                                String::new()
+                            } else {
+                                format!("%w({directives})")
+                            }
+                        }
+                        PolicySettingKind::Switch if values.switch(setting.key) => {
+                            "true".to_string()
+                        }
+                        PolicySettingKind::Switch => String::new(),
+                    };
+                    built.push_str(&format!("{}={value}\n", setting.key));
+                }
+                Ok(DialogCommand::Insert(built))
+            }),
+        };
+        let kind = self.kind;
+        let insert = self.edit_handler(cx, move |text, built| {
+            let values = built
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key, value.to_string()))
+                .collect::<Vec<_>>();
+            let edited = set_policy_settings(kind, text, &values)?;
+            minimal_edit(text, &edited)
         });
         self.open_dialog(spec, insert, window, cx);
     }
@@ -1275,7 +1692,42 @@ impl RubyCallsEditor {
         cx.notify();
     }
 
+    /// What the policy's settings outside its block do, such as which
+    /// directives get a nonce.
+    fn policy_summary(&self) -> Option<String> {
+        if !self.is_policy() || !self.has_block {
+            return None;
+        }
+        let value = |key: &str| {
+            self.policy_settings
+                .iter()
+                .find(|line| line.key == key)
+                .map(|line| line.value.as_str())
+        };
+        let mut parts = Vec::new();
+        if value("nonce_generator").is_some() {
+            match value("nonce_directives").and_then(word_list) {
+                Some(directives) if !directives.is_empty() => {
+                    parts.push(format!("Nonces for {}", directives.join(", ")))
+                }
+                _ => parts.push("Nonces".to_string()),
+            }
+        }
+        if value("nonce_auto") == Some("true") {
+            parts.push("nonce on tags".to_string());
+        }
+        if value("report_only") == Some("true") {
+            parts.push("reports only".to_string());
+        }
+        Some(if parts.is_empty() {
+            "No nonces".to_string()
+        } else {
+            parts.join(" · ")
+        })
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let policy_summary = self.policy_summary();
         h_flex()
             .gap_2()
             .px_2()
@@ -1283,6 +1735,35 @@ impl RubyCallsEditor {
             .justify_end()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
+            .when_some(policy_summary, |toolbar, summary| {
+                toolbar
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(summary)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        Button::new("edit-policy-settings", "Policy Settings…")
+                            .tooltip(Tooltip::text(
+                                "Changes the nonces, and whether the policy only reports.",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_policy_settings(window, cx)
+                            })),
+                    )
+            })
+            .when(self.commented_policy, |toolbar| {
+                toolbar.child(
+                    Button::new("enable-policy", "Enable Policy")
+                        .tooltip(Tooltip::text(
+                            "Turns on the policy the file has commented out.",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| this.enable_policy(cx))),
+                )
+            })
             .child(
                 Button::new("add-call", self.kind.add_label)
                     .start_icon(Icon::new(IconName::Plus).size(IconSize::Small))
@@ -1440,7 +1921,11 @@ impl Render for RubyCallsEditor {
             .enumerate()
             .map(|(index, statement)| self.render_statement(index, statement, cx))
             .collect::<Vec<_>>();
-        let empty_message = self.kind.empty_message;
+        let empty_message = if self.commented_policy {
+            "The policy is commented out. Use Enable Policy to turn it on, or Add Directive to start one of your own."
+        } else {
+            self.kind.empty_message
+        };
         v_flex()
             .size_full()
             // The pane puts its toolbar above the item, so the item has to
@@ -1458,6 +1943,16 @@ impl Render for RubyCallsEditor {
             )
             .on_action(cx.listener(|this, _: &EditCall, window, cx| this.edit_selected(window, cx)))
             .on_action(cx.listener(|this, _: &DeleteCall, _, cx| this.delete_selected(cx)))
+            .on_action(cx.listener(|this, _: &EnablePolicy, _, cx| this.enable_policy(cx)))
+            .on_action(cx.listener(|this, _: &EditPolicySettings, window, cx| {
+                this.edit_policy_settings(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.undo(cx));
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.redo(cx));
+            }))
             .on_action(
                 cx.listener(|this, _: &ShowCallInCode, window, cx| this.show_in_code(window, cx)),
             )
@@ -1682,5 +2177,68 @@ end
             applied(CSP_RB, edit)
                 .contains("\"https://cdn.example.com\"\n    policy.img_src :self, :data\n  end\n")
         );
+    }
+
+    const GENERATED_CSP_RB: &str = r#"# Be sure to restart your server when you modify this file.
+
+# Rails.application.configure do
+#   config.content_security_policy do |policy|
+#     policy.default_src :self, :https
+#     # Specify URI for violation reports
+#     # policy.report_uri "/csp-violation-report-endpoint"
+#   end
+#
+#   config.content_security_policy_nonce_generator = ->(request) { request.session.id.to_s }
+#   config.content_security_policy_nonce_directives = %w(script-src style-src)
+#
+#   # config.content_security_policy_report_only = true
+# end
+"#;
+
+    #[test]
+    fn test_enabling_the_generated_policy() {
+        assert!(names(&CONTENT_SECURITY_POLICY, GENERATED_CSP_RB).is_empty());
+        let range = commented_policy(GENERATED_CSP_RB).expect("it has the commented policy");
+        let mut text = GENERATED_CSP_RB.to_string();
+        let uncommented = uncomment(&text[range.clone()]);
+        text.replace_range(range, &uncommented);
+        assert!(text.contains(
+            "\nRails.application.configure do\n  config.content_security_policy do |policy|\n    policy.default_src :self, :https\n    # Specify URI"
+        ));
+        assert!(text.contains("\n  # config.content_security_policy_report_only = true\nend\n"));
+        assert_eq!(
+            names(&CONTENT_SECURITY_POLICY, &text),
+            vec![("default_src".to_string(), ":self, :https".to_string())]
+        );
+        assert!(commented_policy(CSP_RB).is_none());
+
+        let edited = set_policy_settings(
+            &CONTENT_SECURITY_POLICY,
+            &text,
+            &[
+                ("nonce_generator", String::new()),
+                ("nonce_directives", "%w(script-src)".to_string()),
+                ("report_only", "true".to_string()),
+            ],
+        )
+        .expect("the settings apply");
+        assert!(!edited.contains("nonce_generator"));
+        assert!(
+            edited.contains("  config.content_security_policy_nonce_directives = %w(script-src)\n")
+        );
+        assert!(edited.contains("\n  config.content_security_policy_report_only = true\nend\n"));
+    }
+
+    #[test]
+    fn test_new_policy_setting_goes_after_the_block() {
+        let edited = set_policy_settings(
+            &CONTENT_SECURITY_POLICY,
+            CSP_RB,
+            &[("nonce_auto", "true".to_string())],
+        )
+        .expect("the setting applies");
+        assert!(edited.contains(
+            "  end\n  config.content_security_policy_nonce_auto = true\n\n  config.content_security_policy_nonce_directives"
+        ));
     }
 }

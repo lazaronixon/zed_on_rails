@@ -23,7 +23,6 @@ use workspace::{
 
 use crate::config_editor::{continues_line, open_brackets, strip_comment};
 use crate::options_dialog::{self, DialogCommand, InsertHandler, OptionField, OptionsSpec};
-use crate::project_facts::Source;
 
 actions!(
     puma_editor,
@@ -167,8 +166,33 @@ const DIRECTIVES: &[Directive] = &[
     directive("quiet", "", "Leaves out the log of each request."),
 ];
 
-static DIRECTIVE_NAMES: std::sync::LazyLock<Vec<&'static str>> =
-    std::sync::LazyLock::new(|| DIRECTIVES.iter().map(|directive| directive.name).collect());
+/// What a setting takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectiveKind {
+    /// Ruby, such as a number or `ENV.fetch("PORT", 3000)`.
+    Text,
+    /// `true` or `false`.
+    Switch,
+    /// Nothing: it's on when it's there, as `preload_app!`.
+    Flag,
+}
+
+impl Directive {
+    fn kind(&self) -> DirectiveKind {
+        match self.name {
+            "queue_requests" | "log_requests" => DirectiveKind::Switch,
+            "preload_app!" | "fork_worker" | "silence_single_worker_warning" | "quiet" => {
+                DirectiveKind::Flag
+            }
+            _ => DirectiveKind::Text,
+        }
+    }
+}
+
+/// The choice of the Add dialog for a setting the editor doesn't know.
+const OTHER_SETTING: &str = "Other";
+/// The Add dialog's field that picks the setting.
+const SETTING_KEY: &str = "setting";
 
 fn known_directive(name: &str) -> Option<&'static Directive> {
     DIRECTIVES
@@ -196,6 +220,9 @@ struct Statement {
     value: String,
     /// The `if` or `unless` after it, as written, such as `if ENV["PIDFILE"]`.
     condition: Option<String>,
+    /// The conditions of the `if … end` blocks it's in, as written, such as
+    /// `if ENV["RAILS_ENV"] == "production"`.
+    block_condition: Option<String>,
     /// Its code, from its name to the end of its condition, without a
     /// comment after it.
     code: Range<usize>,
@@ -214,6 +241,10 @@ fn parse_puma(text: &str) -> Vec<Statement> {
     let mut comment_start = None;
     let mut depth: isize = 0;
     let mut continuing = false;
+    // The conditions of the `if … end` blocks the line is in.
+    let mut blocks: Vec<String> = Vec::new();
+    // Whether the lines so far are the comment the file starts with.
+    let mut in_header = true;
     let mut offset = 0;
     for raw_line in text.split_inclusive('\n') {
         let line_start = offset;
@@ -233,14 +264,50 @@ fn parse_puma(text: &str) -> Vec<Statement> {
         }
         if trimmed.is_empty() {
             comment_start = None;
+            in_header = false;
             continue;
         }
         if trimmed.starts_with('#') {
-            comment_start.get_or_insert(line_start);
+            // A comment's own paragraphs are split by `#` lines: only the one
+            // right above a statement is about it. A comment at the top of
+            // the file is the file's, so it never goes with a statement.
+            if trimmed.trim_end() == "#" {
+                comment_start = None;
+            } else if !in_header {
+                comment_start.get_or_insert(line_start);
+            }
             continue;
         }
+        in_header = false;
         let code = strip_comment(trimmed).trim_end();
         let code_start = line_start + (line.len() - trimmed.len());
+        if let Some(condition) = block_opener(code) {
+            blocks.push(condition);
+            comment_start = None;
+            continue;
+        }
+        if !blocks.is_empty() {
+            let first_word = code.split_whitespace().next().unwrap_or_default();
+            match first_word {
+                "end" => {
+                    blocks.pop();
+                    comment_start = None;
+                    continue;
+                }
+                "else" | "elsif" => {
+                    if let Some(last) = blocks.last_mut() {
+                        *last = if first_word == "else" {
+                            format!("else of {last}")
+                        } else {
+                            format!("if {}", code.trim_start_matches("elsif").trim())
+                        };
+                    }
+                    comment_start = None;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         depth = open_brackets(code).max(0);
         continuing = continues_line(code);
         if let Some(statement) = parse_statement(code, code_start) {
@@ -248,6 +315,7 @@ fn parse_puma(text: &str) -> Vec<Statement> {
                 lines: line_start..offset,
                 comment_start: comment_start.take().unwrap_or(line_start),
                 multiline: depth > 0 || continuing,
+                block_condition: (!blocks.is_empty()).then(|| blocks.join(" and ")),
                 ..statement
             });
         } else {
@@ -255,6 +323,12 @@ fn parse_puma(text: &str) -> Vec<Statement> {
         }
     }
     statements
+}
+
+/// The condition of the `if` or `unless` block `code` opens, as written.
+fn block_opener(code: &str) -> Option<String> {
+    let first_word = code.split_whitespace().next()?;
+    matches!(first_word, "if" | "unless").then(|| code.trim_end_matches(" then").to_string())
 }
 
 /// The statement `code`, at `start`, without its lines.
@@ -293,6 +367,7 @@ fn parse_statement(code: &str, start: usize) -> Option<Statement> {
         name: name.to_string(),
         value: value.to_string(),
         condition: condition.map(str::to_string),
+        block_condition: None,
         code: start..start + code.len(),
         lines: 0..0,
         comment_start: 0,
@@ -563,47 +638,84 @@ impl PumaEditor {
             );
             return;
         }
-        let (title, description, placeholder) = match statement.kind {
-            StatementKind::Assignment => (
-                "Value",
-                "The Ruby it's set to.",
-                "ENV.fetch(\"RAILS_MAX_THREADS\", 3)",
+        let directive = match statement.kind {
+            StatementKind::Assignment => None,
+            StatementKind::Call => known_directive(&statement.name),
+        };
+        // A switch is only offered for a value that is `true` or `false`, so
+        // other Ruby there stays editable as Ruby.
+        let value_kind = match directive.map(Directive::kind) {
+            Some(DirectiveKind::Switch) if matches!(statement.value.as_str(), "true" | "false") => {
+                DirectiveKind::Switch
+            }
+            Some(DirectiveKind::Flag) if statement.value.is_empty() => DirectiveKind::Flag,
+            _ => DirectiveKind::Text,
+        };
+        let mut fields = Vec::new();
+        match value_kind {
+            DirectiveKind::Text => {
+                let (description, placeholder) = match (statement.kind, directive) {
+                    (StatementKind::Assignment, _) => (
+                        "The Ruby it's set to.",
+                        "ENV.fetch(\"RAILS_MAX_THREADS\", 3)",
+                    ),
+                    (StatementKind::Call, Some(directive)) => {
+                        (directive.description, directive.example)
+                    }
+                    (StatementKind::Call, None) => ("What it's given, as Ruby.", ""),
+                };
+                fields.push(
+                    OptionField::text("value", "Value", description, placeholder)
+                        .initial(statement.value.clone()),
+                );
+            }
+            DirectiveKind::Switch => fields.push(OptionField::switch(
+                "value",
+                "On",
+                directive.map_or("", |directive| directive.description),
+                statement.value == "true",
+            )),
+            DirectiveKind::Flag => {}
+        }
+        fields.push(
+            OptionField::text(
+                "condition",
+                "Only if",
+                "Sets it only when this is true, such as ENV[\"PIDFILE\"]. Leave empty to always set it.",
+                "ENV[\"PIDFILE\"]",
+            )
+            .initial(
+                statement
+                    .condition
+                    .as_deref()
+                    .map(|condition| condition.strip_prefix("if ").unwrap_or(condition))
+                    .unwrap_or_default()
+                    .to_string(),
             ),
-            StatementKind::Call => (
-                "Value",
-                known_directive(&statement.name).map_or("What it's given, as Ruby.", |directive| {
-                    directive.description
-                }),
-                known_directive(&statement.name).map_or("", |directive| directive.example),
+        );
+        let description = match (&statement.block_condition, directive) {
+            (Some(block), _) => format!(
+                "It's set inside `{block}`, which stays as it is. Values are Ruby, such as ENV.fetch(\"PORT\", 3000)."
             ),
+            (None, Some(directive)) if value_kind == DirectiveKind::Flag => {
+                directive.description.to_string()
+            }
+            _ => "Values are Ruby, such as ENV.fetch(\"PORT\", 3000).".to_string(),
         };
         let spec = OptionsSpec {
             id: "rails-puma-setting",
             title: format!("Edit {}", statement.name).into(),
-            description: "Values are Ruby, such as ENV.fetch(\"PORT\", 3000).".into(),
+            description: description.into(),
             run_label: "Save",
-            fields: vec![
-                OptionField::text("value", title, description, placeholder)
-                    .initial(statement.value.clone()),
-                OptionField::text(
-                    "condition",
-                    "Only if",
-                    "Sets it only when this is true, such as ENV[\"PIDFILE\"]. Always when empty.",
-                    "ENV[\"PIDFILE\"]",
-                )
-                .initial(
-                    statement
-                        .condition
-                        .as_deref()
-                        .map(|condition| condition.strip_prefix("if ").unwrap_or(condition))
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-            ],
+            fields,
             build: Rc::new(move |values| {
+                let value = match value_kind {
+                    DirectiveKind::Text => values.text("value").to_string(),
+                    DirectiveKind::Switch => values.switch("value").to_string(),
+                    DirectiveKind::Flag => String::new(),
+                };
                 Ok(DialogCommand::Insert(format!(
-                    "{}\n{}",
-                    values.text("value"),
+                    "{value}\n{}",
                     values.text("condition")
                 )))
             }),
@@ -619,47 +731,116 @@ impl PumaEditor {
     }
 
     fn add_setting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .statements
+            .iter()
+            .filter(|statement| statement.kind == StatementKind::Call)
+            .map(|statement| statement.name.clone())
+            .collect::<Vec<_>>();
+        let mut choices = DIRECTIVES
+            .iter()
+            .map(|directive| directive.name.to_string())
+            .collect::<Vec<_>>();
+        choices.push(OTHER_SETTING.to_string());
+        let mut fields = vec![OptionField::choice(
+            SETTING_KEY,
+            "Setting",
+            "What it sets.",
+            choices,
+        )];
+        // Each known setting has a field of its own for its value, shown
+        // while it's picked, so it gets the kind of field it takes.
+        for directive in DIRECTIVES {
+            let name = directive.name;
+            let field = match directive.kind() {
+                DirectiveKind::Text => {
+                    OptionField::text(name, "Value", directive.description, directive.example)
+                }
+                DirectiveKind::Switch => OptionField::switch(
+                    name,
+                    "On",
+                    directive.description,
+                    directive.example == "true",
+                ),
+                DirectiveKind::Flag => continue,
+            };
+            fields.push(field.shown_if(SETTING_KEY, move |choice| choice == name));
+        }
+        fields.push(
+            OptionField::text(
+                "other_name",
+                "Name",
+                "The setting's method, such as nakayoshi_fork.",
+                "nakayoshi_fork",
+            )
+            .shown_when(SETTING_KEY, &[OTHER_SETTING]),
+        );
+        fields.push(
+            OptionField::text(
+                "other_value",
+                "Value",
+                "What it's given, as Ruby. Leave empty for a setting that takes nothing.",
+                "",
+            )
+            .shown_when(SETTING_KEY, &[OTHER_SETTING]),
+        );
+        fields.push(OptionField::text(
+            "condition",
+            "Only if",
+            "Sets it only when this is true, such as ENV[\"PIDFILE\"]. Leave empty to always set it.",
+            "ENV[\"PIDFILE\"]",
+        ));
         let spec = OptionsSpec {
             id: "rails-puma-add-setting",
             title: "Add Setting".into(),
-            description: "A setting of the server, such as workers.".into(),
+            description: "Adds a setting of the server, such as workers.".into(),
             run_label: "Add",
-            fields: vec![
-                OptionField::text(
-                    "name",
-                    "Setting",
-                    "What it sets, such as workers or preload_app!.",
-                    "workers",
-                )
-                .suggest(Source::Fixed(&DIRECTIVE_NAMES), false),
-                OptionField::text("value", "Value", "What it's given, as Ruby.", "")
-                    .placeholder_from("name", |name| {
-                        known_directive(name)
-                            .map(|directive| directive.example.to_string())
-                            .unwrap_or_default()
-                    }),
-                OptionField::text(
-                    "condition",
-                    "Only if",
-                    "Sets it only when this is true, such as ENV[\"PIDFILE\"]. Always when empty.",
-                    "ENV[\"PIDFILE\"]",
-                ),
-            ],
-            build: Rc::new(|values| {
-                let name = values.text("name");
-                let is_name = !name.is_empty()
-                    && name
-                        .trim_end_matches(['!', '?'])
-                        .chars()
-                        .all(|character| character.is_alphanumeric() || character == '_')
-                    && name.starts_with(|character: char| character.is_ascii_lowercase());
-                if !is_name {
-                    return Err("Name the setting with lowercase letters, digits and underscores.");
+            fields,
+            build: Rc::new(move |values| {
+                let choice = values.choice(SETTING_KEY);
+                let (name, value) = match known_directive(choice) {
+                    Some(directive) => {
+                        let value = match directive.kind() {
+                            DirectiveKind::Text => values.text(directive.name).to_string(),
+                            DirectiveKind::Switch => values.switch(directive.name).to_string(),
+                            DirectiveKind::Flag => String::new(),
+                        };
+                        if directive.kind() == DirectiveKind::Text && value.is_empty() {
+                            return Err("Enter the value.");
+                        }
+                        (directive.name, value)
+                    }
+                    None => {
+                        let name = values.text("other_name");
+                        if name.is_empty() {
+                            return Err("Enter the name.");
+                        }
+                        let is_name = name
+                            .trim_end_matches(['!', '?'])
+                            .chars()
+                            .all(|character| character.is_alphanumeric() || character == '_')
+                            && name.starts_with(|character: char| character.is_ascii_lowercase());
+                        if !is_name {
+                            return Err(
+                                "Name takes lowercase letters, digits and underscores, such as nakayoshi_fork.",
+                            );
+                        }
+                        (name, values.text("other_value").to_string())
+                    }
+                };
+                // Settings such as `bind` and `plugin` can be given more than
+                // once; the others replace each other.
+                let repeatable = matches!(name, "bind" | "plugin");
+                if !repeatable
+                    && values.text("condition").is_empty()
+                    && existing.iter().any(|existing| existing == name)
+                {
+                    return Err("The file has that setting already. Edit it instead.");
                 }
                 Ok(DialogCommand::Insert(statement_code(
                     StatementKind::Call,
                     name,
-                    values.text("value"),
+                    &value,
                     values.text("condition"),
                 )))
             }),
@@ -791,7 +972,12 @@ impl PumaEditor {
         } else {
             statement.value.clone()
         };
-        let condition = statement.condition.clone().unwrap_or_default();
+        let condition = match (&statement.condition, &statement.block_condition) {
+            (Some(condition), Some(block)) => format!("{condition}, inside {block}"),
+            (Some(condition), None) => condition.clone(),
+            (None, Some(block)) => format!("inside {block}"),
+            (None, None) => String::new(),
+        };
         let name_color = match statement.kind {
             StatementKind::Assignment => Color::Muted,
             StatementKind::Call => Color::Accent,
@@ -909,6 +1095,12 @@ impl Render for PumaEditor {
                 cx.listener(|this, _: &EditPumaSetting, window, cx| this.edit_selected(window, cx)),
             )
             .on_action(cx.listener(|this, _: &DeletePumaSetting, _, cx| this.delete_selected(cx)))
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.undo(cx));
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.redo(cx));
+            }))
             .on_action(cx.listener(|this, _: &ShowPumaSettingInCode, window, cx| {
                 this.show_in_code(window, cx)
             }))
@@ -1080,5 +1272,54 @@ pidfile ENV["PIDFILE"] if ENV["PIDFILE"]
         text.replace_range(deletion_range(RAILS_PUMA, port), "");
         assert!(!text.contains("port"));
         assert!(text.contains("threads threads_count, threads_count\n\n# Allow puma"));
+    }
+
+    #[test]
+    fn test_deletion_keeps_the_file_header() {
+        let statements = parse_puma(RAILS_PUMA);
+        let first = statements.first().expect("it has statements");
+        let mut text = RAILS_PUMA.to_string();
+        text.replace_range(deletion_range(RAILS_PUMA, first), "");
+        assert!(text.starts_with("# Puma starts a configurable number of processes.\n#\nthreads "));
+
+        let text = "workers 2\n\n# The PID file.\n#\n# Only when asked for.\npidfile \"a\"\n";
+        let statements = parse_puma(text);
+        let pidfile = statements.get(1).expect("pidfile is set");
+        let mut edited = text.to_string();
+        edited.replace_range(deletion_range(text, pidfile), "");
+        assert_eq!(edited, "workers 2\n\n# The PID file.\n#\n");
+    }
+
+    #[test]
+    fn test_settings_in_blocks() {
+        let text =
+            "workers 2\nif ENV[\"PRODUCTION\"]\n  preload_app!\nelse\n  quiet\nend\nport 3000\n";
+        let statements = parse_puma(text);
+        let summary = statements
+            .iter()
+            .map(|statement| {
+                (
+                    statement.name.as_str(),
+                    statement.block_condition.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            vec![
+                ("workers", None),
+                ("preload_app!", Some("if ENV[\"PRODUCTION\"]")),
+                ("quiet", Some("else of if ENV[\"PRODUCTION\"]")),
+                ("port", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_directive_kinds() {
+        let kind = |name: &str| known_directive(name).map(Directive::kind);
+        assert_eq!(kind("preload_app!"), Some(DirectiveKind::Flag));
+        assert_eq!(kind("queue_requests"), Some(DirectiveKind::Switch));
+        assert_eq!(kind("workers"), Some(DirectiveKind::Text));
     }
 }

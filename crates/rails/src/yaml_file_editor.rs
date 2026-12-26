@@ -5,7 +5,12 @@
 //! the lines they must, so the file's comments, anchors and ERB stay as they
 //! are.
 
-use std::{ops::Range, path::PathBuf, rc::Rc, sync::LazyLock};
+use std::{
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+    sync::{LazyLock, OnceLock},
+};
 
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -49,7 +54,9 @@ const VALUE_COLUMN_WIDTH: Pixels = px(170.);
 /// The choice of a choice field whose setting isn't in the file.
 const NOT_SET: &str = "Not set";
 /// The inherits choice of a mapping that merges nothing in.
-const NO_MERGE: &str = "Nothing";
+const NO_MERGE: &str = "None";
+/// The environment choice that names a new one in a text field.
+const NEW_ENVIRONMENT: &str = "New environment";
 /// The heading of `deploy.yml`'s settings that aren't in a section.
 const GENERAL: &str = "General";
 
@@ -75,8 +82,16 @@ pub(crate) enum FieldKind {
     Text(&'static str),
     Choice(&'static [&'static str]),
     Switch,
-    /// A list of plain values, typed separated by commas.
+    /// A list of plain values, typed separated by commas or spaces.
     List(&'static str),
+    /// Text that the project's names, such as its databases, are offered
+    /// for.
+    Suggested(&'static str, Source),
+    /// A job's class, offered from `app/jobs`, where a job's file name
+    /// picked, as `cleanup`, is written as its class, `CleanupJob`.
+    Job(&'static str),
+    /// Several of the project's names, picked, written as a list.
+    Picks(Source),
 }
 
 /// A setting a row's dialog has a field for.
@@ -135,6 +150,8 @@ pub(crate) struct FileKind {
     file_name: &'static str,
     guide: &'static str,
     rows: Rows,
+    /// What its rows are, as the message of an empty file names them.
+    plural: &'static str,
     /// What a row is, such as Service, as its column's heading.
     name_title: &'static str,
     name_placeholder: &'static str,
@@ -150,6 +167,7 @@ const CABLE: FileKind = FileKind {
     file_name: "cable.yml",
     guide: "https://guides.rubyonrails.org/action_cable_overview.html#configuration",
     rows: Rows::TopLevel,
+    plural: "environments",
     name_title: "Environment",
     name_placeholder: "staging",
     columns: &[
@@ -183,7 +201,7 @@ const CABLE: FileKind = FileKind {
             "connects_to.database.writing",
             "Database",
             "The database in database.yml that keeps the messages.",
-            FieldKind::Text("cable"),
+            FieldKind::Suggested("cable", Source::Databases),
         )
         .when("adapter", &["solid_cable"]),
         field(
@@ -209,6 +227,7 @@ const CACHE: FileKind = FileKind {
     file_name: "cache.yml",
     guide: "https://github.com/rails/solid_cache#configuration",
     rows: Rows::TopLevel,
+    plural: "environments",
     name_title: "Environment",
     name_placeholder: "staging",
     columns: &[
@@ -222,7 +241,7 @@ const CACHE: FileKind = FileKind {
             "database",
             "Database",
             "The database in database.yml that keeps the cache.",
-            FieldKind::Text("cache"),
+            FieldKind::Suggested("cache", Source::Databases),
         ),
         field(
             "store_options.max_size",
@@ -254,6 +273,7 @@ const QUEUE: FileKind = FileKind {
     file_name: "queue.yml",
     guide: "https://github.com/rails/solid_queue#configuration",
     rows: Rows::ListItems(&[(WORKER, "workers"), (DISPATCHER, "dispatchers")]),
+    plural: "processes",
     name_title: "Process",
     name_placeholder: "",
     columns: &[
@@ -314,6 +334,7 @@ const RECURRING: FileKind = FileKind {
     file_name: "recurring.yml",
     guide: "https://github.com/rails/solid_queue#recurring-tasks",
     rows: Rows::Nested,
+    plural: "tasks",
     name_title: "Task",
     name_placeholder: "periodic_cleanup",
     columns: &[
@@ -333,7 +354,7 @@ const RECURRING: FileKind = FileKind {
             "class",
             "Job",
             "The job it enqueues.",
-            FieldKind::Text("CleanupJob"),
+            FieldKind::Job("CleanupJob"),
         ),
         field(
             "command",
@@ -370,6 +391,7 @@ const STORAGE: FileKind = FileKind {
     file_name: "storage.yml",
     guide: "https://guides.rubyonrails.org/active_storage_overview.html#setup",
     rows: Rows::TopLevel,
+    plural: "services",
     name_title: "Service",
     name_placeholder: "amazon",
     columns: &[
@@ -445,14 +467,14 @@ const STORAGE: FileKind = FileKind {
             "primary",
             "Primary",
             "The service it reads from and writes to first.",
-            FieldKind::Text("local"),
+            FieldKind::Suggested("local", Source::StorageServices),
         )
         .when("service", &["Mirror"]),
         field(
             "mirrors",
             "Mirrors",
-            "The services it also writes to, such as [ amazon, google ].",
-            FieldKind::Text("[ amazon, google ]"),
+            "The services it also writes to.",
+            FieldKind::Picks(Source::StorageServices),
         )
         .when("service", &["Mirror"]),
         field(
@@ -470,6 +492,7 @@ const DEPLOY: FileKind = FileKind {
     file_name: "deploy.yml",
     guide: "https://kamal-deploy.org/docs/configuration/overview/",
     rows: Rows::Settings,
+    plural: "settings",
     name_title: "Setting",
     name_placeholder: "proxy.host",
     columns: &[],
@@ -485,6 +508,7 @@ const RUBOCOP: FileKind = FileKind {
     file_name: ".rubocop.yml",
     guide: "https://docs.rubocop.org/rubocop/configuration.html",
     rows: Rows::TopLevel,
+    plural: "cops",
     name_title: "Cop",
     name_placeholder: "Layout/SpaceInsideArrayLiteralBrackets",
     columns: &[
@@ -515,13 +539,13 @@ const RUBOCOP: FileKind = FileKind {
         field(
             "Include",
             "Include",
-            "The only files it checks, separated by commas.",
+            "The only files it checks, separated by commas or spaces.",
             FieldKind::List("app/**/*.rb"),
         ),
         field(
             "Exclude",
             "Exclude",
-            "Files it skips, separated by commas.",
+            "Files it skips, separated by commas or spaces.",
             FieldKind::List("db/schema.rb, bin/*"),
         ),
         field(
@@ -547,6 +571,98 @@ const RUBOCOP: FileKind = FileKind {
     add_label: "Add Cop",
     add_tooltip: "Configures a cop, such as turning one off.",
 };
+
+/// The key of `.rubocop.yml` whose settings apply to every cop.
+const ALL_COPS: &str = "AllCops";
+
+const ALL_COPS_FIELDS: &[Field] = &[
+    field(
+        "TargetRubyVersion",
+        "Target Ruby version",
+        "The Ruby version the code is checked for. Leave empty to read it from .ruby-version or the Gemfile.lock.",
+        FieldKind::Text("3.4"),
+    ),
+    field(
+        "NewCops",
+        "New cops",
+        "Whether the cops a RuboCop update adds run before they're configured.",
+        FieldKind::Choice(&["enable", "disable", "pending"]),
+    ),
+    field(
+        "Exclude",
+        "Exclude",
+        "Files no cop checks, separated by commas or spaces.",
+        FieldKind::List("db/schema.rb, vendor/**/*"),
+    ),
+    field(
+        "SuggestExtensions",
+        "Suggest extensions",
+        "Whether RuboCop suggests the gems with more cops for the gems the app uses.",
+        FieldKind::Switch,
+    ),
+];
+
+/// What RuboCop's own settings, its `config/default.yml`, say of a cop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CopDefaults {
+    name: &'static str,
+    /// The styles it supports, when it enforces one.
+    styles: &'static [&'static str],
+    has_style: bool,
+    has_max: bool,
+}
+
+/// The cops of the RuboCop the first `.rubocop.yml` opened bundles, read
+/// once. Their names and styles live as long as the app does, as the
+/// dialogs' fields take them.
+static RUBOCOP_COPS: OnceLock<Vec<CopDefaults>> = OnceLock::new();
+static RUBOCOP_COP_NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+fn leak(text: &str) -> &'static str {
+    Box::leak(text.to_string().into_boxed_str())
+}
+
+/// The cops RuboCop's settings `text` configure.
+fn parse_cop_defaults(text: &str) -> Vec<CopDefaults> {
+    let Some(entries) = parse_yaml(text) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|entry| entry.key.contains('/') && entry.is_mapping())
+        .map(|entry| {
+            let styles = child(entry, "SupportedStyles")
+                .and_then(|styles| plain_list(text, styles))
+                .unwrap_or_default()
+                .iter()
+                .map(|style| leak(style))
+                .collect::<Vec<_>>();
+            CopDefaults {
+                name: leak(&entry.key),
+                styles: Box::leak(styles.into_boxed_slice()),
+                has_style: child(entry, "EnforcedStyle").is_some(),
+                has_max: child(entry, "Max").is_some(),
+            }
+        })
+        .collect()
+}
+
+fn cop_defaults(name: &str) -> Option<&'static CopDefaults> {
+    RUBOCOP_COPS.get()?.iter().find(|cop| cop.name == name)
+}
+
+/// Whether the cop `name` takes the setting `key`, as far as RuboCop's
+/// settings, once read, tell.
+fn cop_takes(name: &str, key: &str) -> bool {
+    if RUBOCOP_COPS.get().is_none() {
+        return true;
+    }
+    match key {
+        "EnforcedStyle" => cop_defaults(name).is_some_and(|cop| cop.has_style),
+        "Max" => cop_defaults(name).is_some_and(|cop| cop.has_max),
+        _ => true,
+    }
+}
 
 const KINDS: &[&FileKind] = &[
     &CABLE, &CACHE, &QUEUE, &RECURRING, &STORAGE, &DEPLOY, &RUBOCOP,
@@ -733,17 +849,40 @@ impl FileKind {
             return kamal_setting(key);
         }
         let fields: &'static [Field] = self.fields;
-        fields.iter().find(|field| field.key == key)
+        fields.iter().find(|field| field.key == key).or_else(|| {
+            self.is_rubocop()
+                .then(|| ALL_COPS_FIELDS.iter().find(|field| field.key == key))
+                .flatten()
+        })
+    }
+
+    fn is_rubocop(&self) -> bool {
+        self.file_name == RUBOCOP.file_name
+    }
+
+    /// The fields of the row `name`: those of `AllCops`, or the file's.
+    fn fields_of(&self, name: &str) -> &'static [Field] {
+        if self.is_rubocop() && name == ALL_COPS {
+            ALL_COPS_FIELDS
+        } else {
+            self.fields
+        }
     }
 
     /// The keys a row's values are read for.
     fn keys(&self) -> Vec<&'static str> {
         let mut keys = Vec::new();
         let columns: &'static [Column] = self.columns;
+        let all_cops: &'static [Field] = if self.is_rubocop() {
+            ALL_COPS_FIELDS
+        } else {
+            &[]
+        };
         for key in columns
             .iter()
             .map(|column| column.key)
             .chain(self.fields.iter().map(|field| field.key))
+            .chain(all_cops.iter().map(|field| field.key))
         {
             if !keys.contains(&key) {
                 keys.push(key);
@@ -774,6 +913,15 @@ enum RowId {
     /// An item of the list `list` in the top-level mapping `entry`.
     Item {
         entry: usize,
+        list: String,
+        item: usize,
+    },
+    /// An item the top-level mapping `entry` takes from the list `list` of
+    /// the mapping `source` it merges in, as an environment of `queue.yml`
+    /// takes the shared workers.
+    MergedItem {
+        entry: usize,
+        source: usize,
         list: String,
         item: usize,
     },
@@ -1209,16 +1357,40 @@ fn rows(kind: &FileKind, text: &str, entries: &[YamlEntry]) -> Vec<Row> {
         Rows::ListItems(lists) => {
             for (index, entry) in entries.iter().enumerate() {
                 for (item_kind, list_key) in lists {
-                    let Some(list) = child(entry, list_key) else {
-                        continue;
+                    // A list the mapping doesn't have of its own comes from
+                    // the settings it merges in, and shows muted.
+                    let (list, source) = match child(entry, list_key) {
+                        Some(list) => (list, None),
+                        None => {
+                            let Some((source_index, source)) = entry.merged().and_then(|anchor| {
+                                entries.iter().enumerate().find(|(_, candidate)| {
+                                    candidate.anchor.as_deref() == Some(anchor)
+                                })
+                            }) else {
+                                continue;
+                            };
+                            let Some(list) = child(source, list_key) else {
+                                continue;
+                            };
+                            (list, Some(source_index))
+                        }
                     };
                     for (item_index, item) in list_items(text, list).iter().enumerate() {
-                        rows.push(Row {
-                            id: RowId::Item {
+                        let id = match source {
+                            Some(source) => RowId::MergedItem {
+                                entry: index,
+                                source,
+                                list: list_key.to_string(),
+                                item: item_index,
+                            },
+                            None => RowId::Item {
                                 entry: index,
                                 list: list_key.to_string(),
                                 item: item_index,
                             },
+                        };
+                        rows.push(Row {
+                            id,
                             group: Some(index),
                             name: item_kind.to_string(),
                             item_kind: Some(item_kind),
@@ -1234,7 +1406,7 @@ fn rows(kind: &FileKind, text: &str, entries: &[YamlEntry]) -> Vec<Row> {
                                             } else {
                                                 display_value(&key.value)
                                             },
-                                            inherited: false,
+                                            inherited: source.is_some(),
                                             multiline: key.multiline,
                                             list: None,
                                         },
@@ -1349,14 +1521,23 @@ pub(crate) fn append_to_file(text: &str, code: String) -> (Range<usize>, String)
 /// and anything else as a YAML value.
 fn value_code(value: &str, kind: Option<FieldKind>, replaces: Option<&str>) -> String {
     match kind {
-        Some(FieldKind::List(_)) => format!("[ {} ]", list_code(value)),
+        Some(FieldKind::List(_) | FieldKind::Picks(_)) => format!("[ {} ]", list_code(value)),
         _ => yaml_scalar(value, replaces),
     }
 }
 
+/// The items of a list typed in a text field, separated by commas or
+/// spaces. ERB, as `<%= ENV["HOSTS"] %>`, stays one item.
 fn list_items_of(value: &str) -> Vec<String> {
+    if value.contains("<%") {
+        return value
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+    }
     value
-        .split(',')
+        .split(|character: char| character == ',' || character.is_whitespace())
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
         .collect()
@@ -1576,8 +1757,9 @@ fn apply_changes(
                 let field_kind = kind.field(key).map(|field| field.kind);
                 set_key(&text, entry, key, value, field_kind)
             }
-            // Handled before the loop, as a whole new cop.
-            RowId::Inherited(_) => None,
+            // Handled before the loop, as a whole new cop; a merged item is
+            // edited as the item it is in the settings merged in.
+            RowId::Inherited(_) | RowId::MergedItem { .. } => None,
             RowId::Item { entry, list, item } => {
                 let list = child(entries.get(*entry)?, list)?;
                 let items = list_items(&text, list);
@@ -1594,7 +1776,7 @@ fn apply_changes(
 
 /// The one edit that turns `old` into `new`, leaving out what they share at
 /// their start and end.
-fn minimal_edit(old: &str, new: &str) -> Option<(Range<usize>, String)> {
+pub(crate) fn minimal_edit(old: &str, new: &str) -> Option<(Range<usize>, String)> {
     if old == new {
         return None;
     }
@@ -1765,6 +1947,33 @@ fn addition_edit(kind: &FileKind, text: &str, built: &str) -> Option<(Range<usiz
     }
 }
 
+/// The class of the job `name`: itself when it's a class, as `CleanupJob`,
+/// or the class of a job's file name from `app/jobs`, as `CleanupJob` for
+/// `cleanup` and `Admin::CleanupJob` for `admin/cleanup`.
+fn job_class(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(|character| character.is_uppercase()) {
+        return name.to_string();
+    }
+    let camelized = name
+        .split('/')
+        .map(|segment| {
+            segment
+                .split('_')
+                .map(|word| {
+                    let mut characters = word.chars();
+                    characters
+                        .next()
+                        .map(|first| first.to_uppercase().chain(characters).collect::<String>())
+                        .unwrap_or_default()
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("::");
+    format!("{camelized}Job")
+}
+
 /// Whether `name` can be a key the editor adds.
 fn is_key_name(name: &str) -> bool {
     !name.is_empty()
@@ -1837,6 +2046,7 @@ pub(crate) struct YamlFileEditor {
     /// Why a gem's settings couldn't be read.
     inherited_error: Option<String>,
     load_inherited: Task<()>,
+    load_cop_defaults: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1871,10 +2081,58 @@ impl YamlFileEditor {
             inherited: Vec::new(),
             inherited_error: None,
             load_inherited: Task::ready(()),
+            load_cop_defaults: Task::ready(()),
             _subscriptions: vec![subscription],
         };
         this.reparse(cx);
+        this.load_cop_defaults(cx);
         this
+    }
+
+    /// Reads the cops of the RuboCop the app bundles, so dialogs can offer
+    /// their names and styles.
+    fn load_cop_defaults(&mut self, cx: &mut Context<Self>) {
+        if !self.kind.is_rubocop() || RUBOCOP_COPS.get().is_some() {
+            return;
+        }
+        let Some(project_root) = self.project_root(cx) else {
+            return;
+        };
+        let fs = self.project.read(cx).fs().clone();
+        let output = project_command_output(
+            &self.project,
+            PathBuf::from("bundle"),
+            "bundle",
+            project_root,
+            vec![
+                "info".to_string(),
+                "--path".to_string(),
+                "rubocop".to_string(),
+            ],
+            true,
+            cx,
+        );
+        self.load_cop_defaults = cx.spawn(async move |this, cx| {
+            let result = async {
+                let output = output.await?;
+                let gem_path = output
+                    .lines()
+                    .map(str::trim)
+                    .rfind(|line| !line.is_empty())
+                    .map(PathBuf::from)
+                    .context("Bundler didn't say where rubocop is installed.")?;
+                let text = fs.load(&gem_path.join("config/default.yml")).await?;
+                anyhow::Ok(parse_cop_defaults(&text))
+            }
+            .await;
+            let Some(cops) = result.log_err() else {
+                return;
+            };
+            let names = cops.iter().map(|cop| cop.name).collect::<Vec<_>>();
+            RUBOCOP_COPS.get_or_init(|| cops);
+            RUBOCOP_COP_NAMES.get_or_init(|| names);
+            this.update(cx, |_, cx| cx.notify()).log_err();
+        });
     }
 
     fn reparse(&mut self, cx: &mut Context<Self>) {
@@ -2052,13 +2310,38 @@ impl YamlFileEditor {
     ) {
         let workspace = self.workspace.clone();
         let guide = self.kind.guide.to_string();
+        let project_root = self.project_root(cx);
         window.defer(cx, move |window, cx| {
             workspace
-                .update(cx, |workspace, cx| {
-                    options_dialog::open_without_preview(workspace, spec, guide, insert, window, cx)
+                .update(cx, |workspace, cx| match project_root {
+                    Some(project_root) => options_dialog::open_without_preview_in_project(
+                        workspace,
+                        spec,
+                        guide,
+                        insert,
+                        project_root,
+                        window,
+                        cx,
+                    ),
+                    None => options_dialog::open_without_preview(
+                        workspace, spec, guide, insert, window, cx,
+                    ),
                 })
                 .log_err();
         });
+    }
+
+    /// The app's root: the folder of `.rubocop.yml`, or the one above
+    /// `config`.
+    fn project_root(&self, cx: &App) -> Option<PathBuf> {
+        let file = self.buffer.read(cx).file()?.as_local()?;
+        let path = file.abs_path(cx);
+        let folder = path.parent()?;
+        if self.kind.file_name.starts_with('.') {
+            Some(folder.to_path_buf())
+        } else {
+            Some(folder.parent()?.to_path_buf())
+        }
     }
 
     /// The dialog field for `field`, starting at `current`.
@@ -2067,6 +2350,20 @@ impl YamlFileEditor {
             FieldKind::Text(placeholder) | FieldKind::List(placeholder) => {
                 OptionField::text(field.key, field.title, field.description, placeholder)
                     .initial(current)
+            }
+            FieldKind::Suggested(placeholder, source) => {
+                OptionField::text(field.key, field.title, field.description, placeholder)
+                    .initial(current)
+                    .suggest(source, false)
+            }
+            FieldKind::Job(placeholder) => {
+                OptionField::text(field.key, field.title, field.description, placeholder)
+                    .initial(current)
+                    .suggest(Source::Jobs, false)
+            }
+            FieldKind::Picks(source) => {
+                OptionField::picks(field.key, field.title, field.description, source, "None")
+                    .initial(list_items_of(current).join(" "))
             }
             FieldKind::Switch => {
                 OptionField::switch(field.key, field.title, field.description, current == "true")
@@ -2095,7 +2392,11 @@ impl YamlFileEditor {
     /// What the field `field` holds, as the file writes it.
     fn field_value(field: &Field, values: &options_dialog::OptionValues) -> String {
         match field.kind {
-            FieldKind::Text(_) | FieldKind::List(_) => values.text(field.key).to_string(),
+            FieldKind::Text(_) | FieldKind::List(_) | FieldKind::Suggested(..) => {
+                values.text(field.key).to_string()
+            }
+            FieldKind::Job(_) => job_class(values.text(field.key)),
+            FieldKind::Picks(_) => list_items_of(values.text(field.key)).join(", "),
             FieldKind::Switch => values.switch(field.key).to_string(),
             FieldKind::Choice(_) => match values.choice(field.key) {
                 NOT_SET => String::new(),
@@ -2124,11 +2425,14 @@ impl YamlFileEditor {
         }
         let own_entry = match &row.id {
             RowId::Entry(path) => entry_at(entries, path),
-            RowId::Item { .. } | RowId::Inherited(_) => None,
+            RowId::Item { .. } | RowId::MergedItem { .. } | RowId::Inherited(_) => None,
         };
+        let merges = own_entry.and_then(|entry| entry.merged()).is_some();
+        let is_cop = self.kind.is_rubocop() && row.name != ALL_COPS;
         let mut fields = Vec::new();
         let mut edited = Vec::new();
-        for field in self.kind.fields {
+        let mut multiline_titles = Vec::new();
+        for field in self.kind.fields_of(&row.name) {
             if let Some(item_kind) = row.item_kind
                 && !field.items.is_empty()
                 && !field.items.contains(&item_kind)
@@ -2136,41 +2440,83 @@ impl YamlFileEditor {
                 continue;
             }
             let value = row.value(field.key);
-            // A value over several lines, such as a list, is changed in the
-            // code; so is a nested one the row takes from the settings it
-            // merges in, which a mapping of its own would hide whole.
+            // A value over several lines is changed in the code.
             if value.is_some_and(|value| value.multiline) {
-                continue;
-            }
-            let nested_inherited = field.key.contains('.')
-                && value.is_some_and(|value| value.inherited)
-                && own_entry.is_some_and(|entry| {
-                    field
-                        .key
-                        .split('.')
-                        .next()
-                        .is_none_or(|first| child(entry, first).is_none())
-                });
-            if nested_inherited {
+                multiline_titles.push(field.title);
                 continue;
             }
             let current = value.map(|value| value.text.clone()).unwrap_or_default();
-            fields.push(Self::option_field(field, &current));
-            edited.push((*field, current));
+            if is_cop && current.is_empty() && !cop_takes(&row.name, field.key) {
+                continue;
+            }
+            // A nested value the row takes from the settings it merges in is
+            // hidden whole by a mapping of its own, so changing one writes
+            // the others under the same key too.
+            let inherited_prefix =
+                field
+                    .key
+                    .split_once('.')
+                    .map(|(first, _)| first)
+                    .filter(|first| {
+                        value.is_some_and(|value| value.inherited)
+                            && own_entry.is_some_and(|entry| child(entry, first).is_none())
+                    });
+            let mut field = *field;
+            if is_cop
+                && field.key == "EnforcedStyle"
+                && let Some(cop) = cop_defaults(&row.name).filter(|cop| !cop.styles.is_empty())
+            {
+                field.kind = FieldKind::Choice(cop.styles);
+            }
+            fields.push(Self::option_field(&field, &current));
+            edited.push((field, current, inherited_prefix));
         }
         let title = match row.item_kind {
             Some(item_kind) => format!("Edit {}", item_kind.to_lowercase()),
             None => format!("Edit {}", row.name),
         };
+        let mut description = Vec::new();
+        if let RowId::MergedItem { source, .. } = &row.id {
+            let source_name = entries
+                .get(*source)
+                .map_or(String::new(), |source| source.key.clone());
+            description.push(format!(
+                "It's in {source_name}, so the change applies to every environment that merges {source_name} in."
+            ));
+        }
+        if merges {
+            description.push(
+                "Values it takes from the settings it merges in stay there until changed here."
+                    .to_string(),
+            );
+        }
+        if !multiline_titles.is_empty() {
+            description.push(format!(
+                "{} {} over several lines, so {} in the code.",
+                multiline_titles.join(", "),
+                if multiline_titles.len() == 1 {
+                    "goes"
+                } else {
+                    "go"
+                },
+                if multiline_titles.len() == 1 {
+                    "it changes"
+                } else {
+                    "they change"
+                },
+            ));
+        }
+        description.push("ERB such as <%= ENV[\"REDIS_URL\"] %> is kept as written.".to_string());
         let spec = OptionsSpec {
             id: "rails-yaml-file-row",
             title: title.into(),
-            description: "Values it takes from the settings it merges in stay there until changed here. ERB such as <%= ENV[\"REDIS_URL\"] %> is kept as written.".into(),
+            description: description.join(" ").into(),
             run_label: "Save",
             fields,
             build: Rc::new(move |values| {
-                let mut changes = String::new();
-                for (field, initial) in &edited {
+                let mut changes = Vec::new();
+                let mut overridden = Vec::new();
+                for (field, initial, inherited_prefix) in &edited {
                     if !Self::field_shown(field, values) {
                         continue;
                     }
@@ -2184,14 +2530,40 @@ impl YamlFileEditor {
                         value = String::new();
                     }
                     if value != *initial {
-                        changes.push_str(&format!("{}={value}\n", field.key));
+                        if let Some(prefix) = inherited_prefix {
+                            overridden.push(*prefix);
+                        }
+                        changes.push((field.key, value));
                     }
                 }
-                Ok(DialogCommand::Insert(changes))
+                for (field, initial, inherited_prefix) in &edited {
+                    if inherited_prefix.is_some_and(|prefix| overridden.contains(&prefix))
+                        && !initial.is_empty()
+                        && !changes.iter().any(|(key, _)| *key == field.key)
+                    {
+                        changes.push((field.key, initial.clone()));
+                    }
+                }
+                Ok(DialogCommand::Insert(
+                    changes
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}\n"))
+                        .collect(),
+                ))
             }),
         };
         let kind = self.kind;
-        let id = row.id.clone();
+        let id = match row.id.clone() {
+            // An item merged in is changed where it is.
+            RowId::MergedItem {
+                source, list, item, ..
+            } => RowId::Item {
+                entry: source,
+                list,
+                item,
+            },
+            id => id,
+        };
         let insert = self.edit_handler(cx, move |text, built| {
             let changes = built
                 .lines()
@@ -2277,7 +2649,7 @@ impl YamlFileEditor {
         let Some(entries) = &self.entries else {
             self.show_error(
                 format!(
-                    "{} holds YAML the editor can't show. Change it in the code.",
+                    "{} holds YAML the visual editor can't show. Switch to Code to change it.",
                     self.kind.file_name
                 ),
                 cx,
@@ -2289,20 +2661,61 @@ impl YamlFileEditor {
             .iter()
             .map(|entry| entry.key.clone())
             .collect::<Vec<_>>();
+        let environments = entries
+            .iter()
+            .filter(|entry| entry.is_mapping())
+            .map(|entry| entry.key.clone())
+            .collect::<Vec<_>>();
+        let environment_field = |initial: String, description: &'static str| {
+            let mut choices = environments.clone();
+            choices.push(NEW_ENVIRONMENT.to_string());
+            let initial = if environments.contains(&initial) {
+                initial
+            } else {
+                NEW_ENVIRONMENT.to_string()
+            };
+            [
+                OptionField::choice("place", "Environment", description, choices).initial(initial),
+                OptionField::text(
+                    "new_place",
+                    "New environment",
+                    "Its name, with letters, digits and underscores.",
+                    "staging",
+                )
+                .shown_when("place", &[NEW_ENVIRONMENT]),
+            ]
+        };
+        let setting_keys = match kind.rows {
+            Rows::Settings => self
+                .rows
+                .iter()
+                .filter_map(|row| match &row.id {
+                    RowId::Entry(path) => Some(setting_key(entries, path)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
         let mut fields = Vec::new();
         match kind.rows {
             Rows::TopLevel => {
-                let name_description = if kind.file_name == RUBOCOP.file_name {
+                let name_description = if kind.is_rubocop() {
                     "Its department and name, such as Style/StringLiterals."
                 } else {
                     "Its name, with letters, digits and underscores."
                 };
-                fields.push(OptionField::text(
+                let mut name_field = OptionField::text(
                     "name",
                     kind.name_title,
                     name_description,
                     kind.name_placeholder,
-                ));
+                );
+                if kind.is_rubocop()
+                    && let Some(names) = RUBOCOP_COP_NAMES.get()
+                {
+                    name_field = name_field.suggest(Source::Fixed(names.as_slice()), false);
+                }
+                fields.push(name_field);
                 let mut merge_choices = Vec::new();
                 anchors(entries, &mut merge_choices);
                 if !merge_choices.is_empty() {
@@ -2323,17 +2736,12 @@ impl YamlFileEditor {
                 let environment = entries
                     .iter()
                     .rev()
-                    .find(|entry| entry.value.is_empty())
+                    .find(|entry| entry.is_mapping())
                     .map_or("production".to_string(), |entry| entry.key.clone());
-                fields.push(
-                    OptionField::text(
-                        "place",
-                        "Environment",
-                        "The environment it runs in.",
-                        "production",
-                    )
-                    .initial(environment),
-                );
+                fields.extend(environment_field(
+                    environment,
+                    "The environment it runs in.",
+                ));
                 fields.push(OptionField::text(
                     "name",
                     kind.name_title,
@@ -2359,15 +2767,10 @@ impl YamlFileEditor {
                             .any(|(_, list_key)| child(entry, list_key).is_some())
                     })
                     .map_or("default".to_string(), |entry| entry.key.clone());
-                fields.push(
-                    OptionField::text(
-                        "place",
-                        "Environment",
-                        "Where it goes: the shared settings, or an environment.",
-                        "default",
-                    )
-                    .initial(environment),
-                );
+                fields.extend(environment_field(
+                    environment,
+                    "Where it goes: the shared settings, or an environment.",
+                ));
             }
             Rows::Settings => {
                 fields.push(
@@ -2406,9 +2809,34 @@ impl YamlFileEditor {
                 if field.key.contains('.') {
                     continue;
                 }
-                let mut option_field = Self::option_field(field, "");
+                // A choice other fields show by, as a storage service's kind,
+                // starts on its first choice, as a new row needs one.
+                let decides = kind
+                    .fields
+                    .iter()
+                    .any(|other| other.shown_when.is_some_and(|(key, _)| key == field.key));
+                let mut option_field = match field.kind {
+                    FieldKind::Choice(choices) if decides => OptionField::choice(
+                        field.key,
+                        field.title,
+                        field.description,
+                        choices.iter().map(|choice| choice.to_string()).collect(),
+                    ),
+                    _ => Self::option_field(field, ""),
+                };
                 if !field.items.is_empty() {
                     option_field = option_field.shown_when("name", field.items);
+                }
+                if kind.is_rubocop() && matches!(field.key, "EnforcedStyle" | "Max") {
+                    let key = field.key;
+                    option_field = option_field.shown_if("name", move |name| cop_takes(name, key));
+                    if key == "EnforcedStyle" {
+                        option_field = option_field.placeholder_from("name", |name| {
+                            cop_defaults(name)
+                                .and_then(|cop| cop.styles.first())
+                                .map_or("double_quotes".to_string(), |style| style.to_string())
+                        });
+                    }
                 }
                 fields.push(option_field);
                 added.push(*field);
@@ -2421,8 +2849,13 @@ impl YamlFileEditor {
             run_label: "Add",
             fields,
             build: Rc::new(move |values| {
+                let environment = match values.choice("place") {
+                    NEW_ENVIRONMENT => values.text("new_place"),
+                    place => place,
+                };
                 let (name, place) = match kind.rows {
-                    Rows::ListItems(_) => (values.choice("name"), values.text("place")),
+                    Rows::ListItems(_) => (values.choice("name"), environment),
+                    Rows::Nested => (values.text("name"), environment),
                     Rows::TopLevel => (
                         values.text("name"),
                         match values.choice("place") {
@@ -2430,14 +2863,18 @@ impl YamlFileEditor {
                             place => place,
                         },
                     ),
-                    _ => (values.text("name"), values.text("place")),
+                    Rows::Settings => (values.text("name"), ""),
                 };
                 match kind.rows {
                     Rows::Settings => {
-                        if name.is_empty() || !name.split('.').all(is_key_name) {
-                            return Err(
-                                "Name the setting with keys joined by dots, such as proxy.host.",
-                            );
+                        if name.is_empty() {
+                            return Err("Enter the setting.");
+                        }
+                        if !name.split('.').all(is_key_name) {
+                            return Err("Setting takes keys joined by dots, such as proxy.host.");
+                        }
+                        if setting_keys.iter().any(|existing| existing == name) {
+                            return Err("The file has that setting already. Edit it instead.");
                         }
                         let value = match kamal_setting(name) {
                             Some(Field {
@@ -2447,37 +2884,56 @@ impl YamlFileEditor {
                             _ => values.text("value").to_string(),
                         };
                         if value.is_empty() {
-                            return Err("Give it a value.");
+                            return Err("Enter the value.");
                         }
                         return Ok(DialogCommand::Insert(format!("{name}\n\nvalue={value}\n")));
                     }
-                    Rows::TopLevel if kind.file_name == RUBOCOP.file_name => {
+                    Rows::TopLevel if kind.is_rubocop() => {
+                        if name.is_empty() {
+                            return Err("Enter the cop.");
+                        }
                         if !is_cop_name(name) {
                             return Err(
-                                "Name the cop as Department/Name, such as Style/StringLiterals.",
+                                "Cop takes its department and name, such as Style/StringLiterals.",
                             );
                         }
                         if top_level.iter().any(|existing| existing == name) {
-                            return Err("That cop is configured already.");
+                            return Err("The file has that cop already. Edit it instead.");
                         }
                     }
                     Rows::TopLevel => {
+                        if name.is_empty() {
+                            return Err("Enter the name.");
+                        }
                         if !is_key_name(name) {
-                            return Err("Name it with letters, digits and underscores.");
+                            return Err(
+                                "Name takes letters, digits and underscores, such as staging.",
+                            );
                         }
                         if top_level.iter().any(|existing| existing == name) {
-                            return Err("There is one with that name already.");
+                            return Err("The file has that name already. Edit it instead.");
                         }
                     }
                     Rows::Nested => {
+                        if place.is_empty() {
+                            return Err("Enter the environment.");
+                        }
+                        if name.is_empty() {
+                            return Err("Enter the name.");
+                        }
                         if !is_key_name(name) || !is_key_name(place) {
-                            return Err("Name it with letters, digits and underscores.");
+                            return Err(
+                                "Name takes letters, digits and underscores, such as periodic_cleanup.",
+                            );
                         }
                     }
                     Rows::ListItems(_) => {
+                        if place.is_empty() {
+                            return Err("Enter the environment.");
+                        }
                         if !is_key_name(place) {
                             return Err(
-                                "Name the environment with letters, digits and underscores.",
+                                "Environment takes letters, digits and underscores, such as staging.",
                             );
                         }
                     }
@@ -2500,7 +2956,7 @@ impl YamlFileEditor {
                     built.push_str(&format!("{}={value}\n", field.key));
                 }
                 if !any && !matches!(kind.rows, Rows::TopLevel) {
-                    return Err("Give it at least one setting.");
+                    return Err("Enter at least one setting.");
                 }
                 Ok(DialogCommand::Insert(built))
             }),
@@ -2566,6 +3022,24 @@ impl YamlFileEditor {
                 );
                 return;
             }
+            RowId::MergedItem { entry, source, .. } => {
+                let name = |index: &usize| {
+                    entries
+                        .get(*index)
+                        .map_or(String::new(), |entry| entry.key.clone())
+                };
+                self.show_error(
+                    format!(
+                        "{} takes this {} from {}. Delete it there, or give {} its own in the code.",
+                        name(entry),
+                        row.name.to_lowercase(),
+                        name(source),
+                        name(entry),
+                    ),
+                    cx,
+                );
+                return;
+            }
         };
         self.selected = None;
         self.buffer
@@ -2577,8 +3051,18 @@ impl YamlFileEditor {
         let text = self.buffer.read(cx).text();
         let offset = match self.selected.as_ref()? {
             RowId::Entry(path) => entry_at(entries, path)?.start,
-            RowId::Item { entry, list, item } => {
-                let list = child(entries.get(*entry)?, list)?;
+            RowId::Item {
+                entry: list_entry,
+                list,
+                item,
+            }
+            | RowId::MergedItem {
+                source: list_entry,
+                list,
+                item,
+                ..
+            } => {
+                let list = child(entries.get(*list_entry)?, list)?;
                 let item = list_items(&text, list).get(*item)?.clone();
                 item.keys.first().map_or(item.lines.start, |key| key.start)
             }
@@ -2600,6 +3084,7 @@ impl YamlFileEditor {
         cx: &mut Context<Self>,
     ) {
         let inherited = matches!(id, RowId::Inherited(_));
+        let merged = matches!(id, RowId::MergedItem { .. });
         self.select(Some(id), cx);
         let focus_handle = self.focus_handle.clone();
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
@@ -2611,7 +3096,7 @@ impl YamlFileEditor {
                 .separator()
                 .action_disabled_when(inherited, "Show in Code", ShowRowInCode.boxed_clone())
                 .separator()
-                .action_disabled_when(inherited, "Delete", DeleteRow.boxed_clone())
+                .action_disabled_when(inherited || merged, "Delete", DeleteRow.boxed_clone())
         });
         window.focus(&menu.focus_handle(cx), cx);
         let subscription =
@@ -2745,8 +3230,17 @@ impl YamlFileEditor {
             cells.push(cell(key, cx));
         }
         let id = row.id.clone();
+        let description = match (&row.id, &self.entries) {
+            (RowId::Entry(path), Some(entries)) if matches!(self.kind.rows, Rows::Settings) => {
+                kamal_setting(&setting_key(entries, path)).map(|field| field.description)
+            }
+            _ => None,
+        };
         Self::cells(cells)
             .id(SharedString::from(format!("yaml-row-{:?}", row.id)))
+            .when_some(description, |element, description| {
+                element.tooltip(Tooltip::text(description))
+            })
             .flex_none()
             .py_0p5()
             .when(selected, |element| element.bg(colors.element_selected))
@@ -2895,9 +3389,13 @@ impl Render for YamlFileEditor {
                 )
                 .into(),
             ),
-            Some(_) if self.rows.is_empty() => {
-                Some(format!("Nothing here yet. Use {} to add one.", self.kind.add_label).into())
-            }
+            Some(_) if self.rows.is_empty() => Some(
+                format!(
+                    "No {} yet. Use {} to add one.",
+                    self.kind.plural, self.kind.add_label
+                )
+                .into(),
+            ),
             Some(_) => None,
         };
         let rows = self.render_rows(cx);
@@ -2918,6 +3416,12 @@ impl Render for YamlFileEditor {
             )
             .on_action(cx.listener(|this, _: &EditRow, window, cx| this.edit_selected(window, cx)))
             .on_action(cx.listener(|this, _: &DeleteRow, _, cx| this.delete_selected(cx)))
+            .on_action(cx.listener(|this, _: &editor::actions::Undo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.undo(cx));
+            }))
+            .on_action(cx.listener(|this, _: &editor::actions::Redo, _, cx| {
+                this.buffer.update(cx, |buffer, cx| buffer.redo(cx));
+            }))
             .on_action(
                 cx.listener(|this, _: &ShowRowInCode, window, cx| this.show_in_code(window, cx)),
             )
@@ -3101,8 +3605,22 @@ volumes:
             summary,
             vec![
                 ("Worker", Some("*"), None),
-                ("Dispatcher", None, Some("500"))
+                ("Dispatcher", None, Some("500")),
+                // production's, which it takes from default.
+                ("Worker", Some("*"), None),
+                ("Dispatcher", None, Some("500")),
             ]
+        );
+        assert!(!rows[0].values[0].1.inherited);
+        assert!(rows[2].values[0].1.inherited);
+        assert_eq!(
+            rows[2].id,
+            RowId::MergedItem {
+                entry: 1,
+                source: 0,
+                list: "workers".to_string(),
+                item: 0,
+            }
         );
         let worker = rows[0].id.clone();
         let changes = [
@@ -3122,7 +3640,7 @@ volumes:
             "      polling_interval: 1\n    - queues: mailers\n      threads: 1\n\nproduction:"
         ));
         let rows = rows_of(&QUEUE, &edited);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 6);
         assert_eq!(value(&rows[1], "queues"), Some("mailers"));
     }
 
@@ -3309,5 +3827,67 @@ volumes:
     fn test_minimal_edit() {
         assert_eq!(minimal_edit("abc", "abc"), None);
         assert_eq!(minimal_edit("a1c", "a22c"), Some((1..2, "22".to_string())));
+    }
+
+    #[test]
+    fn test_list_items_and_job_classes() {
+        assert_eq!(
+            list_items_of("db/schema.rb, bin/*  vendor/**/*"),
+            vec!["db/schema.rb", "bin/*", "vendor/**/*"]
+        );
+        assert_eq!(
+            list_items_of("<%= ENV[\"A B\"] %>, c"),
+            vec!["<%= ENV[\"A B\"] %>", "c"]
+        );
+        assert_eq!(job_class("cleanup"), "CleanupJob");
+        assert_eq!(job_class("admin/purge_users"), "Admin::PurgeUsersJob");
+        assert_eq!(job_class("CleanupJob"), "CleanupJob");
+    }
+
+    #[test]
+    fn test_cop_defaults() {
+        let cops = parse_cop_defaults(
+            "AllCops:\n  NewCops: pending\n\nStyle/StringLiterals:\n  Enabled: true\n  EnforcedStyle: single_quotes\n  SupportedStyles:\n    - single_quotes\n    - double_quotes\n\nLayout/LineLength:\n  Max: 120\n",
+        );
+        assert_eq!(cops.len(), 2);
+        assert_eq!(cops[0].name, "Style/StringLiterals");
+        assert_eq!(cops[0].styles, &["single_quotes", "double_quotes"]);
+        assert!(cops[0].has_style && !cops[0].has_max);
+        assert!(cops[1].has_max && !cops[1].has_style);
+    }
+
+    #[test]
+    fn test_all_cops_fields() {
+        assert_eq!(RUBOCOP.fields_of(ALL_COPS)[0].key, "TargetRubyVersion");
+        assert_eq!(RUBOCOP.fields_of("Style/StringLiterals")[0].key, "Enabled");
+        assert!(matches!(
+            RUBOCOP.field("NewCops").map(|field| field.kind),
+            Some(FieldKind::Choice(_))
+        ));
+        let rows = rows_of(&RUBOCOP, "AllCops:\n  TargetRubyVersion: 3.3\n");
+        assert_eq!(value(&rows[0], "TargetRubyVersion"), Some("3.3"));
+    }
+
+    #[test]
+    fn test_overriding_an_inherited_nested_value_keeps_the_others() {
+        // What the dialog builds when production's max_size changes: the
+        // namespace it took from default is written along with it.
+        let rows = rows_of(&CACHE, CACHE_YML);
+        let production = rows
+            .iter()
+            .find(|row| row.name == "production")
+            .expect("production shows");
+        let changes = [
+            ("store_options.max_size".to_string(), "1".to_string()),
+            (
+                "store_options.namespace".to_string(),
+                "<%= Rails.env %>".to_string(),
+            ),
+        ];
+        let edited =
+            apply_changes(&CACHE, CACHE_YML, &production.id, &changes).expect("it applies");
+        assert!(edited.contains(
+            "production:\n  database: cache\n  <<: *default\n  store_options:\n    max_size: 1\n    namespace: <%= Rails.env %>\n"
+        ));
     }
 }
