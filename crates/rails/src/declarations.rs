@@ -28,6 +28,8 @@ pub(crate) enum Place {
     Plain,
     Routes,
     Stimulus,
+    /// `config/importmap.rb`, which pins the app's JavaScript.
+    Importmap,
     /// A file in `config/` other than the routes, which holds settings rather
     /// than declarations.
     Config,
@@ -68,6 +70,9 @@ pub(crate) fn place_of(path: &str) -> Option<Place> {
     let path = path_in_app(path);
     if path == "config/routes.rb" {
         return Some(Place::Routes);
+    }
+    if path == "config/importmap.rb" {
+        return Some(Place::Importmap);
     }
     FOLDERS
         .iter()
@@ -132,7 +137,7 @@ const FRAMEWORKS: &[(&str, &[Place])] = &[
     ("Action Text ", &[Place::Model]),
     ("Turbo ", &[Place::Model]),
     ("Action Controller ", &[Place::Controller]),
-    ("Importmap ", &[Place::Controller]),
+    ("Importmap ", &[Place::Importmap]),
     ("Action Mailer ", &[Place::Mailer]),
     ("Active Job ", &[Place::Job]),
     ("Solid Queue ", &[Place::Job]),
@@ -162,6 +167,7 @@ pub(crate) fn places(label: &str) -> &'static [Place] {
     match label {
         "Active Support Rescue From" => RESCUABLE,
         "Active Support Current Attributes" => &[Place::Plain],
+        "Importmap Stale When Importmap Changes" => &[Place::Controller],
         "Action Controller Layout" | "Action Controller Helper" => {
             &[Place::Controller, Place::Mailer]
         }
@@ -262,6 +268,8 @@ pub(crate) fn methods(label: &str) -> &'static str {
         "Action Controller Permissions Policy" => "permissions_policy",
         "Action Controller ETag" => "etag",
         "Importmap Stale When Importmap Changes" => "stale_when_importmap_changes",
+        "Importmap Pin" => "pin",
+        "Importmap Pin All From" => "pin_all_from",
         "Action Mailer Default" => "default",
         "Action Mailer Callbacks" => {
             "before_action · after_action · around_action · before_deliver · after_deliver · \
@@ -1892,7 +1900,7 @@ fn form_builder_code(values: &OptionValues) -> Code {
     Ok(format!("default_form_builder {builder}"))
 }
 
-const CONTENT_SECURITY_DIRECTIVES: &[&str] = &[
+pub(crate) const CONTENT_SECURITY_DIRECTIVES: &[&str] = &[
     "default_src",
     "script_src",
     "style_src",
@@ -1909,7 +1917,7 @@ const CONTENT_SECURITY_DIRECTIVES: &[&str] = &[
     "manifest_src",
 ];
 
-const CONTENT_SECURITY_SOURCES: &[&str] = &[
+pub(crate) const CONTENT_SECURITY_SOURCES: &[&str] = &[
     "self",
     "https",
     "data",
@@ -2034,6 +2042,84 @@ fn etag_code(values: &OptionValues) -> Code {
 
 fn stale_when_importmap_changes_code(_: &OptionValues) -> Code {
     Ok("stale_when_importmap_changes".to_string())
+}
+
+pub(crate) fn pin_fields() -> Vec<OptionField> {
+    vec![
+        OptionField::text(
+            "name",
+            "Name",
+            "The name the module is imported by.",
+            "local-time",
+        ),
+        OptionField::text(
+            "to",
+            "To",
+            "Its file in app/javascript or vendor/javascript, or its URL. The name with .js when empty.",
+            "local-time.js",
+        ),
+        OptionField::switch(
+            "preload",
+            "Preload",
+            "Whether pages fetch it up front. Rails does unless told not to.",
+            true,
+        ),
+    ]
+}
+
+pub(crate) fn pin_code(values: &OptionValues) -> Code {
+    let name = values.text("name");
+    if name.is_empty() {
+        return Err("Type the module's name.");
+    }
+    let mut code = format!("pin {}", ruby_string(name));
+    let to = values.text("to");
+    if !to.is_empty() {
+        code.push_str(&format!(", to: {}", ruby_string(to)));
+    }
+    if !values.switch("preload") {
+        code.push_str(", preload: false");
+    }
+    Ok(code)
+}
+
+pub(crate) fn pin_all_from_fields() -> Vec<OptionField> {
+    vec![
+        OptionField::text(
+            "folder",
+            "Folder",
+            "The folder whose modules it pins.",
+            "app/javascript/controllers",
+        ),
+        OptionField::text(
+            "under",
+            "Under",
+            "The name the modules are imported under, such as controllers/hello_controller.",
+            "controllers",
+        ),
+        OptionField::switch(
+            "preload",
+            "Preload",
+            "Whether pages fetch them up front. Rails does unless told not to.",
+            true,
+        ),
+    ]
+}
+
+pub(crate) fn pin_all_from_code(values: &OptionValues) -> Code {
+    let folder = values.text("folder");
+    if folder.is_empty() {
+        return Err("Type the folder.");
+    }
+    let mut code = format!("pin_all_from {}", ruby_string(folder));
+    let under = values.text("under");
+    if !under.is_empty() {
+        code.push_str(&format!(", under: {}", ruby_string(under)));
+    }
+    if !values.switch("preload") {
+        code.push_str(", preload: false");
+    }
+    Ok(code)
 }
 
 // Action Mailer
@@ -3692,6 +3778,22 @@ pub(crate) static DECLARATIONS: &[Declaration] = &[
         build: stale_when_importmap_changes_code,
     },
     Declaration {
+        label: "Importmap Pin",
+        title: "Insert Pin",
+        description: "Pins a JavaScript module, which the app's JavaScript can then import by name.",
+        documentation: "https://github.com/rails/importmap-rails",
+        fields: pin_fields,
+        build: pin_code,
+    },
+    Declaration {
+        label: "Importmap Pin All From",
+        title: "Insert Pin All From",
+        description: "Pins every module in a folder, such as the Stimulus controllers.",
+        documentation: "https://github.com/rails/importmap-rails",
+        fields: pin_all_from_fields,
+        build: pin_all_from_code,
+    },
+    Declaration {
         label: "Action Mailer Default",
         title: "Insert Mailer Default",
         description: "Adds default headers for a mailer's emails.",
@@ -4017,7 +4119,12 @@ mod tests {
         );
         assert_eq!(place_of("config/routes.rb"), Some(Place::Routes));
         assert_eq!(place_of("config/routes/admin.rb"), Some(Place::Routes));
-        assert_eq!(place_of("config/importmap.rb"), Some(Place::Config));
+        assert_eq!(place_of("config/importmap.rb"), Some(Place::Importmap));
+        assert_eq!(places("Importmap Pin"), &[Place::Importmap]);
+        assert_eq!(
+            places("Importmap Stale When Importmap Changes"),
+            &[Place::Controller]
+        );
         assert_eq!(place_of("config/puma.rb"), Some(Place::Config));
         assert_eq!(
             place_of("config/initializers/inflections.rb"),

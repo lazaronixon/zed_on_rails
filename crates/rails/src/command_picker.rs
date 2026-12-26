@@ -2502,8 +2502,29 @@ fn project_output(
     require_success: bool,
     cx: &mut App,
 ) -> Task<Result<String>> {
-    let environment = workspace
-        .project()
+    project_command_output(
+        workspace.project(),
+        program,
+        display_name,
+        project_root,
+        arguments,
+        require_success,
+        cx,
+    )
+}
+
+/// The output of `program` with `arguments`, run in `project_root` with the
+/// environment the project's shell would give it, such as mise's Ruby.
+pub(crate) fn project_command_output(
+    project: &Entity<Project>,
+    program: PathBuf,
+    display_name: &'static str,
+    project_root: PathBuf,
+    arguments: Vec<String>,
+    require_success: bool,
+    cx: &mut App,
+) -> Task<Result<String>> {
+    let environment = project
         .read(cx)
         .environment()
         .clone()

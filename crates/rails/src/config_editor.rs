@@ -762,7 +762,7 @@ fn parse_statement(
 }
 
 /// `code` without a `# comment` after it, minding strings.
-fn strip_comment(code: &str) -> &str {
+pub(crate) fn strip_comment(code: &str) -> &str {
     let mut quote = None;
     let mut escaped = false;
     let mut previous = ' ';
@@ -784,7 +784,7 @@ fn strip_comment(code: &str) -> &str {
 }
 
 /// How many more brackets and blocks `code` opens than it closes.
-fn open_brackets(code: &str) -> isize {
+pub(crate) fn open_brackets(code: &str) -> isize {
     let mut open = 0;
     let mut quote = None;
     let mut escaped = false;
@@ -823,7 +823,7 @@ fn open_brackets(code: &str) -> isize {
 }
 
 /// Whether the statement goes on on the next line after `code`.
-fn continues_line(code: &str) -> bool {
+pub(crate) fn continues_line(code: &str) -> bool {
     let code = code.trim_end();
     code.ends_with(',') || code.ends_with('\\')
 }
