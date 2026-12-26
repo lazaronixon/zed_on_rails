@@ -61,7 +61,7 @@ const CONNECTION_WIDTH: Pixels = px(150.);
 const ADAPTER_WIDTH: Pixels = px(110.);
 const HOST_WIDTH: Pixels = px(170.);
 const USERNAME_WIDTH: Pixels = px(140.);
-const MAX_CONNECTIONS_WIDTH: Pixels = px(130.);
+const MAX_CONNECTIONS_WIDTH: Pixels = px(320.);
 
 /// A setting the connection dialog has a field for.
 struct SettingField {
