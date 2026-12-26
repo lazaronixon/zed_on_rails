@@ -59,6 +59,13 @@ enum FieldKind {
         description: &'static str,
         placeholder: &'static str,
     },
+    /// Text of several lines; Enter starts a new line.
+    TextArea {
+        key: &'static str,
+        title: &'static str,
+        description: &'static str,
+        placeholder: &'static str,
+    },
     Switch {
         key: &'static str,
         title: &'static str,
@@ -197,6 +204,20 @@ impl OptionField {
         })
     }
 
+    pub(crate) fn text_area(
+        key: &'static str,
+        title: &'static str,
+        description: &'static str,
+        placeholder: &'static str,
+    ) -> Self {
+        Self::new(FieldKind::TextArea {
+            key,
+            title,
+            description,
+            placeholder,
+        })
+    }
+
     pub(crate) fn switch(
         key: &'static str,
         title: &'static str,
@@ -246,6 +267,7 @@ impl OptionField {
     fn key(&self) -> &'static str {
         match &self.kind {
             FieldKind::Text { key, .. }
+            | FieldKind::TextArea { key, .. }
             | FieldKind::Switch { key, .. }
             | FieldKind::Choice { key, .. }
             | FieldKind::Picks { key, .. }
@@ -418,6 +440,7 @@ pub(crate) struct OptionsDialog {
     content: ScrollingContent,
     spec: OptionsSpec,
     inputs: Vec<Option<Entity<InputField>>>,
+    text_areas: Vec<Option<Entity<Editor>>>,
     switches: Vec<bool>,
     selections: Vec<usize>,
     lists: Vec<ListState>,
@@ -458,6 +481,24 @@ impl OptionsDialog {
                     Some(cx.new(|cx| InputField::new(window, cx, number).tab_index(0)))
                 }
                 _ => None,
+            })
+            .collect::<Vec<_>>();
+        let text_areas = spec
+            .fields
+            .iter()
+            .map(|field| {
+                let FieldKind::TextArea { placeholder, .. } = &field.kind else {
+                    return None;
+                };
+                Some(cx.new(|cx| {
+                    let mut editor = Editor::auto_height(3, 8, window, cx);
+                    editor.set_placeholder_text(placeholder, window, cx);
+                    editor.set_soft_wrap();
+                    if let Some(initial) = &field.initial {
+                        editor.set_text(initial.as_str(), window, cx);
+                    }
+                    editor
+                }))
             })
             .collect::<Vec<_>>();
         let switches = spec
@@ -518,10 +559,18 @@ impl OptionsDialog {
                 ListCell::Text(input) => Some(input),
                 ListCell::Choice(_) => None,
             });
-        let subscriptions = field_inputs
+        let mut subscriptions = field_inputs
             .chain(list_inputs)
             .map(|input| Self::watch_input(input, window, cx))
-            .collect();
+            .collect::<Vec<_>>();
+        // The preview and the Run button follow what's typed.
+        subscriptions.extend(text_areas.iter().flatten().map(|text_area| {
+            cx.subscribe(text_area, |_, _, event: &editor::EditorEvent, cx| {
+                if matches!(event, editor::EditorEvent::BufferEdited) {
+                    cx.notify();
+                }
+            })
+        }));
         Self {
             workspace,
             editor,
@@ -531,6 +580,7 @@ impl OptionsDialog {
             content: ScrollingContent::new(cx),
             spec,
             inputs,
+            text_areas,
             switches,
             selections,
             lists,
@@ -816,6 +866,13 @@ impl OptionsDialog {
                                 .map(|input| input.read(cx).text(cx))
                                 .unwrap_or_default(),
                         ),
+                        FieldKind::TextArea { .. } => OptionValue::Text(
+                            self.text_areas
+                                .get(index)
+                                .and_then(Option::as_ref)
+                                .map(|text_area| text_area.read(cx).text(cx))
+                                .unwrap_or_default(),
+                        ),
                         FieldKind::Switch { .. } => {
                             OptionValue::Switch(self.switches.get(index).copied().unwrap_or(false))
                         }
@@ -1058,6 +1115,16 @@ impl OptionsDialog {
                             ),
                             None => settings_layout::text_input(input).into_any_element(),
                         },
+                        None => div().into_any_element(),
+                    },
+                ),
+                FieldKind::TextArea {
+                    title, description, ..
+                } => settings_layout::row(
+                    *title,
+                    Some((*description).into()),
+                    match self.text_areas.get(index).and_then(Option::as_ref) {
+                        Some(text_area) => settings_layout::text_area(text_area, window, cx),
                         None => div().into_any_element(),
                     },
                 ),

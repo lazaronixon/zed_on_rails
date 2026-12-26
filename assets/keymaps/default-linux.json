@@ -1747,4 +1747,10 @@
       "delete": "gemfile_editor::DeleteGem",
     },
   },
+  {
+    "context": "RailsOptionsDialog > Editor && mode == auto_height",
+    "bindings": {
+      "enter": "editor::Newline",
+    },
+  },
 ]
