@@ -1,7 +1,7 @@
 //! A visual editor of a Gemfile: its gems, by the group they are in, with the
-//! version each requires, the one Gemfile.lock installed, its options and the
-//! comment that describes it. Gems are added, edited, moved between groups
-//! and deleted in dialogs that change only their own lines.
+//! version each requires, the one Gemfile.lock installed and the comment that
+//! describes it. Gems are added, edited with their options, moved between
+//! groups and deleted in dialogs that change only their own lines.
 //!
 //! The Gemfile is read line by line rather than through Ruby LSP, as Bundler
 //! itself edits it, because the Gemfile is what gets fixed when the gems,
@@ -11,13 +11,14 @@ use std::{collections::HashMap, ops::Range, path::PathBuf, rc::Rc};
 
 use anyhow::Result;
 use gpui::{
-    Action as _, Anchor, App, ClickEvent, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, Font, FontWeight, KeyContext, MouseButton, MouseDownEvent, Pixels, Render,
-    ScrollHandle, Subscription, Task, WeakEntity, Window, actions, anchored, deferred,
+    Action as _, Anchor, App, ClickEvent, Context, DismissEvent, DragMoveEvent, Entity, EntityId,
+    EventEmitter, FocusHandle, Focusable, Font, FontWeight, KeyContext, MouseButton,
+    MouseDownEvent, Pixels, Render, ScrollHandle, Subscription, Task, WeakEntity, Window, actions,
+    anchored, deferred,
 };
 use language::{Buffer, BufferEvent, HighlightedText, Point};
 use project::Project;
-use ui::{ContextMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, Tooltip, WithScrollbar as _, prelude::*};
 use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
 use visual_editor::VisualEditorProvider;
@@ -77,6 +78,11 @@ const REFERENCE_KEYS: &[(&str, &str)] = &[("Branch", "branch"), ("Tag", "tag"), 
 /// The platforms Bundler names that a Rails app usually limits gems to.
 const PLATFORMS: &[&str] = &["mri", "ruby", "jruby", "truffleruby", "windows"];
 const INDENT: &str = "  ";
+/// Gem, Version, Installed and Description.
+const COLUMN_COUNT: usize = 4;
+/// The widths of Gem, Version and Installed; Description takes the rest of
+/// the row.
+const COLUMN_WIDTHS: [Pixels; COLUMN_COUNT - 1] = [px(200.), px(120.), px(120.)];
 
 // The file
 
@@ -866,7 +872,53 @@ fn move_edits(
     if removed.contains(&insert_at.start) || insert_at.start == removed.end {
         return vec![(removed, inserted)];
     }
-    vec![(removed, String::new()), (insert_at, inserted)]
+    in_file_order(vec![(removed, String::new()), (insert_at, inserted)])
+}
+
+/// The edits that move `gem`, with its comment, right above `target`, or
+/// right below it when `below`, in `target`'s section.
+fn drop_edits(
+    text: &str,
+    gem: &GemEntry,
+    target: &GemEntry,
+    below: bool,
+) -> Vec<(Range<usize>, String)> {
+    if gem.lines == target.lines {
+        return Vec::new();
+    }
+    let removed = deletion_range(text, gem);
+    let target_line_start = text
+        .get(..target.statement.start)
+        .and_then(|before| before.rfind('\n'))
+        .map_or(0, |index| index + 1);
+    let indent = text
+        .get(target_line_start..target.statement.start)
+        .unwrap_or_default();
+    let mut code = text
+        .get(gem.lines.clone())
+        .unwrap_or_default()
+        .lines()
+        .map(|line| format!("{indent}{}\n", line.trim()))
+        .collect::<String>();
+    let insert_at = if below {
+        target.lines.end
+    } else {
+        target.lines.start
+    };
+    if below && !text[..insert_at].ends_with('\n') {
+        code = format!("\n{}", code.trim_end_matches('\n'));
+    }
+    if removed.contains(&insert_at) || insert_at == removed.end {
+        return vec![(removed, code)];
+    }
+    in_file_order(vec![(removed, String::new()), (insert_at..insert_at, code)])
+}
+
+/// `edits` sorted by where they start, as a buffer takes them: given out of
+/// order, it merges an edit into the one before it in the list.
+fn in_file_order(mut edits: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
+    edits.sort_by_key(|(range, _)| range.start);
+    edits
 }
 
 /// The indentation of the lines of the section `label`.
@@ -992,6 +1044,9 @@ pub(crate) struct GemfileEditor {
     selected: Option<usize>,
     /// The gem just added, to select once it's read.
     added: Option<String>,
+    /// While a gem is dragged over another: that gem, and whether the
+    /// dragged one would go below it rather than above.
+    drop_target: Option<(usize, bool)>,
     search: Entity<InputField>,
     context_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
     load_lockfile: Task<()>,
@@ -1048,6 +1103,7 @@ impl GemfileEditor {
             locked: None,
             selected: None,
             added: None,
+            drop_target: None,
             search,
             context_menu: None,
             load_lockfile: Task::ready(()),
@@ -1248,10 +1304,9 @@ impl GemfileEditor {
                 )))
             }),
         };
-        let statement = gem.statement;
-        let insert = self.edit_handler(cx, move |_, _, code| {
-            let name = parse_gemfile(code).gems.first()?.name.clone();
-            Some((vec![(statement.clone(), code.to_string())], name))
+        let insert = self.edit_handler(cx, move |_, _, built| {
+            let name = parse_gemfile(built).gems.into_iter().next()?.name;
+            Some((vec![(gem.statement.clone(), built.to_string())], name))
         });
         self.open_dialog(spec, insert, window, cx);
     }
@@ -1328,6 +1383,63 @@ impl GemfileEditor {
         let text = self.buffer.read(cx).text();
         let edits = move_edits(&text, &self.gemfile, &gem, label);
         self.added = Some(gem.name);
+        self.buffer
+            .update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+    }
+
+    fn set_drop_target(&mut self, target: Option<(usize, bool)>, cx: &mut Context<Self>) {
+        if self.drop_target != target {
+            self.drop_target = target;
+            cx.notify();
+        }
+    }
+
+    /// Where a gem dragged from `from` over `to` would go: `None` where it
+    /// already is, or else `to` and whether it goes below it.
+    fn drop_position(&self, from: usize, to: usize, below: bool) -> Option<(usize, bool)> {
+        let gem = self.gemfile.gems.get(from)?;
+        let target = self.gemfile.gems.get(to)?;
+        let stays = from == to
+            || (gem.block == target.block
+                && if below {
+                    neighbor(&self.gemfile, from, -1) == Some(to)
+                } else {
+                    neighbor(&self.gemfile, from, 1) == Some(to)
+                });
+        (!stays).then_some((to, below))
+    }
+
+    fn drop_gem(&mut self, from: usize, to: usize, below: bool, cx: &mut Context<Self>) {
+        self.drop_target = None;
+        let (Some(gem), Some(target)) = (self.gemfile.gems.get(from), self.gemfile.gems.get(to))
+        else {
+            return;
+        };
+        if self.drop_position(from, to, below).is_none() {
+            cx.notify();
+            return;
+        }
+        let text = self.buffer.read(cx).text();
+        let edits = drop_edits(&text, gem, target, below);
+        if edits.is_empty() {
+            return;
+        }
+        self.added = Some(gem.name.clone());
+        self.buffer
+            .update(cx, |buffer, cx| buffer.edit(edits, None, cx));
+    }
+
+    fn drop_in_section(&mut self, from: usize, label: &str, cx: &mut Context<Self>) {
+        self.drop_target = None;
+        let Some(gem) = self.gemfile.gems.get(from) else {
+            return;
+        };
+        if self.gemfile.section_label(gem.block) == label {
+            return;
+        }
+        let text = self.buffer.read(cx).text();
+        let edits = move_edits(&text, &self.gemfile, gem, label);
+        self.added = Some(gem.name.clone());
         self.buffer
             .update(cx, |buffer, cx| buffer.edit(edits, None, cx));
     }
@@ -1461,51 +1573,18 @@ impl GemfileEditor {
             )
     }
 
-    fn columns(
-        name: AnyElement,
-        version: AnyElement,
-        installed: AnyElement,
-        options: AnyElement,
-        description: AnyElement,
-    ) -> Div {
+    /// A row of the columns: Gem, Version and Installed at fixed
+    /// widths, and Description as wide as what's left.
+    fn columns(cells: [AnyElement; COLUMN_COUNT]) -> Div {
         h_flex()
             .w_full()
-            .gap_3()
-            .child(
-                div()
-                    .w(px(190.))
-                    .flex_none()
-                    .overflow_x_hidden()
-                    .child(name),
-            )
-            .child(
-                div()
-                    .w(px(120.))
-                    .flex_none()
-                    .overflow_x_hidden()
-                    .child(version),
-            )
-            .child(
-                div()
-                    .w(px(100.))
-                    .flex_none()
-                    .overflow_x_hidden()
-                    .child(installed),
-            )
-            .child(
-                div()
-                    .w(px(200.))
-                    .flex_none()
-                    .overflow_x_hidden()
-                    .child(options),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_x_hidden()
-                    .child(description),
-            )
+            .children(cells.into_iter().enumerate().map(|(column, cell)| {
+                let wrapper = div().min_w_0().overflow_x_hidden().px_2().child(cell);
+                match COLUMN_WIDTHS.get(column) {
+                    Some(width) => wrapper.w(*width).flex_none(),
+                    None => wrapper.flex_1(),
+                }
+            }))
     }
 
     fn render_header(&self) -> AnyElement {
@@ -1515,24 +1594,32 @@ impl GemfileEditor {
                 .color(Color::Muted)
                 .into_any_element()
         };
-        Self::columns(
+        Self::columns([
             heading("Gem"),
             heading("Version"),
             heading("Installed"),
-            heading("Options"),
             heading("Description"),
-        )
-        .px_2()
+        ])
         .py_0p5()
         .into_any_element()
     }
 
-    fn render_section(&self, label: String) -> AnyElement {
+    fn render_section(&self, label: String, cx: &mut Context<Self>) -> AnyElement {
+        let section = label.clone();
         h_flex()
             .flex_none()
             .px_2()
             .pt_2()
             .pb_0p5()
+            .drag_over::<DraggedGem>(|style, _, _, cx| {
+                style.bg(cx.theme().colors().drop_target_background)
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedGem, _, cx| {
+                // Its index is one in the file of the tab it came from.
+                if dragged.editor == cx.entity_id() {
+                    this.drop_in_section(dragged.index, &section, cx);
+                }
+            }))
             .child(
                 Label::new(label)
                     .size(LabelSize::Small)
@@ -1543,7 +1630,7 @@ impl GemfileEditor {
     }
 
     fn render_gem(&self, index: usize, gem: &GemEntry, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors();
+        let colors = cx.theme().colors().clone();
         let selected = self.selected == Some(index);
         let cell = |text: String, color: Color, cx: &App| {
             Label::new(text)
@@ -1568,29 +1655,19 @@ impl GemfileEditor {
             (Some(_), None) => cell("not installed".to_string(), Color::Warning, cx),
             (None, None) => cell(String::new(), Color::Muted, cx),
         };
-        let options = gem
-            .options
-            .iter()
-            .map(|option| format!("{}: {}", option.key, option.value))
-            .collect::<Vec<_>>()
-            .join(", ");
         let description = Label::new(gem.description.clone().unwrap_or_default())
             .size(LabelSize::Small)
             .color(Color::Muted)
             .truncate()
             .into_any_element();
-        Self::columns(
+        Self::columns([
             cell(gem.name.clone(), Color::Accent, cx),
             version,
             installed,
-            cell(options, Color::Muted, cx),
             description,
-        )
+        ])
         .id(SharedString::from(format!("gem-{index}")))
-        // Its cells hide overflowing text, which would let the list shrink
-        // it and stop scrolling before the last gems.
         .flex_none()
-        .px_2()
         .py_0p5()
         .when(selected, |row| row.bg(colors.element_selected))
         .when(!selected, |row| {
@@ -1610,7 +1687,94 @@ impl GemfileEditor {
                 this.edit_selected(window, cx);
             }
         }))
+        .relative()
+        .on_drag(
+            DraggedGem {
+                editor: cx.entity_id(),
+                index,
+            },
+            {
+                let name = SharedString::from(gem.name.clone());
+                move |_, _, _, cx| cx.new(|_| GemDragPreview { name: name.clone() })
+            },
+        )
+        // Every row hears every move of the drag, so each sets the target
+        // only while the pointer is over it.
+        .on_drag_move(
+            cx.listener(move |this, event: &DragMoveEvent<DraggedGem>, _, cx| {
+                let dragged = event.drag(cx);
+                // Its index is one in the file of the tab it came from.
+                if dragged.editor != cx.entity_id() {
+                    return;
+                }
+                let from = dragged.index;
+                let position = event.event.position;
+                if event.bounds.contains(&position) {
+                    let below = position.y > event.bounds.center().y;
+                    let target = this.drop_position(from, index, below);
+                    this.set_drop_target(target, cx);
+                } else if this.drop_target.is_some_and(|(target, _)| target == index) {
+                    this.set_drop_target(None, cx);
+                }
+            }),
+        )
+        .on_drop(cx.listener(move |this, dragged: &DraggedGem, _, cx| {
+            if dragged.editor == cx.entity_id()
+                && let Some((target, below)) = this.drop_target
+                && target == index
+            {
+                this.drop_gem(dragged.index, target, below, cx);
+            } else {
+                this.set_drop_target(None, cx);
+            }
+        }))
+        .when_some(
+            self.drop_target
+                .filter(|(target, _)| *target == index)
+                .map(|(_, below)| below),
+            |row, below| {
+                row.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(colors.text_accent)
+                        .when(below, |line| line.bottom_0())
+                        .when(!below, |line| line.top_0()),
+                )
+            },
+        )
         .into_any_element()
+    }
+}
+
+/// A gem dragged in the list.
+#[derive(Clone)]
+struct DraggedGem {
+    editor: EntityId,
+    index: usize,
+}
+
+/// What shows under the pointer while dragging a gem.
+struct GemDragPreview {
+    name: SharedString,
+}
+
+impl Render for GemDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(cx.theme().colors().elevated_surface_background)
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                Label::new(self.name.clone())
+                    .size(LabelSize::Small)
+                    .buffer_font(cx),
+            )
     }
 }
 
@@ -1675,6 +1839,10 @@ impl Render for GemfileEditor {
         if !self.search.focus_handle(cx).contains_focused(window, cx) {
             key_context.add("not_editing");
         }
+        // A drag let go outside the list, or cancelled, drops nowhere.
+        if !cx.has_active_drag() {
+            self.drop_target = None;
+        }
         let shown = self.shown_gems(cx);
         let searching = !self.search.read(cx).is_empty(cx);
         let message: Option<SharedString> = if shown.is_empty() && searching {
@@ -1692,12 +1860,15 @@ impl Render for GemfileEditor {
             };
             if section != Some(gem.block) {
                 section = Some(gem.block);
-                rows.push(self.render_section(self.gemfile.section_label(gem.block)));
+                rows.push(self.render_section(self.gemfile.section_label(gem.block), cx));
             }
             rows.push(self.render_gem(index, &gem, cx));
         }
         v_flex()
             .size_full()
+            // The pane puts its toolbar above the item, so the item has to
+            // shrink to fit under it rather than keep its content's height.
+            .min_h_0()
             .key_context(key_context)
             .track_focus(&self.focus_handle)
             .bg(colors.editor_background)
@@ -1724,24 +1895,31 @@ impl Render for GemfileEditor {
                         .child(self.render_header()),
                 )
             })
+            // The scrollbar goes on a wrapper rather than on the list: on the
+            // list it would scroll with the rows and count toward their height.
             .child(
-                v_flex()
-                    .id("gems")
+                div()
                     .flex_1()
                     .min_h_0()
-                    .pb_2()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
-                    .children(rows)
-                    .when_some(message, |list, message| {
-                        list.child(
-                            div().p_2().child(
-                                Label::new(message)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                        )
-                    }),
+                    .child(
+                        v_flex()
+                            .id("gems")
+                            .size_full()
+                            .pb_2()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .children(rows)
+                            .when_some(message, |list, message| {
+                                list.child(
+                                    div().p_2().child(
+                                        Label::new(message)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    ),
+                                )
+                            }),
+                    )
+                    .vertical_scrollbar_for(&self.scroll_handle, window, cx),
             )
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
                 deferred(
@@ -1798,10 +1976,15 @@ group :test do
 end
 "#;
 
-    fn apply(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
-        edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    /// Applies `edits`, which must be in file order and apart, as a buffer
+    /// merges them otherwise.
+    fn apply(text: &str, edits: Vec<(Range<usize>, String)>) -> String {
+        assert!(
+            edits.windows(2).all(|pair| pair[0].0.end < pair[1].0.start),
+            "edits out of file order or touching: {edits:?}"
+        );
         let mut text = text.to_string();
-        for (range, new_text) in edits {
+        for (range, new_text) in edits.into_iter().rev() {
             text.replace_range(range, &new_text);
         }
         text
@@ -1996,6 +2179,56 @@ end
             ("github", OptionValue::Text("rails".to_string())),
         ]);
         assert!(gem_options(&settings, &values).is_err());
+    }
+
+    #[test]
+    fn test_drop_moves_a_gem_to_the_one_dropped_on() {
+        let gemfile = parse_gemfile(RAILS_GEMFILE);
+        let names = |text: &str| {
+            parse_gemfile(text)
+                .gems
+                .into_iter()
+                .map(|gem| gem.name)
+                .collect::<Vec<_>>()
+        };
+        // Dropped on the lower half of a gem below it: right under that gem.
+        let edited = apply(
+            RAILS_GEMFILE,
+            drop_edits(RAILS_GEMFILE, &gemfile.gems[0], &gemfile.gems[1], true),
+        );
+        assert_eq!(names(&edited)[..2], ["puma", "rails"]);
+        // Dropped on the upper half of a gem below it: right above that gem.
+        let edited = apply(
+            RAILS_GEMFILE,
+            drop_edits(RAILS_GEMFILE, &gemfile.gems[0], &gemfile.gems[3], false),
+        );
+        assert_eq!(
+            names(&edited)[..4],
+            ["puma", "tzinfo-data", "rails", "bootsnap"]
+        );
+        // Dropped on the lower half of a gem above it: right under that gem.
+        let edited = apply(
+            RAILS_GEMFILE,
+            drop_edits(RAILS_GEMFILE, &gemfile.gems[3], &gemfile.gems[0], true),
+        );
+        assert_eq!(
+            names(&edited)[..4],
+            ["rails", "bootsnap", "puma", "tzinfo-data"]
+        );
+        // Dropped in another group: indented as that group's gems, with its
+        // comment.
+        let edited = apply(
+            RAILS_GEMFILE,
+            drop_edits(RAILS_GEMFILE, &gemfile.gems[3], &gemfile.gems[4], false),
+        );
+        assert!(edited.contains(
+            "group :development, :test do\n  # Reduces boot times through caching; required in config/boot.rb\n  gem \"bootsnap\", require: false\n"
+        ));
+        assert_eq!(
+            parse_gemfile(&edited).gems[3].block,
+            parse_gemfile(&edited).gems[4].block
+        );
+        assert!(drop_edits(RAILS_GEMFILE, &gemfile.gems[2], &gemfile.gems[2], false).is_empty());
     }
 
     #[test]
