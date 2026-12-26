@@ -1832,6 +1832,15 @@
     },
   },
   {
+    "context": "RailsRubyVersionEditor",
+    "bindings": {
+      "enter": "ruby_version_editor::UseRubyVersion",
+      "ctrl-z": "editor::Undo",
+      "ctrl-shift-z": "editor::Redo",
+      "ctrl-y": "editor::Redo",
+    },
+  },
+  {
     "context": "RailsPumaEditor",
     "bindings": {
       "enter": "puma_editor::EditPumaSetting",

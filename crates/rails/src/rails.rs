@@ -34,6 +34,7 @@ mod rich_text_dialog;
 mod routes_dialog;
 mod routes_editor;
 mod ruby_calls_editor;
+mod ruby_version_editor;
 mod schema_editor;
 mod scope_dialog;
 mod secure_password_dialog;
@@ -278,6 +279,7 @@ pub fn init(cx: &mut App) {
     visual_editor::register(puma_editor::PumaVisualEditor, cx);
     visual_editor::register(ruby_calls_editor::RubyCallsVisualEditor, cx);
     visual_editor::register(dockerfile_editor::DockerfileVisualEditor, cx);
+    visual_editor::register(ruby_version_editor::RubyVersionVisualEditor, cx);
     visual_editor::register(schema_editor::SchemaVisualEditor, cx);
     visual_editor::register(fixtures_editor::FixturesVisualEditor, cx);
     // Insert Code is registered on each editor, and only while its file has
@@ -1815,7 +1817,7 @@ fn command_preview(program: &str, arguments: &[String]) -> String {
 
 /// Runs a Rails command in a new terminal tab, so its output stays visible,
 /// and resolves once the command has exited successfully.
-fn run_in_terminal(
+pub(crate) fn run_in_terminal(
     workspace: &WeakEntity<Workspace>,
     program: &str,
     arguments: &[String],

@@ -1922,6 +1922,15 @@
     },
   },
   {
+    "context": "RailsRubyVersionEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "ruby_version_editor::UseRubyVersion",
+      "cmd-z": "editor::Undo",
+      "cmd-shift-z": "editor::Redo",
+    },
+  },
+  {
     "context": "RailsPumaEditor",
     "use_key_equivalents": true,
     "bindings": {
