@@ -58,28 +58,41 @@ impl ParentElement for Modal {
 
 impl RenderOnce for Modal {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // A modal sizes to its content, so the wrapper has no fixed height for
+        // the container to fill: as flex items the two shrink to what the
+        // modal leaves them, which lets the container overflow and scroll.
+        let container = v_flex().w_full().flex_1().min_h_0().child(
+            v_flex()
+                .id(self.container_id.clone())
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .gap(DynamicSpacing::Base08.rems(cx))
+                .when_some(
+                    self.container_scroll_handler.as_ref(),
+                    |this, container_scroll_handle| {
+                        this.overflow_y_scroll()
+                            .track_scroll(container_scroll_handle)
+                    },
+                )
+                .children(self.children),
+        );
+        // The scrollbar goes on a wrapper rather than on the scrolled
+        // container: there it would scroll with the content and count toward
+        // its height.
+        let container = match self.container_scroll_handler.as_ref() {
+            Some(container_scroll_handle) => container
+                .vertical_scrollbar_for(container_scroll_handle, window, cx)
+                .into_any_element(),
+            None => container.into_any_element(),
+        };
         v_flex()
             .id(self.id.clone())
             .size_full()
             .flex_1()
             .overflow_hidden()
             .child(self.header)
-            .child(
-                v_flex()
-                    .id(self.container_id.clone())
-                    .w_full()
-                    .flex_1()
-                    .gap(DynamicSpacing::Base08.rems(cx))
-                    .when_some(
-                        self.container_scroll_handler,
-                        |this, container_scroll_handle| {
-                            this.overflow_y_scroll()
-                                .track_scroll(&container_scroll_handle)
-                                .vertical_scrollbar_for(&container_scroll_handle, window, cx)
-                        },
-                    )
-                    .children(self.children),
-            )
+            .child(container)
             .children(self.footer)
     }
 }
