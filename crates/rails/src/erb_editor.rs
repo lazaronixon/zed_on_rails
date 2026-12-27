@@ -3612,16 +3612,6 @@ fn matches_filter(property: &Property, filter: &str) -> bool {
             .contains(&filter.to_lowercase())
 }
 
-/// Whether the inspector opens the group `title` of `properties` until it's
-/// opened or closed by hand: the node's own properties, and any group with
-/// one set.
-fn group_open_by_default(title: &str, properties: &[Property]) -> bool {
-    matches!(title, "Properties" | "Arguments" | "Options")
-        || properties
-            .iter()
-            .any(|property| property.group == title && !property.value.is_empty())
-}
-
 /// Moves `offset` past `applied`, edits made one after the other, each as
 /// its range and the length of what replaced it.
 fn shift(offset: usize, applied: &[(Range<usize>, usize)]) -> usize {
@@ -3664,9 +3654,8 @@ pub(crate) struct ErbDesigner {
     /// a `data-*` attribute.
     data_name: Entity<InputField>,
     data_value: Entity<InputField>,
-    /// The inspector's groups opened (`true`) or closed by hand. They stay so
-    /// when a value set in them changes how they would start.
-    opened_groups: HashMap<&'static str, bool>,
+    /// The inspector's groups the user opened; they start collapsed.
+    opened_groups: HashSet<&'static str>,
     /// The palette's sections the user opened; they start collapsed.
     opened_sections: HashSet<Section>,
     palette_width: Pixels,
@@ -3791,7 +3780,7 @@ impl ErbDesigner {
             property_filter,
             data_name,
             data_value,
-            opened_groups: HashMap::default(),
+            opened_groups: HashSet::default(),
             opened_sections: HashSet::default(),
             palette_width: PALETTE_WIDTH,
             inspector_width: INSPECTOR_WIDTH,
@@ -6452,12 +6441,7 @@ impl ErbDesigner {
         }
         let mut sections = Vec::new();
         for (title, indices) in groups {
-            let open = filtering
-                || self
-                    .opened_groups
-                    .get(title)
-                    .copied()
-                    .unwrap_or_else(|| group_open_by_default(title, &inspector.properties));
+            let open = filtering || self.opened_groups.contains(title);
             let set_count = indices
                 .iter()
                 .filter(|index| {
@@ -6500,7 +6484,11 @@ impl ErbDesigner {
                 )
                 .when(!filtering, |header| {
                     header.on_click(cx.listener(move |this, _, _, cx| {
-                        this.opened_groups.insert(title, !open);
+                        if open {
+                            this.opened_groups.remove(title);
+                        } else {
+                            this.opened_groups.insert(title);
+                        }
                         cx.notify();
                     }))
                 });
@@ -7335,7 +7323,6 @@ mod tests {
             Some("2")
         );
         assert!(property(&description, "style").is_none());
-        assert!(!group_open_by_default("Style", &[]));
         assert_eq!(
             apply_one(
                 text,
