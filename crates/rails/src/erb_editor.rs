@@ -2248,6 +2248,19 @@ impl Render for DraggedPanelEdge {
         gpui::Empty
     }
 }
+/// The line between the Structure view and the Object Inspector being
+/// dragged to share their height out.
+struct DraggedStructureEdge;
+
+impl Render for DraggedStructureEdge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// The shortest the Structure view and the Object Inspector can be made.
+const MIN_STRUCTURE_HEIGHT: Pixels = px(80.);
+
 /// How wide the inspector's names column starts.
 const LABEL_WIDTH: Pixels = px(150.);
 const MIN_LABEL_WIDTH: Pixels = px(72.);
@@ -4065,6 +4078,9 @@ pub(crate) struct ErbDesigner {
     opened_sections: HashSet<Section>,
     palette_width: Pixels,
     inspector_width: Pixels,
+    /// The Structure view's height when its line with the Object Inspector
+    /// was dragged; until then it takes a share of the panel.
+    structure_height: Option<Pixels>,
     /// The width of the inspector's names column.
     label_width: Pixels,
     context_menu: Option<(Entity<ContextMenu>, gpui::Point<Pixels>, Subscription)>,
@@ -4235,6 +4251,7 @@ impl ErbDesigner {
             opened_sections: HashSet::default(),
             palette_width: PALETTE_WIDTH,
             inspector_width: INSPECTOR_WIDTH,
+            structure_height: None,
             label_width: LABEL_WIDTH,
             context_menu: None,
             page_styles: css::PageStyles::default(),
@@ -6247,10 +6264,27 @@ impl ErbDesigner {
             .child(self.resize_handle(SidePanel::Inspector, cx))
             .border_r_1()
             .border_color(colors.border_variant)
+            // The panel takes the drag of its line, so the drag's position
+            // comes with the panel's bounds.
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<DraggedStructureEdge>, _, cx| {
+                    let tallest =
+                        (event.bounds.size.height - MIN_STRUCTURE_HEIGHT).max(MIN_STRUCTURE_HEIGHT);
+                    this.structure_height = Some(
+                        (event.event.position.y - event.bounds.top())
+                            .clamp(MIN_STRUCTURE_HEIGHT, tallest),
+                    );
+                    cx.notify();
+                },
+            ))
             .child(
                 v_flex()
+                    .relative()
                     .flex_none()
-                    .h(relative(0.35))
+                    .map(|structure| match self.structure_height {
+                        Some(height) => structure.h(height),
+                        None => structure.h(relative(0.35)),
+                    })
                     .min_h_0()
                     .border_b_1()
                     .border_color(colors.border_variant)
@@ -6261,7 +6295,30 @@ impl ErbDesigner {
                         self.render_structure(cx),
                         window,
                         cx,
-                    )),
+                    ))
+                    .child(
+                        // Half of the strip lies over the inspector, so the
+                        // line is easy to grab.
+                        div()
+                            .id("erb-structure-resize")
+                            .absolute()
+                            .left_0()
+                            .w_full()
+                            .bottom(-RESIZE_HANDLE_WIDTH / 2.)
+                            .h(RESIZE_HANDLE_WIDTH)
+                            .cursor_row_resize()
+                            .on_drag(DraggedStructureEdge, |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.new(|_| DraggedStructureEdge)
+                            })
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                if event.click_count() == 2 {
+                                    this.structure_height = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .occlude(),
+                    ),
             )
             .child(
                 v_flex()
