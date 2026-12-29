@@ -46,7 +46,7 @@ use crate::{
     controller_action::{self, ActionLocation},
     css,
     locale_editor::humanize,
-    project_facts::{camelize, singularize},
+    project_facts::{self, camelize, pluralize, singularize},
     property_catalog::{self as catalog, Def, Kind},
     ruby_calls_editor::split_argument_ranges,
     schema_editor::unquote,
@@ -1585,17 +1585,6 @@ pub(crate) const COMPONENTS: &[Component] = &[
     component("dl", Section::Lists, IconName::ListTree, |_| {
         "<dl>\n  <dt>Term</dt>\n  <dd>Description</dd>\n</dl>".into()
     }),
-    component(
-        "table of records",
-        Section::Tables,
-        IconName::Table,
-        |context| {
-            let (singular, plural) = model_names(context);
-            format!(
-                "<table>\n  <thead>\n    <tr>\n      <th>Name</th>\n    </tr>\n  </thead>\n  <tbody>\n    <% @{plural}.each do |{singular}| %>\n      <tr>\n        <td><%= {singular}.name %></td>\n      </tr>\n    <% end %>\n  </tbody>\n</table>"
-            )
-        },
-    ),
     component("table", Section::Tables, IconName::Table, |_| {
         "<table>\n  <thead>\n    <tr>\n      <th>Heading</th>\n    </tr>\n  </thead>\n  <tbody>\n    <tr>\n      <td>Cell</td>\n    </tr>\n  </tbody>\n</table>".into()
     }),
@@ -2123,6 +2112,254 @@ pub(crate) fn argument_code(typed: &str, as_text: bool) -> String {
     }
 }
 
+// Smart tags
+
+/// What a node's smart tag can do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SmartTask {
+    /// Opens the controller action the node goes to.
+    GoToAction,
+    /// Opens the partial at this path under `app/views`, without its
+    /// extension, writing an empty one when it's missing.
+    OpenPartial(String),
+    Edit(ViewEdit),
+}
+
+/// The menu of a node's smart tag: its tasks, and for a form, a field to add
+/// for each column of its model it doesn't have yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SmartTag {
+    tasks: Vec<(SharedString, SmartTask)>,
+    fields: Vec<(SharedString, ViewEdit)>,
+}
+
+/// The columns a form doesn't offer a field for, as Rails' scaffold leaves
+/// them out.
+const COLUMNS_WITHOUT_FIELDS: &[&str] = &["id", "created_at", "updated_at"];
+
+/// The form builder's variable of a `form_with` or `form_for` block, and the
+/// variable of its model when it names one, as `@post` or `post`.
+fn form_parts(node: &Node) -> Option<(String, Option<String>)> {
+    let NodeKind::Block { .. } = node.kind else {
+        return None;
+    };
+    let call = node.helper()?;
+    let model = match call.name.as_str() {
+        "form_with" => call.keyword("model").map(|argument| argument.value.clone()),
+        "form_for" => call.positional_code(0).map(str::to_string),
+        _ => return None,
+    };
+    let model = model.filter(|model| {
+        let name = model.trim_start_matches('@');
+        identifier_end(name, 0) == Some(name.len())
+    });
+    Some((call.block_variable?, model))
+}
+
+/// The partial a `render` call shows, as its path under `app/views` without
+/// its extension, such as `posts/_form`, for a call in the view at
+/// `view_path`.
+fn partial_path(call: &HelperCall, view_path: &str) -> Option<String> {
+    if call.name != "render" || call.receiver.is_some() {
+        return None;
+    }
+    let (_, in_views) = view_path.split_once("app/views/")?;
+    let (folder, _) = in_views.rsplit_once('/')?;
+    let named = call.string(0).or_else(|| {
+        call.keyword("partial")
+            .and_then(|argument| unquote(&argument.value))
+    });
+    if let Some(name) = named {
+        return Some(match name.rsplit_once('/') {
+            Some((directory, file)) => format!("{directory}/_{file}"),
+            None => format!("{folder}/_{name}"),
+        });
+    }
+    // `render @posts` shows `posts/_post` for each.
+    let object = call.positional_code(0)?.trim_start_matches('@');
+    if identifier_end(object, 0) != Some(object.len()) {
+        return None;
+    }
+    let singular = singularize(object);
+    Some(format!("{}/_{singular}", pluralize(&singular)))
+}
+
+fn partial_file(app_root: &std::path::Path, partial: &str) -> PathBuf {
+    app_root
+        .join("app/views")
+        .join(format!("{partial}.html.erb"))
+}
+
+/// The form builder's method for a column of the type `kind`, as Rails'
+/// scaffold picks it.
+fn field_method(kind: &str) -> &'static str {
+    match kind {
+        "text" => "text_area",
+        "integer" | "bigint" | "float" | "decimal" => "number_field",
+        "boolean" => "check_box",
+        "date" => "date_field",
+        "datetime" | "timestamp" => "datetime_field",
+        "time" => "time_field",
+        _ => "text_field",
+    }
+}
+
+/// Whether `source` names the attribute `name` as a symbol, as
+/// `form.text_field :name` does.
+fn names_attribute(source: &str, name: &str) -> bool {
+    let symbol = format!(":{name}");
+    source.match_indices(&symbol).any(|(index, _)| {
+        source
+            .get(index + symbol.len()..)
+            .and_then(|rest| rest.chars().next())
+            .is_none_or(|next| !(next.is_ascii_alphanumeric() || next == '_'))
+    })
+}
+
+/// The part of the form `form` that holds its submit button, which new
+/// fields go before.
+fn submit_child<'a>(text: &str, form: &'a Node, builder: &str) -> Option<&'a Node> {
+    let submit = format!("{builder}.submit");
+    form.children.iter().find(|child| {
+        child.stands_alone()
+            && text
+                .get(child.range.clone())
+                .is_some_and(|source| source.contains(&submit))
+    })
+}
+
+/// The errors block of Rails' scaffold, for the model variable `model`.
+fn error_messages(model: &str) -> String {
+    let words = model.trim_start_matches('@').replace('_', " ");
+    format!(
+        "<% if {model}.errors.any? %>\n  <div style=\"color: red\">\n    <h2><%= pluralize({model}.errors.count, \"error\") %> prohibited this {words} from being saved:</h2>\n\n    <ul>\n      <% {model}.errors.each do |error| %>\n        <li><%= error.full_message %></li>\n      <% end %>\n    </ul>\n  </div>\n<% end %>"
+    )
+}
+
+/// Whether the node at the end of `ancestors` has a smart tag.
+fn has_smart_tag(ancestors: &[&Node], view_path: Option<&str>) -> bool {
+    let Some(node) = ancestors.last() else {
+        return false;
+    };
+    form_parts(node).is_some()
+        || node.helper().is_some_and(|call| {
+            matches!(node.kind, NodeKind::Output(_))
+                && call.receiver.is_none()
+                && matches!(call.name.as_str(), "link_to" | "render")
+        })
+        || view_path
+            .is_some_and(|path| controller_action::controller_action(ancestors, path).is_some())
+}
+
+/// The smart tag of the node at `start`, with the columns of its form's
+/// model and whether the partial it renders exists.
+fn smart_tag(
+    text: &str,
+    nodes: &[Node],
+    start: usize,
+    view_path: Option<&str>,
+    columns: &[(String, String)],
+    partial_exists: bool,
+) -> SmartTag {
+    let mut tag = SmartTag::default();
+    let ancestors = ancestry(nodes, start);
+    let Some(node) = ancestors.last().copied() else {
+        return tag;
+    };
+    let source = text.get(node.range.clone()).unwrap_or_default();
+    if view_path
+        .is_some_and(|path| controller_action::controller_action(&ancestors, path).is_some())
+    {
+        tag.tasks
+            .push(("Go to Controller Action".into(), SmartTask::GoToAction));
+    }
+
+    if let Some((builder, model)) = form_parts(node) {
+        let submit = submit_child(text, node, &builder);
+        tag.fields = columns
+            .iter()
+            .filter(|(column, _)| {
+                !COLUMNS_WITHOUT_FIELDS.contains(&column.as_str())
+                    && !names_attribute(source, column)
+            })
+            .filter_map(|(column, kind)| {
+                let snippet = format!(
+                    "<div>\n  <%= {builder}.label :{column}, style: \"display: block\" %>\n  <%= {builder}.{} :{column} %>\n</div>",
+                    field_method(kind)
+                );
+                let edit = match submit {
+                    Some(submit) => insert(text, Some(submit), Placement::Before, &snippet),
+                    None => insert(text, Some(node), Placement::Inside, &snippet),
+                }?;
+                Some((column.clone().into(), edit))
+            })
+            .collect();
+        if let Some(model) = model.filter(|_| !source.contains(".errors.any?")) {
+            let snippet = error_messages(&model);
+            let edit = match node.children.iter().find(|child| child.stands_alone()) {
+                Some(first) => insert(text, Some(first), Placement::Before, &snippet),
+                None => insert(text, Some(node), Placement::Inside, &snippet),
+            };
+            if let Some(edit) = edit {
+                tag.tasks
+                    .push(("Add Error Messages".into(), SmartTask::Edit(edit)));
+            }
+        }
+        if submit.is_none()
+            && let Some(edit) = insert(
+                text,
+                Some(node),
+                Placement::Inside,
+                &format!("<div>\n  <%= {builder}.submit %>\n</div>"),
+            )
+        {
+            tag.tasks
+                .push(("Add Submit Button".into(), SmartTask::Edit(edit)));
+        }
+    }
+
+    if let NodeKind::Output(_) = node.kind
+        && let Some(call) = node.helper().filter(|call| call.receiver.is_none())
+    {
+        let set = |key: &str, value: &str| {
+            set_argument(&call, &ArgumentSlot::Keyword(key.to_string()), value).map(|edit| {
+                SmartTask::Edit(ViewEdit {
+                    edits: vec![edit],
+                    select: Some(node.range.start),
+                })
+            })
+        };
+        match call.name.as_str() {
+            "link_to" => {
+                let new_tab = call
+                    .keyword("target")
+                    .is_some_and(|argument| unquote(&argument.value).as_deref() == Some("_blank"));
+                let (label, task) = if new_tab {
+                    ("Open in Same Tab", set("target", ""))
+                } else {
+                    ("Open in New Tab", set("target", "\"_blank\""))
+                };
+                if let Some(task) = task {
+                    tag.tasks.push((label.into(), task));
+                }
+            }
+            "render" => {
+                if let Some(partial) = view_path.and_then(|path| partial_path(&call, path)) {
+                    let label = if partial_exists {
+                        "Open Partial"
+                    } else {
+                        "Create Partial"
+                    };
+                    tag.tasks
+                        .push((label.into(), SmartTask::OpenPartial(partial)));
+                }
+            }
+            _ => {}
+        }
+    }
+    tag
+}
+
 // The designer
 
 actions!(
@@ -2282,7 +2519,7 @@ fn styling(node: &Node) -> Option<Styling> {
 }
 
 /// The inspector's Style rows for a node styled by `styling`: every CSS
-/// property, then any others its style sets.
+/// property and any others its style sets, in alphabetical order.
 fn style_properties(styling: &Styling) -> Vec<Property> {
     let declarations = css::parse_declarations(&styling.style);
     let value = |name: &str| {
@@ -2302,6 +2539,7 @@ fn style_properties(styling: &Styling) -> Vec<Property> {
             names.push((declaration.name.clone(), Kind::Text));
         }
     }
+    names.sort_by(|(first, _), (second, _)| first.cmp(second));
     names
         .into_iter()
         .map(|(name, kind)| Property {
@@ -3267,7 +3505,7 @@ fn group_rank(group: &str) -> usize {
     match group {
         "Properties" | "Arguments" => 0,
         "Options" => 1,
-        "HTML Attributes" => 2,
+        "Attributes" => 2,
         "Style" => 3,
         DATA_GROUP => 4,
         "Accessibility" => 5,
@@ -3506,7 +3744,7 @@ fn describe_properties(node: &Node) -> Description {
                 let own_groups = groups.len();
                 if takes_attributes {
                     if !tag.is_empty() {
-                        groups.push(("HTML Attributes", catalog::tag_attributes(&tag)));
+                        groups.push(("Attributes", catalog::tag_attributes(&tag)));
                     }
                     groups.extend(ATTRIBUTE_GROUPS.iter().copied());
                 }
@@ -3612,16 +3850,6 @@ fn matches_filter(property: &Property, filter: &str) -> bool {
             .contains(&filter.to_lowercase())
 }
 
-/// Whether the inspector opens the group `title` of `properties` until it's
-/// opened or closed by hand: the node's own properties, and any group with
-/// one set.
-fn group_open_by_default(title: &str, properties: &[Property]) -> bool {
-    matches!(title, "Properties" | "Arguments" | "Options")
-        || properties
-            .iter()
-            .any(|property| property.group == title && !property.value.is_empty())
-}
-
 /// Moves `offset` past `applied`, edits made one after the other, each as
 /// its range and the length of what replaced it.
 fn shift(offset: usize, applied: &[(Range<usize>, usize)]) -> usize {
@@ -3664,9 +3892,8 @@ pub(crate) struct ErbDesigner {
     /// a `data-*` attribute.
     data_name: Entity<InputField>,
     data_value: Entity<InputField>,
-    /// The inspector's groups opened (`true`) or closed by hand. They stay so
-    /// when a value set in them changes how they would start.
-    opened_groups: HashMap<&'static str, bool>,
+    /// The inspector's groups the user opened; they start collapsed.
+    opened_groups: HashSet<&'static str>,
     /// The palette's sections the user opened; they start collapsed.
     opened_sections: HashSet<Section>,
     palette_width: Pixels,
@@ -3791,7 +4018,7 @@ impl ErbDesigner {
             property_filter,
             data_name,
             data_value,
-            opened_groups: HashMap::default(),
+            opened_groups: HashSet::default(),
             opened_sections: HashSet::default(),
             palette_width: PALETTE_WIDTH,
             inspector_width: INSPECTOR_WIDTH,
@@ -4035,6 +4262,19 @@ impl ErbDesigner {
         visual_editor::show_code_deferred(self.workspace.clone(), cx.entity_id(), window, cx);
     }
 
+    /// The folder of the app the view is in, the one above its `app/views`.
+    fn app_root(&self, cx: &App) -> Option<PathBuf> {
+        let view_abs_path = self
+            .buffer
+            .read(cx)
+            .file()
+            .and_then(|file| file.as_local())
+            .map(|file| file.abs_path(cx))?;
+        let view_abs_path = view_abs_path.to_string_lossy().to_string();
+        let index = view_abs_path.find("/app/views/")?;
+        Some(PathBuf::from(view_abs_path.get(..index)?))
+    }
+
     /// Opens the controller action the selected control goes to, writing an
     /// empty one when the controller lacks it. Returns whether the control
     /// goes to one.
@@ -4050,23 +4290,9 @@ impl ErbDesigner {
         else {
             return false;
         };
-        let Some(view_abs_path) = self
-            .buffer
-            .read(cx)
-            .file()
-            .and_then(|file| file.as_local())
-            .map(|file| file.abs_path(cx))
-        else {
+        let Some(app_root) = self.app_root(cx) else {
             return false;
         };
-        let view_abs_path = view_abs_path.to_string_lossy().to_string();
-        let Some(app_root) = view_abs_path
-            .find("/app/views/")
-            .and_then(|index| view_abs_path.get(..index))
-        else {
-            return false;
-        };
-        let app_root = PathBuf::from(app_root);
         self.commit_inspector(window, cx);
         let fs = self.project.read(cx).fs().clone();
         let workspace = self.workspace.clone();
@@ -4700,6 +4926,173 @@ impl ErbDesigner {
                         .action("Delete", DeleteElement.boxed_clone())
                 })
         });
+        self.show_menu(menu, position, window, cx);
+    }
+
+    /// Opens the smart tag of the node at `start`, once the columns of its
+    /// form's model and its partial are read.
+    fn deploy_smart_tag(
+        &mut self,
+        start: usize,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(Some(start), window, cx);
+        let Some(node) = self.selected_node() else {
+            return;
+        };
+        let start = node.range.start;
+        let view_path = self.view_path(cx);
+        let model_class = form_parts(node)
+            .and_then(|(_, model)| model)
+            .map(|model| camelize(&singularize(model.trim_start_matches('@'))));
+        let partial = node
+            .helper()
+            .zip(view_path.as_deref())
+            .and_then(|(call, view_path)| partial_path(&call, view_path));
+        let app_root = self.app_root(cx);
+        let fs = self.project.read(cx).fs().clone();
+        let version = self.document_version;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut columns = Vec::new();
+            let mut partial_exists = false;
+            if let Some(app_root) = &app_root {
+                if let Some(class) = &model_class {
+                    columns = project_facts::model_columns(&fs, app_root, class).await;
+                }
+                if let Some(partial) = &partial {
+                    partial_exists = fs.is_file(&partial_file(app_root, partial)).await;
+                }
+            }
+            this.update_in(cx, |this, window, cx| {
+                if this.document_version == version {
+                    this.show_smart_tag(start, position, &columns, partial_exists, window, cx);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn show_smart_tag(
+        &mut self,
+        start: usize,
+        position: gpui::Point<Pixels>,
+        columns: &[(String, String)],
+        partial_exists: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.buffer.read(cx).text();
+        let view_path = self.view_path(cx);
+        let tag = smart_tag(
+            &text,
+            self.nodes(),
+            start,
+            view_path.as_deref(),
+            columns,
+            partial_exists,
+        );
+        let version = self.document_version;
+        let designer = cx.entity().downgrade();
+        let focus_handle = self.focus_handle.clone();
+        let entry = move |designer: &WeakEntity<Self>, task: SmartTask| {
+            let designer = designer.clone();
+            move |window: &mut Window, cx: &mut App| {
+                designer
+                    .update(cx, |this, cx| {
+                        this.run_smart_task(task.clone(), version, window, cx)
+                    })
+                    .log_err();
+            }
+        };
+        let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            menu = menu.context(focus_handle);
+            if tag.tasks.is_empty() && tag.fields.is_empty() {
+                return menu.label("Nothing to add here");
+            }
+            if !tag.fields.is_empty() {
+                let fields = tag.fields.clone();
+                let designer = designer.clone();
+                menu = menu.submenu("Add Field", move |mut menu, _, _| {
+                    for (column, edit) in &fields {
+                        menu = menu.entry(
+                            column.clone(),
+                            None,
+                            entry(&designer, SmartTask::Edit(edit.clone())),
+                        );
+                    }
+                    menu
+                });
+            }
+            for (label, task) in tag.tasks {
+                menu = menu.entry(label, None, entry(&designer, task));
+            }
+            menu
+        });
+        self.show_menu(menu, position, window, cx);
+    }
+
+    fn run_smart_task(
+        &mut self,
+        task: SmartTask,
+        version: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.document_version != version {
+            return;
+        }
+        match task {
+            SmartTask::GoToAction => {
+                self.open_controller_action(window, cx);
+            }
+            SmartTask::OpenPartial(partial) => self.open_partial(&partial, window, cx),
+            SmartTask::Edit(edit) => self.apply_view_edit(edit, window, cx),
+        }
+    }
+
+    /// Opens the partial at `partial` under `app/views`, writing an empty one
+    /// when it's missing.
+    fn open_partial(&mut self, partial: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(app_root) = self.app_root(cx) else {
+            return;
+        };
+        let path = partial_file(&app_root, partial);
+        let fs = self.project.read(cx).fs().clone();
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            if !fs.is_file(&path).await {
+                if let Some(folder) = path.parent() {
+                    fs.create_dir(folder).await?;
+                }
+                fs.create_file(&path, Default::default()).await?;
+            }
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(
+                        path,
+                        OpenOptions {
+                            focus: Some(true),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn show_menu(
+        &mut self,
+        menu: Entity<ContextMenu>,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&menu.focus_handle(cx), cx);
         let subscription =
             cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
@@ -5815,12 +6208,17 @@ impl ErbDesigner {
         // for the element pointed at and the one selected. It's painted
         // after everything else, or the frame's own border and the boxes
         // around it would be drawn over it.
+        let smart_tag = badge && selected && !dragging && {
+            let view_path = self.view_path(cx);
+            has_smart_tag(&ancestry(self.nodes(), start), view_path.as_deref())
+        };
         let badge = (badge && (selected || hovered) && !dragging).then(|| {
             deferred(
-                div()
+                h_flex()
                     .absolute()
                     .top(px(-9.))
                     .left(px(6.))
+                    .gap_0p5()
                     .px_1()
                     .rounded_sm()
                     .when(selected, |badge| badge.bg(colors.text_accent))
@@ -5839,7 +6237,29 @@ impl ErbDesigner {
                             } else {
                                 Color::Muted
                             }),
-                    ),
+                    )
+                    .when(smart_tag, |badge| {
+                        badge.child(
+                            div()
+                                .id(("erb-smart-tag", start))
+                                .rounded_xs()
+                                .cursor_pointer()
+                                .hover(|button| button.bg(colors.editor_background.opacity(0.25)))
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Custom(colors.editor_background)),
+                                )
+                                .tooltip(Tooltip::text("Tasks"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.deploy_smart_tag(start, event.position, window, cx);
+                                    }),
+                                ),
+                        )
+                    }),
             )
         });
         let inside = target.is_some_and(|target| target.placement == Placement::Inside);
@@ -6452,12 +6872,7 @@ impl ErbDesigner {
         }
         let mut sections = Vec::new();
         for (title, indices) in groups {
-            let open = filtering
-                || self
-                    .opened_groups
-                    .get(title)
-                    .copied()
-                    .unwrap_or_else(|| group_open_by_default(title, &inspector.properties));
+            let open = filtering || self.opened_groups.contains(title);
             let set_count = indices
                 .iter()
                 .filter(|index| {
@@ -6500,7 +6915,11 @@ impl ErbDesigner {
                 )
                 .when(!filtering, |header| {
                     header.on_click(cx.listener(move |this, _, _, cx| {
-                        this.opened_groups.insert(title, !open);
+                        if open {
+                            this.opened_groups.remove(title);
+                        } else {
+                            this.opened_groups.insert(title);
+                        }
                         cx.notify();
                     }))
                 });
@@ -6900,6 +7319,150 @@ impl Render for ErbDesigner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_smart_tags() {
+        let view_path = "app/views/customers/_form.html.erb";
+        let tag_of = |text: &str, predicate: &dyn Fn(&Node) -> bool, columns: &[(&str, &str)]| {
+            let nodes = parse_view(text).unwrap_or_default();
+            let start = find(&nodes, predicate).map(|node| node.range.start);
+            let columns = columns
+                .iter()
+                .map(|(name, kind)| (name.to_string(), kind.to_string()))
+                .collect::<Vec<_>>();
+            start.map_or_else(SmartTag::default, |start| {
+                smart_tag(text, &nodes, start, Some(view_path), &columns, false)
+            })
+        };
+        let labels = |tag: &SmartTag| {
+            tag.tasks
+                .iter()
+                .map(|(label, _)| label.to_string())
+                .collect::<Vec<_>>()
+        };
+        let edit_of = |text: &str, tag: &SmartTag, label: &str| {
+            tag.tasks.iter().find_map(|(task_label, task)| match task {
+                SmartTask::Edit(edit) if task_label == label => Some(apply(text, edit)),
+                _ => None,
+            })
+        };
+        let is_form = |node: &Node| form_parts(node).is_some();
+
+        // A form adds the fields of its model's columns it lacks, before
+        // its submit button, and the errors block first.
+        let form = "<%= form_with(model: customer) do |form| %>\n  <div>\n    <%= form.text_field :name %>\n  </div>\n\n  <div>\n    <%= form.submit %>\n  </div>\n<% end %>\n";
+        let columns = [
+            ("name", "string"),
+            ("notes", "text"),
+            ("active", "boolean"),
+            ("created_at", "datetime"),
+        ];
+        let tag = tag_of(form, &is_form, &columns);
+        assert_eq!(
+            tag.fields
+                .iter()
+                .map(|(column, _)| column.to_string())
+                .collect::<Vec<_>>(),
+            ["notes", "active"]
+        );
+        assert_eq!(
+            labels(&tag),
+            ["Go to Controller Action", "Add Error Messages"]
+        );
+        let notes = tag.fields.first().map(|(_, edit)| apply(form, edit));
+        assert_eq!(
+            notes.as_deref(),
+            Some(
+                "<%= form_with(model: customer) do |form| %>\n  <div>\n    <%= form.text_field :name %>\n  </div>\n\n  <div>\n    <%= form.label :notes, style: \"display: block\" %>\n    <%= form.text_area :notes %>\n  </div>\n  <div>\n    <%= form.submit %>\n  </div>\n<% end %>\n"
+            )
+        );
+        let with_errors = edit_of(form, &tag, "Add Error Messages").unwrap_or_default();
+        assert!(with_errors.starts_with(
+            "<%= form_with(model: customer) do |form| %>\n  <% if customer.errors.any? %>\n    <div style=\"color: red\">\n      <h2><%= pluralize(customer.errors.count, \"error\") %> prohibited this customer from being saved:</h2>"
+        ));
+        assert_eq!(
+            labels(&tag_of(&with_errors, &is_form, &[])),
+            ["Go to Controller Action"]
+        );
+
+        // A form without a submit button gets one.
+        let bare = "<%= form_with url: \"/search\" do |form| %>\n<% end %>\n";
+        let tag = tag_of(bare, &is_form, &[]);
+        assert!(tag.fields.is_empty());
+        assert_eq!(
+            edit_of(bare, &tag, "Add Submit Button").as_deref(),
+            Some(
+                "<%= form_with url: \"/search\" do |form| %>\n  <div>\n    <%= form.submit %>\n  </div>\n<% end %>\n"
+            )
+        );
+
+        // A link opens in a new tab, and back.
+        let is_link = |node: &Node| node.helper().is_some_and(|call| call.name == "link_to");
+        let link = "<%= link_to \"Docs\", \"https://guides.rubyonrails.org\" %>\n";
+        let new_tab = edit_of(link, &tag_of(link, &is_link, &[]), "Open in New Tab");
+        assert_eq!(
+            new_tab.as_deref(),
+            Some(
+                "<%= link_to \"Docs\", \"https://guides.rubyonrails.org\", target: \"_blank\" %>\n"
+            )
+        );
+        let new_tab = new_tab.unwrap_or_default();
+        assert_eq!(
+            edit_of(
+                &new_tab,
+                &tag_of(&new_tab, &is_link, &[]),
+                "Open in Same Tab"
+            )
+            .as_deref(),
+            Some(link)
+        );
+
+        // A button only goes to its action.
+        let is_button = |node: &Node| node.helper().is_some_and(|call| call.name == "button_to");
+        let button = "<%= button_to \"Destroy\", customer, method: :delete %>\n";
+        assert_eq!(
+            labels(&tag_of(button, &is_button, &[])),
+            ["Go to Controller Action"]
+        );
+
+        // A render opens the partial it shows.
+        let partial = |code: &str| {
+            let nodes = parse_view(code).unwrap_or_default();
+            nodes
+                .first()
+                .and_then(Node::helper)
+                .and_then(|call| partial_path(&call, view_path))
+        };
+        assert_eq!(
+            partial("<%= render \"form\", customer: @customer %>").as_deref(),
+            Some("customers/_form")
+        );
+        assert_eq!(
+            partial("<%= render \"shared/nav\" %>").as_deref(),
+            Some("shared/_nav")
+        );
+        assert_eq!(
+            partial("<%= render partial: \"row\" %>").as_deref(),
+            Some("customers/_row")
+        );
+        assert_eq!(
+            partial("<%= render @people %>").as_deref(),
+            Some("people/_person")
+        );
+        assert_eq!(partial("<%= render Card.new %>"), None);
+
+        // Plain markup and loops have none.
+        for code in [
+            "<p>Hello</p>",
+            "<% @customers.each do |customer| %>\n<% end %>",
+        ] {
+            let nodes = parse_view(code).unwrap_or_default();
+            assert!(!has_smart_tag(
+                &nodes.iter().collect::<Vec<_>>(),
+                Some(view_path)
+            ));
+        }
+    }
 
     #[test]
     fn test_handles_views() {
@@ -7335,7 +7898,6 @@ mod tests {
             Some("2")
         );
         assert!(property(&description, "style").is_none());
-        assert!(!group_open_by_default("Style", &[]));
         assert_eq!(
             apply_one(
                 text,
@@ -7399,7 +7961,7 @@ mod tests {
             Some(Kind::Flag)
         );
         // The form tag's own attributes, but not those its options cover.
-        let attributes = labels_in(&description, "HTML Attributes");
+        let attributes = labels_in(&description, "Attributes");
         assert!(attributes.contains(&"action".to_string()));
         assert!(!attributes.contains(&"method".to_string()));
         assert!(labels_in(&description, "Accessibility").contains(&"aria-label".to_string()));
@@ -7518,7 +8080,7 @@ mod tests {
             [
                 "Arguments",
                 "Options",
-                "HTML Attributes",
+                "Attributes",
                 "Style",
                 "Data",
                 "Accessibility",
