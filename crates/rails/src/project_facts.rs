@@ -487,6 +487,23 @@ pub(crate) async fn rails_root(fs: &Arc<dyn Fs>, path: &Path) -> Option<PathBuf>
     None
 }
 
+/// The columns `db/schema.rb` under `root` lists for the model `class`, in
+/// order, each with its type.
+pub(crate) async fn model_columns(
+    fs: &Arc<dyn Fs>,
+    root: &Path,
+    class: &str,
+) -> Vec<(String, String)> {
+    let schema = fs
+        .load(&root.join("db/schema.rb"))
+        .await
+        .ok()
+        .unwrap_or_default();
+    schema_columns(&schema)
+        .remove(&table_for_class(class))
+        .unwrap_or_default()
+}
+
 /// The files under `directory`, each with its path relative to it.
 pub(crate) async fn files(fs: &Arc<dyn Fs>, directory: &Path) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
