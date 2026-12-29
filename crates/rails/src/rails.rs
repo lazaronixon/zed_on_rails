@@ -46,6 +46,7 @@ mod routes_dialog;
 mod routes_editor;
 mod ruby_calls_editor;
 mod ruby_version_editor;
+mod scaffold_dialog;
 mod schema_editor;
 mod scope_dialog;
 mod secure_password_dialog;

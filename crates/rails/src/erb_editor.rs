@@ -11,13 +11,13 @@ use std::{cell::Cell, collections::HashSet, ops::Range, path::PathBuf, rc::Rc};
 use util::collections::FxHashMap as HashMap;
 
 use anyhow::Result;
-use editor::{Editor, SelectionEffects, scroll::Autoscroll};
+use editor::{DraggedText, Editor, SelectionEffects, scroll::Autoscroll};
 use gpui::{
-    Action as _, Anchor, AnyElement, App, ClickEvent, Context, DefiniteLength, DismissEvent, Div,
-    DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Font, FontWeight, Hsla,
-    KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, ScrollHandle,
-    SharedString, Subscription, Task, WeakEntity, Window, actions, anchored, canvas, deferred, px,
-    relative,
+    Action as _, Anchor, AnyElement, AnyView, App, ClickEvent, Context, DefiniteLength,
+    DismissEvent, Div, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Font,
+    FontWeight, Hsla, KeyContext, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render,
+    ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window, actions, anchored, canvas,
+    deferred, px, relative,
 };
 use herb::{
     AnyNode, Location, Token,
@@ -31,8 +31,8 @@ use herb::{
 use language::{Buffer, BufferEvent, HighlightedText, Point};
 use project::Project;
 use ui::{
-    Checkbox, ContextMenu, PopoverMenu, Switch, ToggleState, Tooltip, WithScrollbar as _,
-    prelude::*,
+    Checkbox, ContextMenu, PopoverMenu, ScrollAxes, Scrollbars, Switch, ToggleState, Tooltip,
+    WithScrollbar as _, prelude::*,
 };
 use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
@@ -45,13 +45,14 @@ use workspace::{
 use crate::{
     controller_action::{self, ActionLocation},
     css,
-    locale_editor::humanize,
+    locale_editor::{self, humanize},
     project_facts::{self, camelize, pluralize, singularize},
     property_catalog::{self as catalog, Def, Kind},
     ruby_calls_editor::split_argument_ranges,
+    scaffold_dialog::ScaffoldDialog,
     schema_editor::unquote,
     settings_layout::redraw_on_edit,
-    validation_dialog::ruby_string,
+    validation_dialog::{ValidationDialog, ruby_string},
 };
 
 // The view, as Herb reads it
@@ -1246,6 +1247,9 @@ pub(crate) struct Component {
     pub(crate) section: Section,
     pub(crate) icon: IconName,
     pub(crate) snippet: fn(&InsertContext) -> String,
+    /// Whether adding it opens the scaffold dialog, which writes its code,
+    /// rather than putting in its snippet.
+    pub(crate) opens_scaffold_dialog: bool,
 }
 
 const fn component(
@@ -1259,6 +1263,7 @@ const fn component(
         section,
         icon,
         snippet,
+        opens_scaffold_dialog: false,
     }
 }
 
@@ -1408,6 +1413,12 @@ pub(crate) const COMPONENTS: &[Component] = &[
         "<%# Comment %>".into()
     }),
     // Form: the form and the fields most forms have.
+    Component {
+        opens_scaffold_dialog: true,
+        ..component("scaffold", Section::Form, IconName::Sparkle, |_| {
+            String::new()
+        })
+    },
     component("form_with", Section::Form, IconName::Notepad, |context| {
         let target = match &context.model {
             Some(model) => format!("model: {model}"),
@@ -1867,6 +1878,81 @@ pub(crate) fn delete(text: &str, node: &Node) -> ViewEdit {
     }
 }
 
+/// The name over a side panel's part.
+fn panel_title(title: &'static str) -> Div {
+    div().flex_none().px_2().pt_1p5().pb_1().child(
+        Label::new(title)
+            .size(LabelSize::XSmall)
+            .weight(FontWeight::SEMIBOLD)
+            .color(Color::Muted),
+    )
+}
+
+/// A side panel's list, scrolled with its own scrollbar. The scrollbar goes
+/// on a wrapper rather than on the list: on the list it would scroll with
+/// the items and count toward their height.
+fn scrolling_list(
+    id: &'static str,
+    scroll: &ScrollHandle,
+    items: Vec<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Stateful<Div> {
+    div()
+        .flex_1()
+        .min_h_0()
+        .child(
+            v_flex()
+                .id(id)
+                .size_full()
+                .px_1p5()
+                .pb_1p5()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .children(items),
+        )
+        // Keyed by the list, since a scrollbar keyed by where it's made
+        // would follow the first list made there.
+        .custom_scrollbars(
+            Scrollbars::new(ScrollAxes::Vertical)
+                .id(SharedString::from(format!("{id}-scrollbar")))
+                .tracked_scroll_handle(scroll),
+            window,
+            cx,
+        )
+}
+
+/// The headings, by level.
+pub(crate) const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
+
+/// Makes the element `node` a `new_tag`, in its start tag and its end tag,
+/// keeping its attributes and what's in it.
+pub(crate) fn rename_element(text: &str, node: &Node, new_tag: &str) -> Option<ViewEdit> {
+    let NodeKind::Element { tag, .. } = &node.kind else {
+        return None;
+    };
+    let name_start = node.range.start + 1;
+    let name = name_start..name_start + tag.len();
+    if !text.get(name.clone())?.eq_ignore_ascii_case(tag) {
+        return None;
+    }
+    let mut edits = vec![(name, new_tag.to_string())];
+    let end_tag = format!("</{tag}>");
+    let end_start = node.range.end.checked_sub(end_tag.len())?;
+    if end_start > node.range.start
+        && text
+            .get(end_start..node.range.end)
+            .is_some_and(|written| written.eq_ignore_ascii_case(&end_tag))
+    {
+        let end_name = end_start + 2;
+        edits.push((end_name..end_name + tag.len(), new_tag.to_string()));
+    }
+    Some(ViewEdit {
+        edits,
+        select: Some(node.range.start),
+    })
+}
+
 /// `node`'s code, as a snippet to put elsewhere.
 fn node_source(text: &str, node: &Node) -> String {
     dedent(&text[node.range.clone()], indent_at(text, node.range.start))
@@ -2112,253 +2198,14 @@ pub(crate) fn argument_code(typed: &str, as_text: bool) -> String {
     }
 }
 
-// Smart tags
+mod choices;
+mod smart_tags;
 
-/// What a node's smart tag can do.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SmartTask {
-    /// Opens the controller action the node goes to.
-    GoToAction,
-    /// Opens the partial at this path under `app/views`, without its
-    /// extension, writing an empty one when it's missing.
-    OpenPartial(String),
-    Edit(ViewEdit),
-}
-
-/// The menu of a node's smart tag: its tasks, and for a form, a field to add
-/// for each column of its model it doesn't have yet.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct SmartTag {
-    tasks: Vec<(SharedString, SmartTask)>,
-    fields: Vec<(SharedString, ViewEdit)>,
-}
-
-/// The columns a form doesn't offer a field for, as Rails' scaffold leaves
-/// them out.
-const COLUMNS_WITHOUT_FIELDS: &[&str] = &["id", "created_at", "updated_at"];
-
-/// The form builder's variable of a `form_with` or `form_for` block, and the
-/// variable of its model when it names one, as `@post` or `post`.
-fn form_parts(node: &Node) -> Option<(String, Option<String>)> {
-    let NodeKind::Block { .. } = node.kind else {
-        return None;
-    };
-    let call = node.helper()?;
-    let model = match call.name.as_str() {
-        "form_with" => call.keyword("model").map(|argument| argument.value.clone()),
-        "form_for" => call.positional_code(0).map(str::to_string),
-        _ => return None,
-    };
-    let model = model.filter(|model| {
-        let name = model.trim_start_matches('@');
-        identifier_end(name, 0) == Some(name.len())
-    });
-    Some((call.block_variable?, model))
-}
-
-/// The partial a `render` call shows, as its path under `app/views` without
-/// its extension, such as `posts/_form`, for a call in the view at
-/// `view_path`.
-fn partial_path(call: &HelperCall, view_path: &str) -> Option<String> {
-    if call.name != "render" || call.receiver.is_some() {
-        return None;
-    }
-    let (_, in_views) = view_path.split_once("app/views/")?;
-    let (folder, _) = in_views.rsplit_once('/')?;
-    let named = call.string(0).or_else(|| {
-        call.keyword("partial")
-            .and_then(|argument| unquote(&argument.value))
-    });
-    if let Some(name) = named {
-        return Some(match name.rsplit_once('/') {
-            Some((directory, file)) => format!("{directory}/_{file}"),
-            None => format!("{folder}/_{name}"),
-        });
-    }
-    // `render @posts` shows `posts/_post` for each.
-    let object = call.positional_code(0)?.trim_start_matches('@');
-    if identifier_end(object, 0) != Some(object.len()) {
-        return None;
-    }
-    let singular = singularize(object);
-    Some(format!("{}/_{singular}", pluralize(&singular)))
-}
-
-fn partial_file(app_root: &std::path::Path, partial: &str) -> PathBuf {
-    app_root
-        .join("app/views")
-        .join(format!("{partial}.html.erb"))
-}
-
-/// The form builder's method for a column of the type `kind`, as Rails'
-/// scaffold picks it.
-fn field_method(kind: &str) -> &'static str {
-    match kind {
-        "text" => "text_area",
-        "integer" | "bigint" | "float" | "decimal" => "number_field",
-        "boolean" => "check_box",
-        "date" => "date_field",
-        "datetime" | "timestamp" => "datetime_field",
-        "time" => "time_field",
-        _ => "text_field",
-    }
-}
-
-/// Whether `source` names the attribute `name` as a symbol, as
-/// `form.text_field :name` does.
-fn names_attribute(source: &str, name: &str) -> bool {
-    let symbol = format!(":{name}");
-    source.match_indices(&symbol).any(|(index, _)| {
-        source
-            .get(index + symbol.len()..)
-            .and_then(|rest| rest.chars().next())
-            .is_none_or(|next| !(next.is_ascii_alphanumeric() || next == '_'))
-    })
-}
-
-/// The part of the form `form` that holds its submit button, which new
-/// fields go before.
-fn submit_child<'a>(text: &str, form: &'a Node, builder: &str) -> Option<&'a Node> {
-    let submit = format!("{builder}.submit");
-    form.children.iter().find(|child| {
-        child.stands_alone()
-            && text
-                .get(child.range.clone())
-                .is_some_and(|source| source.contains(&submit))
-    })
-}
-
-/// The errors block of Rails' scaffold, for the model variable `model`.
-fn error_messages(model: &str) -> String {
-    let words = model.trim_start_matches('@').replace('_', " ");
-    format!(
-        "<% if {model}.errors.any? %>\n  <div style=\"color: red\">\n    <h2><%= pluralize({model}.errors.count, \"error\") %> prohibited this {words} from being saved:</h2>\n\n    <ul>\n      <% {model}.errors.each do |error| %>\n        <li><%= error.full_message %></li>\n      <% end %>\n    </ul>\n  </div>\n<% end %>"
-    )
-}
-
-/// Whether the node at the end of `ancestors` has a smart tag.
-fn has_smart_tag(ancestors: &[&Node], view_path: Option<&str>) -> bool {
-    let Some(node) = ancestors.last() else {
-        return false;
-    };
-    form_parts(node).is_some()
-        || node.helper().is_some_and(|call| {
-            matches!(node.kind, NodeKind::Output(_))
-                && call.receiver.is_none()
-                && matches!(call.name.as_str(), "link_to" | "render")
-        })
-        || view_path
-            .is_some_and(|path| controller_action::controller_action(ancestors, path).is_some())
-}
-
-/// The smart tag of the node at `start`, with the columns of its form's
-/// model and whether the partial it renders exists.
-fn smart_tag(
-    text: &str,
-    nodes: &[Node],
-    start: usize,
-    view_path: Option<&str>,
-    columns: &[(String, String)],
-    partial_exists: bool,
-) -> SmartTag {
-    let mut tag = SmartTag::default();
-    let ancestors = ancestry(nodes, start);
-    let Some(node) = ancestors.last().copied() else {
-        return tag;
-    };
-    let source = text.get(node.range.clone()).unwrap_or_default();
-    if view_path
-        .is_some_and(|path| controller_action::controller_action(&ancestors, path).is_some())
-    {
-        tag.tasks
-            .push(("Go to Controller Action".into(), SmartTask::GoToAction));
-    }
-
-    if let Some((builder, model)) = form_parts(node) {
-        let submit = submit_child(text, node, &builder);
-        tag.fields = columns
-            .iter()
-            .filter(|(column, _)| {
-                !COLUMNS_WITHOUT_FIELDS.contains(&column.as_str())
-                    && !names_attribute(source, column)
-            })
-            .filter_map(|(column, kind)| {
-                let snippet = format!(
-                    "<div>\n  <%= {builder}.label :{column}, style: \"display: block\" %>\n  <%= {builder}.{} :{column} %>\n</div>",
-                    field_method(kind)
-                );
-                let edit = match submit {
-                    Some(submit) => insert(text, Some(submit), Placement::Before, &snippet),
-                    None => insert(text, Some(node), Placement::Inside, &snippet),
-                }?;
-                Some((column.clone().into(), edit))
-            })
-            .collect();
-        if let Some(model) = model.filter(|_| !source.contains(".errors.any?")) {
-            let snippet = error_messages(&model);
-            let edit = match node.children.iter().find(|child| child.stands_alone()) {
-                Some(first) => insert(text, Some(first), Placement::Before, &snippet),
-                None => insert(text, Some(node), Placement::Inside, &snippet),
-            };
-            if let Some(edit) = edit {
-                tag.tasks
-                    .push(("Add Error Messages".into(), SmartTask::Edit(edit)));
-            }
-        }
-        if submit.is_none()
-            && let Some(edit) = insert(
-                text,
-                Some(node),
-                Placement::Inside,
-                &format!("<div>\n  <%= {builder}.submit %>\n</div>"),
-            )
-        {
-            tag.tasks
-                .push(("Add Submit Button".into(), SmartTask::Edit(edit)));
-        }
-    }
-
-    if let NodeKind::Output(_) = node.kind
-        && let Some(call) = node.helper().filter(|call| call.receiver.is_none())
-    {
-        let set = |key: &str, value: &str| {
-            set_argument(&call, &ArgumentSlot::Keyword(key.to_string()), value).map(|edit| {
-                SmartTask::Edit(ViewEdit {
-                    edits: vec![edit],
-                    select: Some(node.range.start),
-                })
-            })
-        };
-        match call.name.as_str() {
-            "link_to" => {
-                let new_tab = call
-                    .keyword("target")
-                    .is_some_and(|argument| unquote(&argument.value).as_deref() == Some("_blank"));
-                let (label, task) = if new_tab {
-                    ("Open in Same Tab", set("target", ""))
-                } else {
-                    ("Open in New Tab", set("target", "\"_blank\""))
-                };
-                if let Some(task) = task {
-                    tag.tasks.push((label.into(), task));
-                }
-            }
-            "render" => {
-                if let Some(partial) = view_path.and_then(|path| partial_path(&call, path)) {
-                    let label = if partial_exists {
-                        "Open Partial"
-                    } else {
-                        "Create Partial"
-                    };
-                    tag.tasks
-                        .push((label.into(), SmartTask::OpenPartial(partial)));
-                }
-            }
-            _ => {}
-        }
-    }
-    tag
-}
+pub(crate) use smart_tags::{COLUMNS_WITHOUT_FIELDS, error_messages, field_method};
+use smart_tags::{
+    SmartEntry, SmartTagFacts, SmartTask, has_smart_tag, images, partial_file, smart_tag,
+    smart_tag_reads, stimulus_controllers,
+};
 
 // The designer
 
@@ -2740,6 +2587,219 @@ struct DesignerDrag {
 enum DragSource {
     Node(usize),
     Component(usize),
+    /// An item the user added to the palette, by its place among them.
+    Custom(usize),
+}
+
+/// The margin and the padding of a box styled `style`, laid out in a box
+/// `basis` pixels wide, tinted over it as a browser's inspector shows them:
+/// the padding inside its border, and the margin outside.
+fn box_model_overlay(style: &css::ComputedStyle, basis: f32, cx: &App) -> Vec<gpui::Div> {
+    let status = cx.theme().status();
+    let margin_color = status.warning.opacity(0.25);
+    let padding_color = status.success.opacity(0.25);
+    let margin = |dimension: &css::Dimension| match dimension {
+        css::Dimension::Length(length) => length.resolve(basis).max(0.),
+        _ => 0.,
+    };
+    let padding = |length: &css::Length| length.resolve(basis).max(0.);
+    let (padding_top, padding_right, padding_bottom, padding_left) = (
+        padding(&style.padding.top),
+        padding(&style.padding.right),
+        padding(&style.padding.bottom),
+        padding(&style.padding.left),
+    );
+    let (margin_top, margin_right, margin_bottom, margin_left) = (
+        margin(&style.margin.top),
+        margin(&style.margin.right),
+        margin(&style.margin.bottom),
+        margin(&style.margin.left),
+    );
+    let border = &style.border;
+    let strip = |color: Hsla| div().absolute().bg(color);
+    let mut strips = Vec::new();
+    if padding_top > 0. {
+        strips.push(
+            strip(padding_color)
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(padding_top)),
+        );
+    }
+    if padding_bottom > 0. {
+        strips.push(
+            strip(padding_color)
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(padding_bottom)),
+        );
+    }
+    if padding_left > 0. {
+        strips.push(
+            strip(padding_color)
+                .top(px(padding_top))
+                .bottom(px(padding_bottom))
+                .left_0()
+                .w(px(padding_left)),
+        );
+    }
+    if padding_right > 0. {
+        strips.push(
+            strip(padding_color)
+                .top(px(padding_top))
+                .bottom(px(padding_bottom))
+                .right_0()
+                .w(px(padding_right)),
+        );
+    }
+    let outer_left = border.left.width + margin_left;
+    let outer_right = border.right.width + margin_right;
+    if margin_top > 0. {
+        strips.push(
+            strip(margin_color)
+                .top(px(-(border.top.width + margin_top)))
+                .left(px(-outer_left))
+                .right(px(-outer_right))
+                .h(px(margin_top)),
+        );
+    }
+    if margin_bottom > 0. {
+        strips.push(
+            strip(margin_color)
+                .bottom(px(-(border.bottom.width + margin_bottom)))
+                .left(px(-outer_left))
+                .right(px(-outer_right))
+                .h(px(margin_bottom)),
+        );
+    }
+    if margin_left > 0. {
+        strips.push(
+            strip(margin_color)
+                .top(px(-border.top.width))
+                .bottom(px(-border.bottom.width))
+                .left(px(-outer_left))
+                .w(px(margin_left)),
+        );
+    }
+    if margin_right > 0. {
+        strips.push(
+            strip(margin_color)
+                .top(px(-border.top.width))
+                .bottom(px(-border.bottom.width))
+                .right(px(-outer_right))
+                .w(px(margin_right)),
+        );
+    }
+    strips
+}
+
+/// The route a `link_to` or `button_to` goes to, by its name, as
+/// `edit_customer` for `edit_customer_path(customer)`.
+fn link_route(node: &Node) -> Option<String> {
+    let call = node.helper()?;
+    if !matches!(
+        call.name.as_str(),
+        "link_to" | "button_to" | "link_to_if" | "link_to_unless"
+    ) {
+        return None;
+    }
+    // With a block the path comes first, as the block is the text; the
+    // `_if` and `_unless` forms take a condition before it all.
+    let block = matches!(node.kind, NodeKind::Block { .. });
+    let conditional = call.name.ends_with("_if") || call.name.ends_with("_unless");
+    let index = usize::from(!block) + usize::from(conditional);
+    smart_tags::route_name(&call.positional().nth(index)?.value)
+}
+
+/// Where the items the user adds to the palette are kept, under the app.
+const CUSTOM_ITEMS_FILE: &str = ".zed/rails_components.json";
+
+/// A piece of a view the user added to the palette, to add again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CustomItem {
+    name: String,
+    code: String,
+}
+
+/// The items of the palette's file: a list of objects with a name and the
+/// code. What isn't one is left out, so one bad item doesn't lose the rest.
+fn parse_custom_items(text: &str) -> Vec<CustomItem> {
+    let Some(serde_json::Value::Array(values)) = serde_json::from_str(text).log_err() else {
+        return Vec::new();
+    };
+    values
+        .iter()
+        .filter_map(|value| {
+            Some(CustomItem {
+                name: value.get("name")?.as_str()?.to_string(),
+                code: value.get("code")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn write_custom_items(items: &[CustomItem]) -> String {
+    let values = items
+        .iter()
+        .map(|item| serde_json::json!({ "name": item.name, "code": item.code }))
+        .collect::<Vec<_>>();
+    let mut text = serde_json::to_string_pretty(&values).unwrap_or_else(|_| "[]".to_string());
+    text.push('\n');
+    text
+}
+
+/// `label`, or with a number after it when an item has that name.
+fn custom_item_name(label: &str, items: &[CustomItem]) -> String {
+    let taken = |name: &str| items.iter().any(|item| item.name == name);
+    if !taken(label) {
+        return label.to_string();
+    }
+    (2..)
+        .map(|number| format!("{label} {number}"))
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| label.to_string())
+}
+
+/// A palette item dragged as text, so the code editor takes it too: its
+/// `item` is the component's index, or past the components, a custom item's.
+fn palette_drag(dragged: &DraggedText) -> DesignerDrag {
+    DesignerDrag {
+        designer: dragged.source,
+        source: match dragged.item.checked_sub(COMPONENTS.len()) {
+            Some(custom) => DragSource::Custom(custom),
+            None => DragSource::Component(dragged.item),
+        },
+    }
+}
+
+/// A palette item's tooltip: what it does, and the code it adds.
+fn code_tooltip(
+    description: &'static str,
+    code: Option<String>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let code = code.map(SharedString::from);
+    Tooltip::element(move |_, cx| {
+        v_flex()
+            .max_w(px(420.))
+            .gap_1()
+            .child(Label::new(description).size(LabelSize::Small))
+            .when_some(code.clone(), |tooltip, code| {
+                tooltip.child(
+                    div()
+                        .p_1()
+                        .rounded_sm()
+                        .bg(cx.theme().colors().editor_background)
+                        .child(
+                            Label::new(shorten(&code, 600))
+                                .size(LabelSize::XSmall)
+                                .buffer_font(cx),
+                        ),
+                )
+            })
+            .into_any_element()
+    })
 }
 
 /// What shows under the pointer while dragging.
@@ -2944,6 +3004,70 @@ fn add_page_elements(
     }
 }
 
+/// Whether `node` is the layout's `<%= yield %>`, where the view goes.
+fn is_yield(node: &Node) -> bool {
+    matches!(&node.kind, NodeKind::Output(ruby) if matches!(ruby.code.trim(), "yield" | "yield()"))
+}
+
+fn contains_yield(node: &Node) -> bool {
+    is_yield(node) || node.children.iter().any(contains_yield)
+}
+
+/// Adds the layout's elements in `nodes` to `tree`, and the view's
+/// `view_nodes` where the layout yields to it, keeping the elements around
+/// the yield, outermost first, in `ancestors`.
+fn add_layout_elements(
+    tree: &mut css::ElementTree,
+    layout_elements: &mut HashMap<usize, usize>,
+    view_elements: &mut HashMap<usize, usize>,
+    ancestors: &mut Vec<usize>,
+    chain: &mut Vec<usize>,
+    nodes: &[Node],
+    view_nodes: &[Node],
+) {
+    for node in nodes {
+        let parent = chain.last().copied();
+        if is_yield(node) {
+            add_page_elements(tree, view_elements, view_nodes, parent);
+            *ancestors = chain.clone();
+            continue;
+        }
+        match page_element(node) {
+            Some((tag, attributes)) => {
+                let index = tree.add(parent, &tag, attributes);
+                layout_elements.insert(node.range.start, index);
+                chain.push(index);
+                add_layout_elements(
+                    tree,
+                    layout_elements,
+                    view_elements,
+                    ancestors,
+                    chain,
+                    &node.children,
+                    view_nodes,
+                );
+                chain.pop();
+            }
+            None => {
+                if matches!(node.kind, NodeKind::Text(_) | NodeKind::Output(_))
+                    && let Some(parent) = parent
+                {
+                    tree.mark_text(parent);
+                }
+                add_layout_elements(
+                    tree,
+                    layout_elements,
+                    view_elements,
+                    ancestors,
+                    chain,
+                    &node.children,
+                    view_nodes,
+                );
+            }
+        }
+    }
+}
+
 /// What the page's styles were computed for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PageKey {
@@ -2961,6 +3085,9 @@ struct ComputedPage {
     styles: css::Styles,
     /// The element each node puts on the page, by where the node starts.
     elements: HashMap<usize, usize>,
+    /// The element each of the layout's nodes puts on the page, by where the
+    /// node starts in the layout.
+    layout_elements: HashMap<usize, usize>,
     /// The layout's elements around the view, outermost first.
     ancestors: Vec<usize>,
     /// The style the view's top nodes take when it has no layout around it.
@@ -3482,6 +3609,8 @@ enum PropertyTarget {
     Ruby,
     /// A CSS property of the node's style.
     Style(String),
+    /// The element's tag, such as a heading's level.
+    Tag,
 }
 
 /// The inspector's description of a node.
@@ -3517,6 +3646,34 @@ fn group_rank(group: &str) -> usize {
 /// The group of `data-*` attributes: the ones Turbo and Stimulus read, and
 /// any others a node has.
 const DATA_GROUP: &str = "Data";
+
+/// The inspector's list of every CSS rule that matches the element.
+const MATCHED_RULES_GROUP: &str = "CSS Rules";
+
+/// Whether a component just added fills `property` in with a value to
+/// replace: an argument or the text, or the attribute that says where an
+/// element goes or what it shows.
+fn is_placeholder(property: &Property) -> bool {
+    if property.value.is_empty() || property.is_flag() {
+        return false;
+    }
+    match &property.target {
+        PropertyTarget::Argument(ArgumentSlot::Positional(_)) | PropertyTarget::Text => true,
+        PropertyTarget::Attribute(name) => {
+            matches!(name.as_str(), "href" | "src" | "alt" | "action")
+        }
+        _ => false,
+    }
+}
+
+/// A value the inspector offers for a property from what the app has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Choice {
+    /// Text, such as a partial's name, quoted when it's a Ruby argument.
+    Text(String),
+    /// Ruby, such as a route helper, put in ERB when it's an attribute.
+    Ruby(String),
+}
 
 fn is_data_attribute(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("data-")
@@ -3596,6 +3753,16 @@ fn describe_properties(node: &Node) -> Description {
         } => {
             let tag_name = tag.to_ascii_lowercase();
             let mut properties = Vec::new();
+            if HEADINGS.contains(&tag_name.as_str()) {
+                properties.push(Property {
+                    label: "Level".into(),
+                    group: "Properties",
+                    kind: Kind::Choice(HEADINGS),
+                    target: PropertyTarget::Tag,
+                    value: tag_name.clone(),
+                    as_text: true,
+                });
+            }
             let holds_text = match node.children.as_slice() {
                 [child] => matches!(child.kind, NodeKind::Text(_)),
                 [] => node.inner.is_some(),
@@ -3921,8 +4088,34 @@ pub(crate) struct ErbDesigner {
     dark_page: bool,
     palette_open: bool,
     inspector_open: bool,
+    structure_scroll: ScrollHandle,
+    /// The nodes of the Structure panel whose nodes are hidden, by where
+    /// they start.
+    collapsed: HashSet<usize>,
+    /// The pieces of views the user added to the palette.
+    custom_items: Vec<CustomItem>,
+    /// Whether the layout's elements around the view are drawn, dimmed.
+    show_layout: bool,
+    /// Whether the hovered and the selected element show their margin and
+    /// padding.
+    show_box_model: bool,
+    /// Whether elements the page wouldn't show, or shows with no size, are
+    /// drawn so they can be found and selected.
+    show_hidden: bool,
+    /// Whether the layout's nodes are being drawn rather than the view's.
+    drawing_layout: Cell<bool>,
+    /// What the app has that the inspector's lists offer: models, partials,
+    /// Stimulus controllers.
+    facts: project_facts::ProjectFacts,
+    /// The route helpers `config/routes.rb` defines, as `customers_path`.
+    routes: Vec<String>,
+    /// The properties of the node just added that its code fills in with
+    /// placeholders, which Tab goes through.
+    placeholders: Vec<PropertyTarget>,
     _stylesheets_task: Task<()>,
     _refresh_task: Task<()>,
+    _custom_items_task: Task<()>,
+    _facts_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -3951,26 +4144,46 @@ impl ErbDesigner {
             },
         );
         let search = cx.new(|cx| {
-            InputField::new(window, cx, "Search components…").start_icon(IconName::MagnifyingGlass)
+            InputField::new(window, cx, "Search components…")
+                .start_icon(IconName::MagnifyingGlass)
+                .compact()
         });
         let focus_handle = cx.focus_handle();
         let project_subscription = cx.subscribe_in(
             &project,
             window,
             |this, _, event: &project::Event, window, cx| {
-                if let project::Event::WorktreeUpdatedEntries(_, changes) = event
-                    && changes.iter().any(|(path, _, _)| {
-                        let path = path.as_unix_str();
+                if let project::Event::WorktreeUpdatedEntries(_, changes) = event {
+                    let changed = |matches: &dyn Fn(&str) -> bool| {
+                        changes
+                            .iter()
+                            .any(|(path, _, _)| matches(path.as_unix_str()))
+                    };
+                    if changed(&|path| {
                         path.ends_with(".css") || path.contains("app/views/layouts/")
-                    })
-                {
-                    this.load_page_styles(window, cx);
+                    }) {
+                        this.load_page_styles(window, cx);
+                    }
+                    if changed(&|path| {
+                        path.ends_with("db/schema.rb")
+                            || path.ends_with("config/routes.rb")
+                            || path.contains("app/models/")
+                            || path.contains("app/javascript/controllers/")
+                            || (path.contains("app/views/") && path.contains("/_"))
+                    }) {
+                        this.load_facts(window, cx);
+                    }
+                    if changed(&|path| path.ends_with(CUSTOM_ITEMS_FILE)) {
+                        this.load_custom_items(window, cx);
+                    }
                 }
             },
         );
         let property_editor = cx.new(|cx| InputField::new(window, cx, ""));
         let property_filter = cx.new(|cx| {
-            InputField::new(window, cx, "Filter properties…").start_icon(IconName::MagnifyingGlass)
+            InputField::new(window, cx, "Filter properties…")
+                .start_icon(IconName::MagnifyingGlass)
+                .compact()
         });
         let data_name = cx.new(|cx| InputField::new(window, cx, "data-…"));
         let data_value = cx.new(|cx| InputField::new(window, cx, "value"));
@@ -4034,13 +4247,51 @@ impl ErbDesigner {
             dark_page: false,
             palette_open: true,
             inspector_open: true,
+            structure_scroll: ScrollHandle::new(),
+            collapsed: HashSet::default(),
+            custom_items: Vec::new(),
+            show_layout: true,
+            show_box_model: true,
+            show_hidden: true,
+            drawing_layout: Cell::new(false),
+            facts: project_facts::ProjectFacts::default(),
+            routes: Vec::new(),
+            placeholders: Vec::new(),
             _stylesheets_task: Task::ready(()),
             _refresh_task: Task::ready(()),
+            _custom_items_task: Task::ready(()),
+            _facts_task: Task::ready(()),
             _subscriptions: subscriptions,
         };
         this.reparse(window, cx);
         this.load_page_styles(window, cx);
+        this.load_custom_items(window, cx);
+        this.load_facts(window, cx);
         this
+    }
+
+    /// Reads what the inspector's lists offer from the app: its models and
+    /// their columns, partials, Stimulus controllers and routes.
+    fn load_facts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.app_root(cx) else {
+            return;
+        };
+        let facts = project_facts::ProjectFacts::load_root(root.clone(), cx);
+        let fs = self.project.read(cx).fs().clone();
+        self._facts_task = cx.spawn_in(window, async move |this, cx| {
+            let facts = facts.await;
+            let routes = fs
+                .load(&root.join("config/routes.rb"))
+                .await
+                .map(|source| choices::route_helpers(&source))
+                .unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.facts = facts;
+                this.routes = routes;
+                cx.notify();
+            })
+            .log_err();
+        });
     }
 
     fn load_page_styles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4106,15 +4357,30 @@ impl ErbDesigner {
             self.font_names = window.text_system().all_font_names().into_iter().collect();
         }
         let mut tree = css::ElementTree::default();
-        let mut parent = None;
         let mut ancestors = Vec::new();
-        for ancestor in &self.page_styles.ancestors {
-            let index = tree.add(parent, &ancestor.tag, ancestor.attributes.clone());
-            ancestors.push(index);
-            parent = Some(index);
-        }
         let mut elements = HashMap::default();
-        add_page_elements(&mut tree, &mut elements, self.nodes(), parent);
+        let mut layout_elements = HashMap::default();
+        if self.page_styles.layout.is_empty() {
+            let mut parent = None;
+            for ancestor in &self.page_styles.ancestors {
+                let index = tree.add(parent, &ancestor.tag, ancestor.attributes.clone());
+                ancestors.push(index);
+                parent = Some(index);
+            }
+            add_page_elements(&mut tree, &mut elements, self.nodes(), parent);
+        } else {
+            // The layout's elements beside the view are matched too, so
+            // selectors such as `body > header + main` see them.
+            add_layout_elements(
+                &mut tree,
+                &mut layout_elements,
+                &mut elements,
+                &mut ancestors,
+                &mut Vec::new(),
+                &self.page_styles.layout,
+                self.nodes(),
+            );
+        }
         let environment = css::Environment {
             viewport_width: key.width,
             viewport_height: key.height,
@@ -4129,17 +4395,22 @@ impl ErbDesigner {
             key,
             styles,
             elements,
+            layout_elements,
             ancestors,
             root,
         });
     }
 
-    /// The computed style of the element `node` puts on the page.
+    /// The computed style of the element `node` puts on the page: a node of
+    /// the layout while it's being drawn, and of the view otherwise.
     fn element_style(&self, node: &Node) -> Option<&css::ComputedStyle> {
         let page = self.page.as_ref()?;
-        page.styles
-            .computed
-            .get(*page.elements.get(&node.range.start)?)
+        let elements = if self.drawing_layout.get() {
+            &page.layout_elements
+        } else {
+            &page.elements
+        };
+        page.styles.computed.get(*elements.get(&node.range.start)?)
     }
 
     /// What the author stylesheets give `node`.
@@ -4151,6 +4422,18 @@ impl ErbDesigner {
             .get(&node.range.start)
             .and_then(|index| page.styles.applied.get(*index))
             .map(|applied| applied.iter().map(css::Applied::from).collect())
+            .unwrap_or_default()
+    }
+
+    /// The rules that match `node`, the one that wins first.
+    fn matched_rules(&self, node: &Node) -> Vec<css::MatchedRule> {
+        let Some(page) = &self.page else {
+            return Vec::new();
+        };
+        page.elements
+            .get(&node.range.start)
+            .and_then(|index| page.styles.matched.get(*index))
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -4243,6 +4526,7 @@ impl ErbDesigner {
 
     fn select(&mut self, start: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected != start {
+            self.placeholders.clear();
             let applied = self.commit_inspector(window, cx);
             self.selected = start.map(|start| shift(start, &applied));
             self.sync_inspector(window, cx);
@@ -4275,9 +4559,37 @@ impl ErbDesigner {
         Some(PathBuf::from(view_abs_path.get(..index)?))
     }
 
+    /// Opens what the selected node stands for, as a RAD tool opens a
+    /// button's handler: the controller action a control sends the browser
+    /// to, or the route of a link whose controller isn't found, the partial
+    /// a `render` shows; anything else opens its own code.
+    fn open_on_double_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_controller_action(window, cx) {
+            return;
+        }
+        let Some(node) = self.selected_node() else {
+            return;
+        };
+        let view_path = self.view_path(cx);
+        if let Some(call) = node.helper()
+            && let Some(partial) = view_path
+                .as_deref()
+                .and_then(|view_path| smart_tags::partial_path(&call, view_path))
+        {
+            self.open_partial(&partial, window, cx);
+            return;
+        }
+        if let Some(route) = link_route(node) {
+            self.open_route(route, window, cx);
+            return;
+        }
+        self.show_in_code(window, cx);
+    }
+
     /// Opens the controller action the selected control goes to, writing an
-    /// empty one when the controller lacks it. Returns whether the control
-    /// goes to one.
+    /// empty one when the controller lacks it, or the route of a link when
+    /// the app has no such controller. Returns whether the control goes to
+    /// one.
     fn open_controller_action(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(view_path) = self.view_path(cx) else {
             return false;
@@ -4293,6 +4605,7 @@ impl ErbDesigner {
         let Some(app_root) = self.app_root(cx) else {
             return false;
         };
+        let route = self.selected_node().and_then(link_route);
         self.commit_inspector(window, cx);
         let fs = self.project.read(cx).fs().clone();
         let workspace = self.workspace.clone();
@@ -4306,6 +4619,12 @@ impl ErbDesigner {
                     found = Some(path);
                     break;
                 }
+            }
+            if found.is_none()
+                && let Some(route) = route
+            {
+                this.update_in(cx, |this, window, cx| this.open_route(route, window, cx))?;
+                return anyhow::Ok(());
             }
             let Some(controller_path) = found else {
                 let name = target
@@ -4437,6 +4756,20 @@ impl ErbDesigner {
         })
     }
 
+    /// What a component's code depends on when it's put at `target`, or
+    /// where a component added without a place goes.
+    fn insert_context_at(&self, target: Option<DropTarget>, cx: &App) -> InsertContext {
+        let view_path = self.view_path(cx);
+        let target = target.or_else(|| self.default_target());
+        let mut ancestors = target
+            .map(|target| ancestry(self.nodes(), target.node))
+            .unwrap_or_default();
+        if target.is_some_and(|target| target.placement != Placement::Inside) {
+            ancestors.pop();
+        }
+        insert_context(&ancestors, view_path.as_deref())
+    }
+
     fn insert_component(
         &mut self,
         index: usize,
@@ -4458,6 +4791,81 @@ impl ErbDesigner {
                 ..target
             })
             .or_else(|| self.default_target());
+        if component.opens_scaffold_dialog {
+            self.open_scaffold_dialog(target, window, cx);
+        } else {
+            let version = self.document_version;
+            self.insert_snippet(target, component.snippet, window, cx);
+            if self.document_version != version {
+                self.start_placeholders(window, cx);
+            }
+        }
+    }
+
+    /// Opens the first of the values the component just added was written
+    /// with, which Tab goes on to the next of, as a code snippet's
+    /// placeholders: the text of a link, then its path.
+    fn start_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholders = self
+            .inspector
+            .as_ref()
+            .map(|inspector| {
+                inspector
+                    .properties
+                    .iter()
+                    .filter(|property| is_placeholder(property))
+                    .map(|property| (property.group, property.target.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        // The groups start collapsed, and a row is typed in where it shows.
+        self.opened_groups
+            .extend(placeholders.iter().map(|(group, _)| *group));
+        self.placeholders = placeholders.into_iter().map(|(_, target)| target).collect();
+        if let Some(first) = self.placeholders.first().cloned() {
+            self.inspector_open = true;
+            self.start_editing(first, window, cx);
+        }
+    }
+
+    /// Writes the placeholder being typed in and opens the next one, or the
+    /// one before when not `forward`; past the last, goes back to the canvas.
+    fn next_placeholder(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let position = self.editing.as_ref().and_then(|editing| {
+            self.placeholders
+                .iter()
+                .position(|target| target == editing)
+        });
+        let Some(position) = position.filter(|_| self.editor_focused(window, cx)) else {
+            cx.propagate();
+            return;
+        };
+        self.commit_editing(window, cx);
+        let next = if forward {
+            position.checked_add(1)
+        } else {
+            position.checked_sub(1)
+        };
+        match next.and_then(|index| self.placeholders.get(index)).cloned() {
+            Some(target) => self.start_editing(target, window, cx),
+            None if forward => {
+                self.placeholders.clear();
+                self.stop_editing(window, cx);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    /// Puts the code `snippet` writes for where it goes at `target`, or where
+    /// a component added without a place goes.
+    fn insert_snippet(
+        &mut self,
+        target: Option<DropTarget>,
+        snippet: impl FnOnce(&InsertContext) -> String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = self.buffer.read(cx).text();
         let nodes = self.nodes();
         let view_path = self.view_path(cx);
@@ -4471,26 +4879,62 @@ impl ErbDesigner {
                     ancestors.pop();
                 }
                 let context = insert_context(&ancestors, view_path.as_deref());
-                insert(
-                    &text,
-                    Some(node),
-                    target.placement,
-                    &(component.snippet)(&context),
-                )
+                insert(&text, Some(node), target.placement, &snippet(&context))
             }
             None => {
                 let context = insert_context(&[], view_path.as_deref());
-                insert(
-                    &text,
-                    None,
-                    Placement::Inside,
-                    &(component.snippet)(&context),
-                )
+                insert(&text, None, Placement::Inside, &snippet(&context))
             }
         };
         if let Some(edit) = edit {
             self.apply_view_edit(edit, window, cx);
         }
+    }
+
+    /// Asks which model, template and columns to write as Rails' scaffold
+    /// does, and puts the markup at `target`.
+    fn open_scaffold_dialog(
+        &mut self,
+        target: Option<DropTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app_root) = self.app_root(cx) else {
+            self.show_error(
+                "The scaffold reads the app's db/schema.rb, so the view must be in app/views.",
+                cx,
+            );
+            return;
+        };
+        let view_path = self.view_path(cx);
+        let view_model = insert_context(&[], view_path.as_deref())
+            .model
+            .map(|model| camelize(&singularize(model.trim_start_matches('@'))));
+        let partial = view_path
+            .as_deref()
+            .and_then(|path| path.rsplit('/').next())
+            .is_some_and(|name| name.starts_with('_'));
+        let version = self.document_version;
+        let designer = cx.entity().downgrade();
+        let on_insert: Rc<dyn Fn(String, &mut Window, &mut App)> =
+            Rc::new(move |code, window, cx| {
+                designer
+                    .update(cx, |this, cx| {
+                        // The view changed under the dialog, so `target` may
+                        // no longer be where it was.
+                        if this.document_version == version {
+                            this.insert_snippet(target, |_| code, window, cx);
+                        }
+                    })
+                    .log_err();
+            });
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |_, cx| {
+                    ScaffoldDialog::new(app_root, view_model, partial, on_insert, cx)
+                })
+            })
+            .log_err();
     }
 
     fn move_node_to(
@@ -4585,11 +5029,23 @@ impl ErbDesigner {
 
     fn can_drop(&self, source: DragSource, target: DropTarget) -> bool {
         match source {
-            DragSource::Component(_) => true,
+            DragSource::Component(_) | DragSource::Custom(_) => true,
             DragSource::Node(start) => node_at(self.nodes(), start).is_some_and(|node| {
                 !(node.range.start <= target.node && target.node < node.range.end)
             }),
         }
+    }
+
+    /// Starts the search for the node under the pointer, which the nodes
+    /// carry on as they hear the move, and settles it after.
+    fn start_drag_move(&mut self, cx: &mut Context<Self>) {
+        self.drop_candidate = None;
+        let designer = cx.weak_entity();
+        cx.defer(move |cx| {
+            designer
+                .update(cx, |this, cx| this.settle_drop_target(cx))
+                .log_err();
+        });
     }
 
     /// Settles the drop target once every node under the pointer has heard
@@ -4616,6 +5072,7 @@ impl ErbDesigner {
         }
         match dragged.source {
             DragSource::Component(index) => self.insert_component(index, target, window, cx),
+            DragSource::Custom(index) => self.insert_custom_item(index, target, window, cx),
             DragSource::Node(start) => self.move_node_to(start, target, window, cx),
         }
         cx.notify();
@@ -4755,6 +5212,21 @@ impl ErbDesigner {
         let text = self.buffer.read(cx).text();
         let node = node_at(self.nodes(), inspector.node_start)?;
         let value = value.to_string();
+        if property.target == PropertyTarget::Tag {
+            let level = value.trim().to_ascii_lowercase();
+            if !HEADINGS.contains(&level.as_str()) {
+                self.show_error("A heading's level is one of h1 to h6.", cx);
+                if self.editing.as_ref() == Some(&property.target) {
+                    self.property_editor
+                        .update(cx, |input, cx| input.set_text(&property.value, window, cx));
+                }
+                return None;
+            }
+            if let Some(edit) = rename_element(&text, node, &level) {
+                self.apply_view_edit(edit, window, cx);
+            }
+            return None;
+        }
         let edit = match &property.target {
             PropertyTarget::Attribute(name) if property.kind == Kind::Flag => {
                 set_flag_attribute(&text, node, name, value == "true")
@@ -4781,6 +5253,8 @@ impl ErbDesigner {
                         &css::set_declaration(&styling.style, name, &value),
                     )
                 }),
+            // Renaming takes two edits, so it was made above.
+            PropertyTarget::Tag => None,
         };
         let Some(edit) = edit else {
             if let PropertyTarget::Argument(ArgumentSlot::Positional(_)) = property.target {
@@ -4916,6 +5390,7 @@ impl ErbDesigner {
         self.select(Some(start), window, cx);
         let stands_alone = self.selected_node().is_some_and(Node::stands_alone);
         let focus_handle = self.focus_handle.clone();
+        let designer = cx.weak_entity();
         let menu = ContextMenu::build(window, cx, move |menu, _, _| {
             menu.context(focus_handle)
                 .action("Show in Code", ShowElementInCode.boxed_clone())
@@ -4924,9 +5399,139 @@ impl ErbDesigner {
                     menu.separator()
                         .action("Duplicate", DuplicateElement.boxed_clone())
                         .action("Delete", DeleteElement.boxed_clone())
+                        .separator()
+                        .entry("Add to Palette", None, move |window, cx| {
+                            designer
+                                .update(cx, |this, cx| this.add_selected_to_palette(window, cx))
+                                .log_err();
+                        })
                 })
         });
         self.show_menu(menu, position, window, cx);
+    }
+
+    fn deploy_custom_item_menu(
+        &mut self,
+        index: usize,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let designer = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+            menu.entry("Remove from Palette", None, move |window, cx| {
+                designer
+                    .update(cx, |this, cx| {
+                        let mut items = this.custom_items.clone();
+                        if index < items.len() {
+                            items.remove(index);
+                            this.save_custom_items(items, window, cx);
+                        }
+                    })
+                    .log_err();
+            })
+        });
+        self.show_menu(menu, position, window, cx);
+    }
+
+    /// The file the items the user added to the palette are kept in, in the
+    /// app, so they're the project's.
+    fn custom_items_path(&self, cx: &App) -> Option<PathBuf> {
+        Some(self.app_root(cx)?.join(CUSTOM_ITEMS_FILE))
+    }
+
+    fn load_custom_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.custom_items_path(cx) else {
+            return;
+        };
+        let fs = self.project.read(cx).fs().clone();
+        self._custom_items_task = cx.spawn_in(window, async move |this, cx| {
+            // The file is only there once an item has been added.
+            let items = match fs.load(&path).await {
+                Ok(text) => parse_custom_items(&text),
+                Err(_) => Vec::new(),
+            };
+            this.update(cx, |this, cx| {
+                this.custom_items = items;
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    fn save_custom_items(
+        &mut self,
+        items: Vec<CustomItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.custom_items_path(cx) else {
+            self.show_error(
+                "The palette is kept in the app, and this view isn't in one.",
+                cx,
+            );
+            return;
+        };
+        self.custom_items = items.clone();
+        cx.notify();
+        let fs = self.project.read(cx).fs().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = async {
+                if let Some(directory) = path.parent() {
+                    fs.create_dir(directory).await?;
+                }
+                fs.atomic_write(path.clone(), write_custom_items(&items))
+                    .await
+            }
+            .await;
+            if let Err(error) = saved {
+                this.update(cx, |this, cx| {
+                    this.show_error(format!("Couldn't save the palette: {error}"), cx)
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Adds the selected node's code to the palette, to add again.
+    fn add_selected_to_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node) = self.selected_node() else {
+            return;
+        };
+        let text = self.buffer.read(cx).text();
+        let mut items = self.custom_items.clone();
+        let item = CustomItem {
+            name: custom_item_name(&node_label(node), &items),
+            code: node_source(&text, node),
+        };
+        items.push(item);
+        self.palette_open = true;
+        self.save_custom_items(items, window, cx);
+    }
+
+    fn insert_custom_item(
+        &mut self,
+        index: usize,
+        target: Option<DropTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.custom_items.get(index).cloned() else {
+            return;
+        };
+        if let Err(error) = &self.document {
+            self.show_error(self.unreadable_message(error), cx);
+            return;
+        }
+        let applied = self.commit_inspector(window, cx);
+        let target = target
+            .map(|target| DropTarget {
+                node: shift(target.node, &applied),
+                ..target
+            })
+            .or_else(|| self.default_target());
+        self.insert_snippet(target, move |_| item.code, window, cx);
     }
 
     /// Opens the smart tag of the node at `start`, once the columns of its
@@ -4944,30 +5549,38 @@ impl ErbDesigner {
         };
         let start = node.range.start;
         let view_path = self.view_path(cx);
-        let model_class = form_parts(node)
-            .and_then(|(_, model)| model)
-            .map(|model| camelize(&singularize(model.trim_start_matches('@'))));
-        let partial = node
-            .helper()
-            .zip(view_path.as_deref())
-            .and_then(|(call, view_path)| partial_path(&call, view_path));
+        let reads = smart_tag_reads(&ancestry(self.nodes(), start), view_path.as_deref());
         let app_root = self.app_root(cx);
         let fs = self.project.read(cx).fs().clone();
         let version = self.document_version;
         cx.spawn_in(window, async move |this, cx| {
-            let mut columns = Vec::new();
-            let mut partial_exists = false;
+            let mut facts = SmartTagFacts::default();
             if let Some(app_root) = &app_root {
-                if let Some(class) = &model_class {
-                    columns = project_facts::model_columns(&fs, app_root, class).await;
+                facts.rails_major_version =
+                    project_facts::read_rails_major_version(&fs, app_root).await;
+                if let Some(class) = &reads.model {
+                    facts.columns = project_facts::model_columns(&fs, app_root, class).await;
                 }
-                if let Some(partial) = &partial {
-                    partial_exists = fs.is_file(&partial_file(app_root, partial)).await;
+                if let Some(partial) = &reads.partial {
+                    let path = partial_file(app_root, partial);
+                    facts.partial_source = fs.load(&path).await.ok();
+                    facts.partial_exists = facts.partial_source.is_some();
+                }
+                if let Some(controller) = &reads.controller {
+                    facts.controller_source = fs.load(&app_root.join(controller)).await.ok();
+                }
+                if reads.stimulus_controllers {
+                    facts.stimulus_controllers =
+                        stimulus_controllers(&fs, &app_root.join("app/javascript/controllers"))
+                            .await;
+                }
+                if reads.images {
+                    facts.images = images(&fs, &app_root.join("app/assets/images")).await;
                 }
             }
             this.update_in(cx, |this, window, cx| {
                 if this.document_version == version {
-                    this.show_smart_tag(start, position, &columns, partial_exists, window, cx);
+                    this.show_smart_tag(start, position, &facts, window, cx);
                 }
             })
         })
@@ -4978,21 +5591,13 @@ impl ErbDesigner {
         &mut self,
         start: usize,
         position: gpui::Point<Pixels>,
-        columns: &[(String, String)],
-        partial_exists: bool,
+        facts: &SmartTagFacts,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let text = self.buffer.read(cx).text();
         let view_path = self.view_path(cx);
-        let tag = smart_tag(
-            &text,
-            self.nodes(),
-            start,
-            view_path.as_deref(),
-            columns,
-            partial_exists,
-        );
+        let tag = smart_tag(&text, self.nodes(), start, view_path.as_deref(), facts);
         let version = self.document_version;
         let designer = cx.entity().downgrade();
         let focus_handle = self.focus_handle.clone();
@@ -5008,25 +5613,25 @@ impl ErbDesigner {
         };
         let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
             menu = menu.context(focus_handle);
-            if tag.tasks.is_empty() && tag.fields.is_empty() {
-                return menu.label("Nothing to add here");
+            if tag.entries.is_empty() {
+                return menu.label("Nothing to do here");
             }
-            if !tag.fields.is_empty() {
-                let fields = tag.fields.clone();
-                let designer = designer.clone();
-                menu = menu.submenu("Add Field", move |mut menu, _, _| {
-                    for (column, edit) in &fields {
-                        menu = menu.entry(
-                            column.clone(),
-                            None,
-                            entry(&designer, SmartTask::Edit(edit.clone())),
-                        );
+            for smart_entry in tag.entries {
+                match smart_entry {
+                    SmartEntry::Task(label, task) => {
+                        menu = menu.entry(label, None, entry(&designer, task));
                     }
-                    menu
-                });
-            }
-            for (label, task) in tag.tasks {
-                menu = menu.entry(label, None, entry(&designer, task));
+                    SmartEntry::Submenu(label, items) => {
+                        let designer = designer.clone();
+                        menu = menu.submenu(label, move |mut menu, _, _| {
+                            for (label, task) in &items {
+                                menu =
+                                    menu.entry(label.clone(), None, entry(&designer, task.clone()));
+                            }
+                            menu
+                        });
+                    }
+                }
             }
             menu
         });
@@ -5049,7 +5654,267 @@ impl ErbDesigner {
             }
             SmartTask::OpenPartial(partial) => self.open_partial(&partial, window, cx),
             SmartTask::Edit(edit) => self.apply_view_edit(edit, window, cx),
+            SmartTask::ExtractPartial(start) => self.extract_to_partial(start, window, cx),
+            SmartTask::MoveTextToLocale(start) => self.move_text_to_locale(start, window, cx),
+            SmartTask::PermitFields {
+                controller,
+                model,
+                fields,
+            } => {
+                let Some(app_root) = self.app_root(cx) else {
+                    return;
+                };
+                self.open_app_file(
+                    app_root.join(controller),
+                    move |source| {
+                        let (range, new_text) = smart_tags::permit_edit(source, &model, &fields)?;
+                        let cursor = range.start + new_text.len();
+                        Some((Some((range, new_text)), cursor))
+                    },
+                    window,
+                    cx,
+                )
+                .detach_and_log_err(cx);
+            }
+            SmartTask::GoToRoute(name) => self.open_route(name, window, cx),
+            SmartTask::AddValidation { model, attribute } => {
+                self.add_validation(&model, attribute, window, cx)
+            }
         }
+    }
+
+    /// Opens `config/routes.rb` where it defines the route named `name`.
+    fn open_route(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(app_root) = self.app_root(cx) else {
+            return;
+        };
+        self.open_app_file(
+            app_root.join("config/routes.rb"),
+            move |source| Some((None, smart_tags::route_offset(source, &name)?)),
+            window,
+            cx,
+        )
+        .detach_and_log_err(cx);
+    }
+
+    /// Opens the app's file at `path`, makes the edit `change` gives for its
+    /// text, and puts the cursor where it says, in the text after the edit.
+    /// Resolves to the file's editor.
+    fn open_app_file(
+        &mut self,
+        path: PathBuf,
+        change: impl FnOnce(&str) -> Option<(Option<(Range<usize>, String)>, usize)> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<Option<Entity<Editor>>>> {
+        let workspace = self.workspace.clone();
+        let fs = self.project.read(cx).fs().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if !fs.is_file(&path).await {
+                let name = path.to_string_lossy().to_string();
+                this.update(cx, |this, cx| {
+                    this.show_error(format!("{name} doesn't exist."), cx)
+                })?;
+                return Ok(None);
+            }
+            let item = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(
+                        path,
+                        OpenOptions {
+                            focus: Some(true),
+                            ..Default::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })?
+                .await?;
+            let Some(editor) = item.downcast::<Editor>() else {
+                return Ok(None);
+            };
+            editor.update_in(cx, |editor, window, cx| {
+                let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+                    return;
+                };
+                let source = buffer.read(cx).text();
+                let Some((edit, cursor)) = change(&source) else {
+                    return;
+                };
+                if let Some((range, new_text)) = edit {
+                    buffer.update(cx, |buffer, cx| buffer.edit([(range, new_text)], None, cx));
+                }
+                let cursor = buffer.read(cx).offset_to_point(cursor);
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::center()),
+                    window,
+                    cx,
+                    |selections| selections.select_ranges([cursor..cursor]),
+                );
+            })?;
+            Ok(Some(editor))
+        })
+    }
+
+    /// Opens the model `model` and the dialog for a validation of
+    /// `attribute` in it.
+    fn add_validation(
+        &mut self,
+        model: &str,
+        attribute: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app_root) = self.app_root(cx) else {
+            return;
+        };
+        let opened = self.open_app_file(
+            app_root.join(smart_tags::model_file(model)),
+            |_| Some((None, 0)),
+            window,
+            cx,
+        );
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let Some(editor) = opened.await? else {
+                return anyhow::Ok(());
+            };
+            workspace.update_in(cx, |workspace, window, cx| {
+                ValidationDialog::toggle_for_attribute(
+                    editor.downgrade(),
+                    &attribute,
+                    workspace,
+                    window,
+                    cx,
+                )
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Moves the node at `start` into a new partial in the view's folder,
+    /// named after it, and renders the partial in its place.
+    fn extract_to_partial(&mut self, start: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(view_path), Some(app_root)) = (self.view_path(cx), self.app_root(cx)) else {
+            return;
+        };
+        let text = self.buffer.read(cx).text();
+        let nodes = self.nodes();
+        let Some(node) = node_at(nodes, start) else {
+            return;
+        };
+        let base = smart_tags::partial_name_for(node);
+        let Some((content, _)) = smart_tags::extract_partial(&text, nodes, start, &base) else {
+            return;
+        };
+        let fs = self.project.read(cx).fs().clone();
+        let version = self.document_version;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut number = 1;
+            let (name, path) = loop {
+                let name = if number == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}_{number}")
+                };
+                let Some(partial) = smart_tags::partial_in_view_folder(&view_path, &name) else {
+                    return anyhow::Ok(());
+                };
+                let path = partial_file(&app_root, &partial);
+                if !fs.is_file(&path).await {
+                    break (name, path);
+                }
+                number += 1;
+            };
+            if let Some(folder) = path.parent() {
+                fs.create_dir(folder).await?;
+            }
+            fs.atomic_write(path, content).await?;
+            this.update_in(cx, |this, window, cx| {
+                if this.document_version != version {
+                    return;
+                }
+                let text = this.buffer.read(cx).text();
+                if let Some((_, edit)) =
+                    smart_tags::extract_partial(&text, this.nodes(), start, &name)
+                {
+                    this.apply_view_edit(edit, window, cx);
+                }
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Moves the text of the node at `start` into `config/locales/en.yml`,
+    /// under the view's scope, and translates it in its place.
+    fn move_text_to_locale(&mut self, start: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(view_path), Some(app_root)) = (self.view_path(cx), self.app_root(cx)) else {
+            return;
+        };
+        let Some(scope) = smart_tags::locale_scope(&view_path) else {
+            return;
+        };
+        let Some((_, value)) = node_at(self.nodes(), start).and_then(smart_tags::locale_text)
+        else {
+            return;
+        };
+        let path = app_root.join("config/locales/en.yml");
+        let fs = self.project.read(cx).fs().clone();
+        let version = self.document_version;
+        cx.spawn_in(window, async move |this, cx| {
+            let source = fs.load(&path).await.unwrap_or_default();
+            let base = smart_tags::locale_key(&value);
+            let mut number = 1;
+            let key = loop {
+                let key = if number == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}_{number}")
+                };
+                match locale_editor::translation(&source, "en", &format!("{scope}.{key}")) {
+                    Some(existing) if existing != value => number += 1,
+                    _ => break key,
+                }
+            };
+            let updated = match locale_editor::with_translation(
+                &source,
+                "en",
+                &format!("{scope}.{key}"),
+                &value,
+            ) {
+                Ok(updated) => updated,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.show_error(error, cx))?;
+                    return anyhow::Ok(());
+                }
+            };
+            if let Some(folder) = path.parent() {
+                fs.create_dir(folder).await?;
+            }
+            fs.atomic_write(path, updated).await?;
+            this.update_in(cx, |this, window, cx| {
+                if this.document_version != version {
+                    return;
+                }
+                let Some((range, _)) =
+                    node_at(this.nodes(), start).and_then(smart_tags::locale_text)
+                else {
+                    return;
+                };
+                this.apply_view_edit(
+                    ViewEdit {
+                        edits: vec![(range, format!("<%= t(\".{key}\") %>"))],
+                        select: Some(start),
+                    },
+                    window,
+                    cx,
+                );
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     /// Opens the partial at `partial` under `app/views`, writing an empty one
@@ -5112,11 +5977,105 @@ impl ErbDesigner {
 
     // Rendering: the palette
 
-    fn render_palette(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The palette's items, under the headings of their sections.
+    fn render_palette(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = cx.theme().colors().clone();
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         let designer = cx.entity_id();
+        let context = self.insert_context_at(self.selection_target(), cx);
+        let in_form = InsertContext {
+            form: Some("form".to_string()),
+            ..context.clone()
+        };
+        // What's dropped in the code editor can't know the form it goes in.
+        let code_context = InsertContext {
+            form: None,
+            ..context.clone()
+        };
         let mut items = Vec::new();
+        let custom_items = self
+            .custom_items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| query.is_empty() || item.name.to_lowercase().contains(&query))
+            .collect::<Vec<_>>();
+        if !custom_items.is_empty() {
+            items.push(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .pt_2()
+                    .pb_0p5()
+                    .child(
+                        Label::new("My Components")
+                            .size(LabelSize::Small)
+                            .weight(FontWeight::SEMIBOLD)
+                            .color(Color::Muted),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Label::new(custom_items.len().to_string())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (index, item) in custom_items {
+            let label = SharedString::from(item.name.clone());
+            items.push(
+                h_flex()
+                    .id(("erb-custom-component", index))
+                    .w_full()
+                    .gap_1p5()
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_grab()
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .child(
+                        Icon::new(IconName::Star)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(label.clone())
+                            .size(LabelSize::Small)
+                            .buffer_font(cx)
+                            .truncate(),
+                    )
+                    .tooltip(code_tooltip(
+                        "Drag onto the view or into code, or double-click to add after the selection. Right-click to remove it.",
+                        Some(item.code.clone()),
+                    ))
+                    .on_drag(
+                        DraggedText {
+                            text: item.code.clone().into(),
+                            source: designer,
+                            item: COMPONENTS.len() + index,
+                        },
+                        move |_, _, _, cx| {
+                            cx.new(|_| DragPreview {
+                                label: label.clone(),
+                            })
+                        },
+                    )
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            let target = this.selection_target();
+                            this.insert_custom_item(index, target, window, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.deploy_custom_item_menu(index, event.position, window, cx);
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
         for section in Section::ALL {
             let components = COMPONENTS
                 .iter()
@@ -5178,6 +6137,20 @@ impl ErbDesigner {
             }
             for (index, component) in components {
                 let label = SharedString::from(component.name);
+                let code = (component.snippet)(&context);
+                // A field outside a form is written as its `_tag` helper,
+                // which doesn't fill in from a record.
+                let outside_form = context.form.is_none()
+                    && !component.opens_scaffold_dialog
+                    && (component.snippet)(&in_form) != code;
+                let description = if component.opens_scaffold_dialog {
+                    "Drag onto the view, or double-click, to write a model's form, list or details as Rails' scaffold does."
+                } else if outside_form {
+                    "Not in a form: adds the field's _tag helper. Select something in a form_with to add the form builder's field."
+                } else {
+                    "Drag onto the view, or double-click to add after the selection."
+                };
+                let preview = (!component.opens_scaffold_dialog).then_some(code);
                 items.push(
                     h_flex()
                         .id(("erb-component", index))
@@ -5188,6 +6161,7 @@ impl ErbDesigner {
                         .rounded_sm()
                         .cursor_grab()
                         .hover(|style| style.bg(colors.ghost_element_hover))
+                        .when(outside_form, |item| item.opacity(0.5))
                         .child(
                             Icon::new(component.icon)
                                 .size(IconSize::Small)
@@ -5198,13 +6172,12 @@ impl ErbDesigner {
                                 .size(LabelSize::Small)
                                 .buffer_font(cx),
                         )
-                        .tooltip(Tooltip::text(
-                            "Drag onto the view, or double-click to add after the selection.",
-                        ))
+                        .tooltip(code_tooltip(description, preview))
                         .on_drag(
-                            DesignerDrag {
-                                designer,
-                                source: DragSource::Component(index),
+                            DraggedText {
+                                text: (component.snippet)(&code_context).into(),
+                                source: designer,
+                                item: index,
                             },
                             move |_, _, _, cx| {
                                 cx.new(|_| DragPreview {
@@ -5234,6 +6207,12 @@ impl ErbDesigner {
                     .into_any_element(),
             );
         }
+        items
+    }
+
+    /// The palette, on the right as Delphi's Tool Palette is.
+    fn render_palette_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors().clone();
         v_flex()
             .relative()
             .flex_none()
@@ -5241,29 +6220,232 @@ impl ErbDesigner {
             .h_full()
             .min_h_0()
             .child(self.resize_handle(SidePanel::Palette, cx))
+            .border_l_1()
+            .border_color(colors.border_variant)
+            .child(panel_title("Components"))
+            .child(div().flex_none().px_1p5().pb_1().child(self.search.clone()))
+            .child(scrolling_list(
+                "erb-palette",
+                &self.palette_scroll,
+                self.render_palette(cx),
+                window,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// The Structure view above the Object Inspector, on the left as in
+    /// Delphi.
+    fn render_left_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors().clone();
+        v_flex()
+            .relative()
+            .flex_none()
+            .w(self.inspector_width)
+            .h_full()
+            .min_h_0()
+            .child(self.resize_handle(SidePanel::Inspector, cx))
             .border_r_1()
             .border_color(colors.border_variant)
-            .child(div().flex_none().p_2().child(self.search.clone()))
-            // The scrollbar goes on a wrapper rather than on the list: on the
-            // list it would scroll with the items and count toward their height.
             .child(
-                div()
+                v_flex()
+                    .flex_none()
+                    .h(relative(0.35))
+                    .min_h_0()
+                    .border_b_1()
+                    .border_color(colors.border_variant)
+                    .child(panel_title("Structure"))
+                    .child(scrolling_list(
+                        "erb-structure",
+                        &self.structure_scroll,
+                        self.render_structure(cx),
+                        window,
+                        cx,
+                    )),
+            )
+            .child(
+                v_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        v_flex()
-                            .id("erb-palette")
-                            .size_full()
-                            .px_2()
-                            .pb_2()
-                            .gap_0p5()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.palette_scroll)
-                            .children(items),
-                    )
-                    .vertical_scrollbar_for(&self.palette_scroll, window, cx),
+                    .child(panel_title("Object Inspector"))
+                    .child(self.render_inspector(window, cx)),
             )
             .into_any_element()
+    }
+
+    /// The view's nodes as a tree, which selects, opens and closes them, and
+    /// takes drags to move them, as Delphi's Structure view does.
+    fn render_structure(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        self.structure_rows(self.nodes(), 0, &mut rows, cx);
+        if rows.is_empty() {
+            rows.push(
+                Label::new("The view is empty.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    fn structure_rows(
+        &self,
+        nodes: &[Node],
+        depth: usize,
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let colors = cx.theme().colors().clone();
+        let shown =
+            |node: &&Node| !matches!(&node.kind, NodeKind::Text(text) if text.trim().is_empty());
+        for node in nodes.iter().filter(shown) {
+            let start = node.range.start;
+            let has_children = node.children.iter().any(|child| shown(&child));
+            let open = has_children && !self.collapsed.contains(&start);
+            let selected = self.selected == Some(start);
+            let dragging = cx.has_active_drag();
+            let target = self
+                .drop_target
+                .filter(|target| dragging && target.node == start);
+            let accepts_inside = node.inner.is_some();
+            let branch = matches!(node.kind, NodeKind::Branch(_));
+            let label = SharedString::from(node_label(node));
+            let designer = cx.entity_id();
+            let chevron = div()
+                .id(("erb-structure-toggle", start))
+                .flex_none()
+                .size(px(14.))
+                .when(has_children, |toggle| {
+                    toggle
+                        .cursor_pointer()
+                        .child(
+                            Icon::new(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !this.collapsed.remove(&start) {
+                                this.collapsed.insert(start);
+                            }
+                            cx.notify();
+                        }))
+                });
+            rows.push(
+                h_flex()
+                    .id(("erb-structure-row", start))
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .gap_1()
+                    .pl(px(depth as f32 * 12.))
+                    .pr_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .when(selected, |row| row.bg(colors.ghost_element_selected))
+                    .when(!selected, |row| {
+                        row.hover(|row| row.bg(colors.ghost_element_hover))
+                    })
+                    .when(
+                        target.is_some_and(|target| target.placement == Placement::Inside),
+                        |row| row.bg(colors.drop_target_background),
+                    )
+                    .child(chevron)
+                    .child(
+                        Icon::new(node_icon(node))
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(label.clone())
+                            .size(LabelSize::Small)
+                            .buffer_font(cx)
+                            .truncate(),
+                    )
+                    .when_some(
+                        target.filter(|target| target.placement != Placement::Inside),
+                        |row, target| {
+                            row.child(
+                                div()
+                                    .absolute()
+                                    .left(px(depth as f32 * 12.))
+                                    .right_0()
+                                    .h(px(2.))
+                                    .bg(colors.text_accent)
+                                    .when(target.placement == Placement::After, |line| {
+                                        line.bottom_0()
+                                    })
+                                    .when(target.placement == Placement::Before, |line| {
+                                        line.top_0()
+                                    }),
+                            )
+                        },
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered = Some(start);
+                        } else if this.hovered == Some(start) {
+                            this.hovered = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        this.select(Some(start), window, cx);
+                        if event.click_count() >= 2 {
+                            this.show_in_code(window, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.deploy_context_menu(start, event.position, window, cx);
+                        }),
+                    )
+                    .when(node.stands_alone(), |row| {
+                        row.on_drag(
+                            DesignerDrag {
+                                designer,
+                                source: DragSource::Node(start),
+                            },
+                            move |_, _, _, cx| {
+                                cx.new(|_| DragPreview {
+                                    label: label.clone(),
+                                })
+                            },
+                        )
+                    })
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<DesignerDrag>, _, cx| {
+                            let dragged = event.drag(cx).clone();
+                            this.drag_over(dragged, start, accepts_inside, branch, event, cx);
+                        },
+                    ))
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<DraggedText>, _, cx| {
+                            let dragged = palette_drag(event.drag(cx));
+                            this.drag_over(dragged, start, accepts_inside, branch, event, cx);
+                        },
+                    ))
+                    .on_drop(cx.listener(|this, dragged: &DesignerDrag, window, cx| {
+                        this.drop_dragged(dragged, window, cx)
+                    }))
+                    .on_drop(cx.listener(|this, dragged: &DraggedText, window, cx| {
+                        this.drop_dragged(&palette_drag(dragged), window, cx)
+                    }))
+                    .into_any_element(),
+            );
+            if open {
+                self.structure_rows(&node.children, depth + 1, rows, cx);
+            }
+        }
     }
 
     // Rendering: the canvas
@@ -5362,11 +6544,17 @@ impl ErbDesigner {
                                 this.select(None, window, cx);
                             }))
                             .when(readable, |canvas| {
-                                canvas.on_drop(cx.listener(
-                                    |this, dragged: &DesignerDrag, window, cx| {
-                                        this.drop_dragged(dragged, window, cx)
-                                    },
-                                ))
+                                canvas
+                                    .on_drop(cx.listener(
+                                        |this, dragged: &DesignerDrag, window, cx| {
+                                            this.drop_dragged(dragged, window, cx)
+                                        },
+                                    ))
+                                    .on_drop(cx.listener(
+                                        |this, dragged: &DraggedText, window, cx| {
+                                            this.drop_dragged(&palette_drag(dragged), window, cx)
+                                        },
+                                    ))
                             })
                             .child(content),
                     )
@@ -5425,9 +6613,9 @@ impl ErbDesigner {
         let palette_toggle = IconButton::new(
             "erb-toggle-palette",
             if self.palette_open {
-                IconName::ThreadsSidebarLeftOpen
+                IconName::ThreadsSidebarRightOpen
             } else {
-                IconName::ThreadsSidebarLeftClosed
+                IconName::ThreadsSidebarRightClosed
             },
         )
         .icon_size(IconSize::Small)
@@ -5444,17 +6632,17 @@ impl ErbDesigner {
         let inspector_toggle = IconButton::new(
             "erb-toggle-inspector",
             if self.inspector_open {
-                IconName::ThreadsSidebarRightOpen
+                IconName::ThreadsSidebarLeftOpen
             } else {
-                IconName::ThreadsSidebarRightClosed
+                IconName::ThreadsSidebarLeftClosed
             },
         )
         .icon_size(IconSize::Small)
         .toggle_state(self.inspector_open)
         .tooltip(Tooltip::text(if self.inspector_open {
-            "Hide Object Inspector"
+            "Hide Structure and Object Inspector"
         } else {
-            "Show Object Inspector"
+            "Show Structure and Object Inspector"
         }))
         .on_click(cx.listener(|this, _, _, cx| {
             this.inspector_open = !this.inspector_open;
@@ -5482,7 +6670,7 @@ impl ErbDesigner {
             .gap_1()
             .border_b_1()
             .border_color(colors.border_variant)
-            .child(palette_toggle)
+            .child(inspector_toggle)
             .child(
                 h_flex()
                     .flex_1()
@@ -5491,8 +6679,65 @@ impl ErbDesigner {
                     .overflow_x_hidden()
                     .children(parts),
             )
+            .child(self.render_visual_aids(cx))
             .child(dark_switch)
-            .child(inspector_toggle)
+            .child(palette_toggle)
+            .into_any_element()
+    }
+
+    /// The menu of what the canvas draws besides the page, as Visual
+    /// Studio's Visual Aids: the layout around the view, margins and
+    /// padding, and the elements the page doesn't show.
+    fn render_visual_aids(&self, cx: &mut Context<Self>) -> AnyElement {
+        let designer = cx.weak_entity();
+        PopoverMenu::new("erb-visual-aids")
+            .menu(move |window, cx| {
+                let designer = designer.clone();
+                let (layout, box_model, hidden) = designer
+                    .read_with(cx, |this, _| {
+                        (this.show_layout, this.show_box_model, this.show_hidden)
+                    })
+                    .ok()?;
+                let toggle = move |change: fn(&mut ErbDesigner)| {
+                    let designer = designer.clone();
+                    move |_: &mut Window, cx: &mut App| {
+                        designer
+                            .update(cx, |this, cx| {
+                                change(this);
+                                cx.notify();
+                            })
+                            .log_err();
+                    }
+                };
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.toggleable_entry(
+                        "Layout Around the View",
+                        layout,
+                        IconPosition::Start,
+                        None,
+                        toggle(|this| this.show_layout = !this.show_layout),
+                    )
+                    .toggleable_entry(
+                        "Margin and Padding",
+                        box_model,
+                        IconPosition::Start,
+                        None,
+                        toggle(|this| this.show_box_model = !this.show_box_model),
+                    )
+                    .toggleable_entry(
+                        "Hidden and Empty Elements",
+                        hidden,
+                        IconPosition::Start,
+                        None,
+                        toggle(|this| this.show_hidden = !this.show_hidden),
+                    )
+                }))
+            })
+            .trigger_with_tooltip(
+                IconButton::new("erb-visual-aids-button", IconName::Eye).icon_size(IconSize::Small),
+                Tooltip::text("Visual Aids"),
+            )
+            .anchor(Anchor::TopRight)
             .into_any_element()
     }
 
@@ -5518,6 +6763,18 @@ impl ErbDesigner {
         let Some(page) = &self.page else {
             return div().into_any_element();
         };
+        // The layout's own nodes are drawn around the view, dimmed and out
+        // of reach, as Web Forms drew a master page around its content.
+        if self.show_layout && !page.layout_elements.is_empty() {
+            self.drawing_layout.set(true);
+            let flow = Flow {
+                parent: &page.root,
+                width: page.key.width,
+            };
+            let content = self.render_children(&self.page_styles.layout, flow, cx);
+            self.drawing_layout.set(false);
+            return div().children(content).into_any_element();
+        }
         let ancestors = page
             .ancestors
             .iter()
@@ -5673,7 +6930,13 @@ impl ErbDesigner {
             })
             .when(style.opacity < 1., |element| element.opacity(style.opacity))
             // Hidden elements show faded, so they can still be selected.
-            .when(!style.visible, |element| element.opacity(0.35))
+            .when(
+                self.show_hidden && (!style.visible || style.opacity < 0.05),
+                |element| element.opacity(0.35),
+            )
+            .when(!self.show_hidden && !style.visible, |element| {
+                element.opacity(0.)
+            })
             .text_color(Hsla::from(style.color))
             .font_family(self.font_family(&style.font_family, cx))
             .text_size(px(style.font_size))
@@ -5707,6 +6970,10 @@ impl ErbDesigner {
     fn is_inline_level(&self, node: &Node) -> bool {
         if let Some(style) = self.element_style(node) {
             return style.display.is_inline_level();
+        }
+        // The view a layout yields to is laid out as a block of its own.
+        if self.drawing_layout.get() && is_yield(node) {
+            return false;
         }
         match &node.kind {
             NodeKind::Text(_) | NodeKind::Code(_) | NodeKind::Comment(_) => true,
@@ -5803,6 +7070,7 @@ impl ErbDesigner {
             |this, node| {
                 this.element_style(node).is_none()
                     && !matches!(node.kind, NodeKind::Block { .. } | NodeKind::Branch(_))
+                    && !(this.drawing_layout.get() && is_yield(node))
             },
             cx,
         )
@@ -5852,8 +7120,25 @@ impl ErbDesigner {
         ordinal: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let drawing_layout = self.drawing_layout.get();
+        if drawing_layout && is_yield(node) {
+            self.drawing_layout.set(false);
+            let view = layout_box(flow.parent, flow.width, div())
+                .w_full()
+                .children(self.render_children(self.nodes(), flow, cx))
+                .into_any_element();
+            self.drawing_layout.set(true);
+            return view;
+        }
         if let Some(style) = self.element_style(node) {
             return self.render_element(node, style, flow, ordinal, cx);
+        }
+        // Code and comments put nothing on the page, as Visual Studio hides
+        // non-visual controls.
+        if (drawing_layout || !self.show_hidden)
+            && matches!(node.kind, NodeKind::Code(_) | NodeKind::Comment(_))
+        {
+            return div().into_any_element();
         }
         match &node.kind {
             NodeKind::Text(text) => {
@@ -5895,7 +7180,11 @@ impl ErbDesigner {
         ordinal: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let drawing_layout = self.drawing_layout.get();
         if style.display == css::Display::None {
+            if drawing_layout || !self.show_hidden {
+                return div().into_any_element();
+            }
             return self.render_hidden(node, cx);
         }
         if node.tag().as_deref() == Some("br") {
@@ -5911,25 +7200,40 @@ impl ErbDesigner {
             None => {
                 // An empty element would have no size to select it or drop
                 // components into by.
-                let empty = node.children.is_empty()
+                let empty = self.show_hidden
+                    && !drawing_layout
+                    && node.children.is_empty()
                     && node.inner.is_some()
-                    && !style.display.is_inline_level()
                     && style.height == css::Dimension::Auto
                     && style.min_height == css::Dimension::Auto;
+                let inline = style.display.is_inline_level();
                 let colors = cx.theme().colors().clone();
                 element
                     .children(self.render_children(&node.children, inner, cx))
                     .when(empty, |element| {
-                        element.min_h(px(24.)).child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .border_1()
-                                .border_dashed()
-                                .border_color(colors.border_variant),
-                        )
+                        element
+                            .when(!inline, |element| element.min_h(px(24.)))
+                            .when(inline, |element| {
+                                element.min_w(px(16.)).min_h(px(style.line_height_pixels()))
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .border_1()
+                                    .border_dashed()
+                                    .border_color(colors.border_variant),
+                            )
                     })
             }
+        };
+        let start = node.range.start;
+        let pointed =
+            !drawing_layout && (self.selected == Some(start) || self.hovered == Some(start));
+        let element = if self.show_box_model && pointed && !cx.has_active_drag() {
+            element.children(box_model_overlay(style, flow.width, cx))
+        } else {
+            element
         };
         let element = match list_marker(style, ordinal) {
             Some(marker) => element.child(
@@ -6192,6 +7496,13 @@ impl ErbDesigner {
     /// The node's box, made selectable, draggable and a drop target. Its
     /// outline and its `badge` are drawn over it, so they don't move it.
     fn frame(&self, node: &Node, element: Div, badge: bool, cx: &mut Context<Self>) -> AnyElement {
+        // The layout's nodes can't be selected or dropped on; what's beside
+        // the view is dimmed, so the view stands out.
+        if self.drawing_layout.get() {
+            return element
+                .when(!contains_yield(node), |element| element.opacity(0.45))
+                .into_any_element();
+        }
         let colors = cx.theme().colors().clone();
         let start = node.range.start;
         let selected = self.selected == Some(start);
@@ -6208,10 +7519,8 @@ impl ErbDesigner {
         // for the element pointed at and the one selected. It's painted
         // after everything else, or the frame's own border and the boxes
         // around it would be drawn over it.
-        let smart_tag = badge && selected && !dragging && {
-            let view_path = self.view_path(cx);
-            has_smart_tag(&ancestry(self.nodes(), start), view_path.as_deref())
-        };
+        let smart_tag =
+            badge && selected && !dragging && has_smart_tag(&ancestry(self.nodes(), start));
         let badge = (badge && (selected || hovered) && !dragging).then(|| {
             deferred(
                 h_flex()
@@ -6306,11 +7615,8 @@ impl ErbDesigner {
                 cx.stop_propagation();
                 window.focus(&this.focus_handle, cx);
                 this.select(Some(start), window, cx);
-                // A control that sends the browser somewhere opens the
-                // controller action that answers it, as a RAD tool opens a
-                // button's handler; anything else opens its own code.
-                if event.click_count() >= 2 && !this.open_controller_action(window, cx) {
-                    this.show_in_code(window, cx);
+                if event.click_count() >= 2 {
+                    this.open_on_double_click(window, cx);
                 }
             }))
             .on_mouse_down(
@@ -6335,45 +7641,65 @@ impl ErbDesigner {
             })
             .on_drag_move(
                 cx.listener(move |this, event: &DragMoveEvent<DesignerDrag>, _, cx| {
-                    let position = event.event.position;
-                    if !event.bounds.contains(&position) {
-                        return;
-                    }
                     let dragged = event.drag(cx).clone();
-                    if dragged.designer != cx.entity_id() {
-                        return;
-                    }
-                    let height = event.bounds.size.height;
-                    let offset = position.y - event.bounds.origin.y;
-                    let placement = if branch {
-                        Placement::Inside
-                    } else if accepts_inside {
-                        let edge = (height * 0.25).min(px(12.));
-                        if offset < edge {
-                            Placement::Before
-                        } else if offset > height - edge {
-                            Placement::After
-                        } else {
-                            Placement::Inside
-                        }
-                    } else if offset < height / 2. {
-                        Placement::Before
-                    } else {
-                        Placement::After
-                    };
-                    let target = DropTarget {
-                        node: start,
-                        placement,
-                    };
-                    if this.can_drop(dragged.source, target) {
-                        this.drop_candidate = Some(target);
-                    }
+                    this.drag_over(dragged, start, accepts_inside, branch, event, cx);
+                }),
+            )
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<DraggedText>, _, cx| {
+                    let dragged = palette_drag(event.drag(cx));
+                    this.drag_over(dragged, start, accepts_inside, branch, event, cx);
                 }),
             )
             .on_drop(cx.listener(|this, dragged: &DesignerDrag, window, cx| {
                 this.drop_dragged(dragged, window, cx)
             }))
+            .on_drop(cx.listener(|this, dragged: &DraggedText, window, cx| {
+                this.drop_dragged(&palette_drag(dragged), window, cx)
+            }))
             .into_any_element()
+    }
+
+    /// Makes the node starting at `start` the drop target of a drag over it,
+    /// before, after or in it by where the pointer is.
+    fn drag_over<T>(
+        &mut self,
+        dragged: DesignerDrag,
+        start: usize,
+        accepts_inside: bool,
+        branch: bool,
+        event: &DragMoveEvent<T>,
+        cx: &mut Context<Self>,
+    ) {
+        let position = event.event.position;
+        if !event.bounds.contains(&position) || dragged.designer != cx.entity_id() {
+            return;
+        }
+        let height = event.bounds.size.height;
+        let offset = position.y - event.bounds.origin.y;
+        let placement = if branch {
+            Placement::Inside
+        } else if accepts_inside {
+            let edge = (height * 0.25).min(px(12.));
+            if offset < edge {
+                Placement::Before
+            } else if offset > height - edge {
+                Placement::After
+            } else {
+                Placement::Inside
+            }
+        } else if offset < height / 2. {
+            Placement::Before
+        } else {
+            Placement::After
+        };
+        let target = DropTarget {
+            node: start,
+            placement,
+        };
+        if self.can_drop(dragged.source, target) {
+            self.drop_candidate = Some(target);
+        }
     }
 
     fn caption(&self, text: String, cx: &App) -> AnyElement {
@@ -6466,6 +7792,168 @@ impl ErbDesigner {
                 IconButton::new("erb-class-picker-button", IconName::ChevronDown)
                     .icon_size(IconSize::Small),
                 Tooltip::text("Pick classes from the stylesheets"),
+            )
+            .anchor(Anchor::TopRight)
+            .into_any_element()
+    }
+
+    /// What the app has that a property of the selected node names: the
+    /// columns for a form field, the routes for a link's path, the partials
+    /// for a `render`, the Stimulus controllers, the fields for a label.
+    fn app_choices(&self, property: &Property, cx: &App) -> Vec<Choice> {
+        let Some(node) = self.selected_node() else {
+            return Vec::new();
+        };
+        let text = |items: Vec<String>| items.into_iter().map(Choice::Text).collect::<Vec<_>>();
+        match &property.target {
+            PropertyTarget::Attribute(name) if name == "data-controller" => text(
+                self.facts
+                    .items(project_facts::Source::StimulusControllers)
+                    .iter()
+                    .map(|name| choices::stimulus_identifier(name))
+                    .collect(),
+            ),
+            PropertyTarget::Argument(ArgumentSlot::Keyword(name)) if name == "data-controller" => {
+                text(
+                    self.facts
+                        .items(project_facts::Source::StimulusControllers)
+                        .iter()
+                        .map(|name| choices::stimulus_identifier(name))
+                        .collect(),
+                )
+            }
+            PropertyTarget::Attribute(name)
+                if name == "for" && node.tag().as_deref() == Some("label") =>
+            {
+                text(choices::field_ids(self.nodes()))
+            }
+            PropertyTarget::Argument(ArgumentSlot::Keyword(name)) if name == "partial" => {
+                self.partial_choices(cx)
+            }
+            PropertyTarget::Argument(ArgumentSlot::Positional(index)) => {
+                let Some(call) = node.helper() else {
+                    return Vec::new();
+                };
+                let Some(spec) = call.spec() else {
+                    return Vec::new();
+                };
+                match spec.arguments.get(*index).copied() {
+                    Some("Path") => self.routes.iter().cloned().map(Choice::Ruby).collect(),
+                    Some("Partial") => self.partial_choices(cx),
+                    Some("Field") if call.receiver.is_some() => {
+                        let ancestors = ancestry(self.nodes(), node.range.start);
+                        let Some(model) = ancestors
+                            .iter()
+                            .rev()
+                            .find_map(|node| smart_tags::form_parts(node))
+                            .and_then(|(_, model)| model)
+                        else {
+                            return Vec::new();
+                        };
+                        let class = camelize(&singularize(model.trim_start_matches('@')));
+                        self.facts
+                            .columns_of_model(&class)
+                            .into_iter()
+                            .filter(|column| !COLUMNS_WITHOUT_FIELDS.contains(&column.as_str()))
+                            .map(|column| Choice::Ruby(format!(":{column}")))
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn partial_choices(&self, cx: &App) -> Vec<Choice> {
+        let view_path = self.view_path(cx);
+        let folder = view_path
+            .as_deref()
+            .and_then(|path| path.split_once("app/views/"))
+            .and_then(|(_, path)| path.rsplit_once('/'))
+            .map(|(folder, _)| folder.to_string());
+        self.facts
+            .items(project_facts::Source::Partials)
+            .iter()
+            .map(|partial| Choice::Text(choices::partial_reference(partial, folder.as_deref())))
+            .collect()
+    }
+
+    /// Sets the property of `target` to `choice`, written as its kind of
+    /// value is: text quoted in Ruby, and Ruby put in ERB in an attribute.
+    fn write_choice(
+        &mut self,
+        target: &PropertyTarget,
+        choice: &Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing.as_ref() == Some(target) {
+            self.stop_editing(window, cx);
+        } else {
+            self.commit_editing(window, cx);
+        }
+        let Some(node) = self.selected_node() else {
+            return;
+        };
+        let text = self.buffer.read(cx).text();
+        let edit = match (target, choice) {
+            (PropertyTarget::Argument(slot), Choice::Text(value)) => node
+                .helper()
+                .and_then(|call| set_argument(&call, slot, &ruby_string(value))),
+            (PropertyTarget::Argument(slot), Choice::Ruby(code)) => node
+                .helper()
+                .and_then(|call| set_argument(&call, slot, code)),
+            (PropertyTarget::Attribute(name), Choice::Text(value)) => {
+                set_attribute(&text, node, name, value)
+            }
+            (PropertyTarget::Attribute(name), Choice::Ruby(code)) => {
+                set_attribute(&text, node, name, &format!("<%= {code} %>"))
+            }
+            _ => None,
+        };
+        if let Some(edit) = edit {
+            self.apply_property_edit(edit, window, cx);
+        }
+    }
+
+    /// A button next to a field that lists what the app has that it names.
+    fn render_app_choices(
+        &self,
+        target: &PropertyTarget,
+        id: usize,
+        choices: Vec<Choice>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let designer = cx.weak_entity();
+        let target = target.clone();
+        PopoverMenu::new(("erb-app-choices", id))
+            .menu(move |window, cx| {
+                let designer = designer.clone();
+                let target = target.clone();
+                let choices = choices.clone();
+                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    for choice in choices {
+                        let designer = designer.clone();
+                        let target = target.clone();
+                        let label = match &choice {
+                            Choice::Text(text) | Choice::Ruby(text) => text.clone(),
+                        };
+                        menu = menu.entry(label, None, move |window, cx| {
+                            designer
+                                .update(cx, |this, cx| {
+                                    this.write_choice(&target, &choice, window, cx)
+                                })
+                                .log_err();
+                        });
+                    }
+                    menu
+                }))
+            })
+            .trigger(
+                IconButton::new(("erb-app-choices-button", id), IconName::ChevronDown)
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Muted),
             )
             .anchor(Anchor::TopRight)
             .into_any_element()
@@ -6594,9 +8082,9 @@ impl ErbDesigner {
         bounds: gpui::Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        // The column starts past the inspector's border and padding, and the
-        // table's border.
-        let start = bounds.right() - self.inspector_width + px(14.);
+        // The column starts past the inspector's padding and the table's
+        // border.
+        let start = bounds.left() + px(9.);
         let widest = (self.inspector_width - px(120.)).max(MIN_LABEL_WIDTH);
         self.label_width = (x - start).clamp(MIN_LABEL_WIDTH, widest);
         cx.notify();
@@ -6738,8 +8226,11 @@ impl ErbDesigner {
                     .into_any_element(),
             );
         }
+        let app_choices = self.app_choices(property, cx);
         if is_class_field(property) {
             trailing.push(self.render_class_picker(&property.value, classes, cx));
+        } else if !app_choices.is_empty() {
+            trailing.push(self.render_app_choices(&property.target, index, app_choices, cx));
         } else if !flag {
             let options = property.kind.choices();
             if !options.is_empty() {
@@ -6844,13 +8335,146 @@ impl ErbDesigner {
         notes
     }
 
+    /// Every rule that matches the element, in cascade order, the one that
+    /// wins first, as a browser's inspector lists them: the Style group only
+    /// shows what wins.
+    fn render_matched_rules(&self, node: &Node, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let rules = self.matched_rules(node);
+        if rules.is_empty() {
+            return None;
+        }
+        let colors = cx.theme().colors().clone();
+        let title = MATCHED_RULES_GROUP;
+        let open = self.opened_groups.contains(title);
+        let author_count = rules.iter().filter(|rule| !rule.user_agent).count();
+        let header = h_flex()
+            .id("erb-group-matched-rules")
+            .w_full()
+            .gap_1()
+            .py_0p5()
+            .cursor_pointer()
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+            )
+            .child(
+                Label::new(title)
+                    .size(LabelSize::Small)
+                    .weight(FontWeight::SEMIBOLD)
+                    .color(Color::Muted),
+            )
+            .child(div().flex_1())
+            .child(
+                Label::new(author_count.to_string())
+                    .size(LabelSize::XSmall)
+                    .color(Color::Placeholder),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if open {
+                    this.opened_groups.remove(title);
+                } else {
+                    this.opened_groups.insert(title);
+                }
+                cx.notify();
+            }));
+        let mut section = v_flex().w_full().gap_1().child(header);
+        if open {
+            let mut rows = Vec::new();
+            for rule in rules {
+                let declarations = rule.declarations.iter().map(|declaration| {
+                    let text = format!(
+                        "{}: {}{};",
+                        declaration.name,
+                        declaration.value,
+                        if declaration.important {
+                            " !important"
+                        } else {
+                            ""
+                        }
+                    );
+                    let label = Label::new(text)
+                        .size(LabelSize::XSmall)
+                        .buffer_font(cx)
+                        .color(if declaration.overridden {
+                            Color::Placeholder
+                        } else {
+                            Color::Default
+                        });
+                    div()
+                        .pl_3()
+                        .child(if declaration.overridden {
+                            label.strikethrough()
+                        } else {
+                            label
+                        })
+                        .into_any_element()
+                });
+                let selector = if rule.selector == "style" {
+                    "style attribute".to_string()
+                } else {
+                    shorten(&rule.selector, 80)
+                };
+                rows.push(
+                    v_flex()
+                        .w_full()
+                        .p_1p5()
+                        .gap_0p5()
+                        .when(rule.user_agent, |row| row.opacity(0.7))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_between()
+                                .child(
+                                    Label::new(selector)
+                                        .size(LabelSize::XSmall)
+                                        .buffer_font(cx)
+                                        .color(Color::Accent),
+                                )
+                                .when(rule.user_agent, |row| {
+                                    row.child(
+                                        Label::new("browser")
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                }),
+                        )
+                        .children(declarations)
+                        .into_any_element(),
+                );
+            }
+            section = section.child(
+                v_flex()
+                    .w_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.editor_background)
+                    .overflow_hidden()
+                    .children(rows.into_iter().enumerate().map(|(index, row)| {
+                        div()
+                            .w_full()
+                            .when(index > 0, |cell| {
+                                cell.border_t_1().border_color(colors.border_variant)
+                            })
+                            .child(row)
+                    })),
+            );
+        }
+        Some(section)
+    }
+
     fn render_inspector_content(
         &self,
         inspector: &Inspector,
         node: &Node,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement) {
         let colors = cx.theme().colors().clone();
         let classes = self.page_styles.classes();
         let applied = self.applied_styles(node);
@@ -6945,6 +8569,9 @@ impl ErbDesigner {
             }
             sections.push(section);
         }
+        if !filtering && let Some(rules) = self.render_matched_rules(node, cx) {
+            sections.push(rules);
+        }
         let nothing_found = filtering && sections.is_empty();
         let filter_field = (inspector.properties.len() > 6)
             .then(|| div().w_full().child(self.property_filter.clone()));
@@ -6963,81 +8590,43 @@ impl ErbDesigner {
             ),
             _ => None,
         };
-        let stands_alone = node.stands_alone();
+        // One line naming the selection and its kind, as the object selector
+        // at the top of Delphi's Object Inspector does.
         let header = h_flex()
             .w_full()
-            .gap_2()
+            .gap_1p5()
+            .px_1p5()
+            .py_0p5()
+            .rounded_sm()
+            .bg(colors.element_background)
             .child(
-                div()
-                    .flex_none()
-                    .size(px(28.))
-                    .rounded_md()
-                    .bg(colors.element_background)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(node_icon(node))
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
-                    ),
+                Icon::new(node_icon(node))
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
             )
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        Label::new(inspector.title.clone())
-                            .weight(FontWeight::SEMIBOLD)
-                            .buffer_font(cx)
-                            .truncate(),
-                    )
-                    .child(
-                        Label::new(inspector.subtitle)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    ),
+                div().flex_1().min_w_0().child(
+                    Label::new(inspector.title.clone())
+                        .size(LabelSize::Small)
+                        .buffer_font(cx)
+                        .truncate(),
+                ),
             )
             .child(
-                h_flex()
-                    .flex_none()
-                    .child(
-                        IconButton::new("erb-show-in-code", IconName::Code)
-                            .icon_size(IconSize::Small)
-                            .icon_color(Color::Muted)
-                            .tooltip(Tooltip::text("Show in Code"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.show_in_code(window, cx)),
-                            ),
-                    )
-                    .when(stands_alone, |actions| {
-                        actions
-                            .child(
-                                IconButton::new("erb-duplicate", IconName::Copy)
-                                    .icon_size(IconSize::Small)
-                                    .icon_color(Color::Muted)
-                                    .tooltip(Tooltip::text("Duplicate"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.duplicate_selected(window, cx)
-                                    })),
-                            )
-                            .child(
-                                IconButton::new("erb-delete", IconName::Trash)
-                                    .icon_size(IconSize::Small)
-                                    .icon_color(Color::Muted)
-                                    .tooltip(Tooltip::text("Delete"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.delete_selected(window, cx)
-                                    })),
-                            )
-                    }),
+                Label::new(inspector.subtitle)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
             );
-        v_flex()
+        let pinned = v_flex()
             .w_full()
-            .gap_3()
+            .gap_1p5()
             .child(header)
-            .children(comment)
             .children(filter_field)
+            .into_any_element();
+        let body = v_flex()
+            .w_full()
+            .gap_2()
+            .children(comment)
             .when(nothing_found, |content| {
                 content.child(
                     Label::new("No property has that name.")
@@ -7046,7 +8635,8 @@ impl ErbDesigner {
                 )
             })
             .children(sections)
-            .into_any_element()
+            .into_any_element();
+        (pinned, body)
     }
 
     /// The strip on a side panel's inner edge that drags to resize it, and
@@ -7078,8 +8668,8 @@ impl ErbDesigner {
             .occlude();
         // Half of the strip lies over the canvas, so the edge is easy to grab.
         match panel {
-            SidePanel::Palette => handle.right(-RESIZE_HANDLE_WIDTH / 2.),
-            SidePanel::Inspector => handle.left(-RESIZE_HANDLE_WIDTH / 2.),
+            SidePanel::Palette => handle.left(-RESIZE_HANDLE_WIDTH / 2.),
+            SidePanel::Inspector => handle.right(-RESIZE_HANDLE_WIDTH / 2.),
         }
         .into_any_element()
     }
@@ -7100,47 +8690,46 @@ impl ErbDesigner {
         let widest = (bounds.size.width - other - MIN_CANVAS_WIDTH).max(MIN_PANEL_WIDTH);
         match panel {
             SidePanel::Palette => {
-                self.palette_width = (x - bounds.left()).clamp(MIN_PANEL_WIDTH, widest);
+                self.palette_width = (bounds.right() - x).clamp(MIN_PANEL_WIDTH, widest);
             }
             SidePanel::Inspector => {
-                self.inspector_width = (bounds.right() - x).clamp(MIN_PANEL_WIDTH, widest);
+                self.inspector_width = (x - bounds.left()).clamp(MIN_PANEL_WIDTH, widest);
             }
         }
         cx.notify();
     }
 
     fn render_inspector(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors().clone();
-        let content = match (&self.inspector, self.selected_node()) {
+        // The header and the filter stay put while the properties scroll.
+        let (pinned, content) = match (&self.inspector, self.selected_node()) {
             (Some(inspector), Some(node)) => {
-                self.render_inspector_content(inspector, node, window, cx)
+                let (pinned, body) = self.render_inspector_content(inspector, node, window, cx);
+                (Some(pinned), body)
             }
-            _ => v_flex()
-                .w_full()
-                .pt_8()
-                .gap_2()
-                .items_center()
-                .child(
-                    Icon::new(IconName::ListTree)
-                        .size(IconSize::Medium)
-                        .color(Color::Muted),
-                )
-                .child(
-                    Label::new("Select an element on the canvas to see its properties.")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .into_any_element(),
+            _ => (
+                None,
+                v_flex()
+                    .w_full()
+                    .pt_4()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::ListTree)
+                            .size(IconSize::Medium)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new("Select an element on the canvas to see its properties.")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element(),
+            ),
         };
         v_flex()
-            .relative()
-            .flex_none()
-            .w(self.inspector_width)
-            .h_full()
+            .flex_1()
             .min_h_0()
-            .child(self.resize_handle(SidePanel::Inspector, cx))
-            .border_l_1()
-            .border_color(colors.border_variant)
+            .children(pinned.map(|pinned| div().flex_none().px_2().pb_2().child(pinned)))
             .child(
                 div()
                     .flex_1()
@@ -7149,7 +8738,8 @@ impl ErbDesigner {
                         v_flex()
                             .id("erb-inspector")
                             .size_full()
-                            .p_3()
+                            .px_2()
+                            .pb_2()
                             .overflow_y_scroll()
                             .track_scroll(&self.inspector_scroll)
                             .child(content),
@@ -7250,6 +8840,14 @@ impl Render for ErbDesigner {
                     this.show_in_code(window, cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &editor::actions::Tab, window, cx| {
+                this.next_placeholder(true, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &editor::actions::Backtab, window, cx| {
+                    this.next_placeholder(false, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| this.cancel(window, cx)))
             .on_action(
@@ -7277,15 +8875,14 @@ impl Render for ErbDesigner {
             )
             // The outermost element hears a drag move first: it starts the
             // search for the node under the pointer, which the nodes carry on.
-            .on_drag_move(cx.listener(|this, _: &DragMoveEvent<DesignerDrag>, _, cx| {
-                this.drop_candidate = None;
-                let designer = cx.weak_entity();
-                cx.defer(move |cx| {
-                    designer
-                        .update(cx, |this, cx| this.settle_drop_target(cx))
-                        .log_err();
-                });
-            }))
+            .on_drag_move(
+                cx.listener(|this, _: &DragMoveEvent<DesignerDrag>, _, cx| {
+                    this.start_drag_move(cx)
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|this, _: &DragMoveEvent<DraggedText>, _, cx| this.start_drag_move(cx)),
+            )
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<DraggedPanelEdge>, _, cx| {
                     let panel = event.drag(cx).0;
@@ -7297,12 +8894,12 @@ impl Render for ErbDesigner {
                     this.resize_label_column(event.event.position.x, event.bounds, cx);
                 }),
             )
-            .when(self.palette_open, |designer| {
-                designer.child(self.render_palette(window, cx))
+            .when(self.inspector_open, |designer| {
+                designer.child(self.render_left_panel(window, cx))
             })
             .child(self.render_canvas(window, cx))
-            .when(self.inspector_open, |designer| {
-                designer.child(self.render_inspector(window, cx))
+            .when(self.palette_open, |designer| {
+                designer.child(self.render_palette_panel(window, cx))
             })
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
                 deferred(
@@ -7321,157 +8918,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_smart_tags() {
-        let view_path = "app/views/customers/_form.html.erb";
-        let tag_of = |text: &str, predicate: &dyn Fn(&Node) -> bool, columns: &[(&str, &str)]| {
-            let nodes = parse_view(text).unwrap_or_default();
-            let start = find(&nodes, predicate).map(|node| node.range.start);
-            let columns = columns
-                .iter()
-                .map(|(name, kind)| (name.to_string(), kind.to_string()))
-                .collect::<Vec<_>>();
-            start.map_or_else(SmartTag::default, |start| {
-                smart_tag(text, &nodes, start, Some(view_path), &columns, false)
-            })
-        };
-        let labels = |tag: &SmartTag| {
-            tag.tasks
-                .iter()
-                .map(|(label, _)| label.to_string())
-                .collect::<Vec<_>>()
-        };
-        let edit_of = |text: &str, tag: &SmartTag, label: &str| {
-            tag.tasks.iter().find_map(|(task_label, task)| match task {
-                SmartTask::Edit(edit) if task_label == label => Some(apply(text, edit)),
-                _ => None,
-            })
-        };
-        let is_form = |node: &Node| form_parts(node).is_some();
-
-        // A form adds the fields of its model's columns it lacks, before
-        // its submit button, and the errors block first.
-        let form = "<%= form_with(model: customer) do |form| %>\n  <div>\n    <%= form.text_field :name %>\n  </div>\n\n  <div>\n    <%= form.submit %>\n  </div>\n<% end %>\n";
-        let columns = [
-            ("name", "string"),
-            ("notes", "text"),
-            ("active", "boolean"),
-            ("created_at", "datetime"),
-        ];
-        let tag = tag_of(form, &is_form, &columns);
-        assert_eq!(
-            tag.fields
-                .iter()
-                .map(|(column, _)| column.to_string())
-                .collect::<Vec<_>>(),
-            ["notes", "active"]
-        );
-        assert_eq!(
-            labels(&tag),
-            ["Go to Controller Action", "Add Error Messages"]
-        );
-        let notes = tag.fields.first().map(|(_, edit)| apply(form, edit));
-        assert_eq!(
-            notes.as_deref(),
-            Some(
-                "<%= form_with(model: customer) do |form| %>\n  <div>\n    <%= form.text_field :name %>\n  </div>\n\n  <div>\n    <%= form.label :notes, style: \"display: block\" %>\n    <%= form.text_area :notes %>\n  </div>\n  <div>\n    <%= form.submit %>\n  </div>\n<% end %>\n"
-            )
-        );
-        let with_errors = edit_of(form, &tag, "Add Error Messages").unwrap_or_default();
-        assert!(with_errors.starts_with(
-            "<%= form_with(model: customer) do |form| %>\n  <% if customer.errors.any? %>\n    <div style=\"color: red\">\n      <h2><%= pluralize(customer.errors.count, \"error\") %> prohibited this customer from being saved:</h2>"
-        ));
-        assert_eq!(
-            labels(&tag_of(&with_errors, &is_form, &[])),
-            ["Go to Controller Action"]
-        );
-
-        // A form without a submit button gets one.
-        let bare = "<%= form_with url: \"/search\" do |form| %>\n<% end %>\n";
-        let tag = tag_of(bare, &is_form, &[]);
-        assert!(tag.fields.is_empty());
-        assert_eq!(
-            edit_of(bare, &tag, "Add Submit Button").as_deref(),
-            Some(
-                "<%= form_with url: \"/search\" do |form| %>\n  <div>\n    <%= form.submit %>\n  </div>\n<% end %>\n"
-            )
-        );
-
-        // A link opens in a new tab, and back.
-        let is_link = |node: &Node| node.helper().is_some_and(|call| call.name == "link_to");
-        let link = "<%= link_to \"Docs\", \"https://guides.rubyonrails.org\" %>\n";
-        let new_tab = edit_of(link, &tag_of(link, &is_link, &[]), "Open in New Tab");
-        assert_eq!(
-            new_tab.as_deref(),
-            Some(
-                "<%= link_to \"Docs\", \"https://guides.rubyonrails.org\", target: \"_blank\" %>\n"
-            )
-        );
-        let new_tab = new_tab.unwrap_or_default();
-        assert_eq!(
-            edit_of(
-                &new_tab,
-                &tag_of(&new_tab, &is_link, &[]),
-                "Open in Same Tab"
-            )
-            .as_deref(),
-            Some(link)
-        );
-
-        // A button only goes to its action.
-        let is_button = |node: &Node| node.helper().is_some_and(|call| call.name == "button_to");
-        let button = "<%= button_to \"Destroy\", customer, method: :delete %>\n";
-        assert_eq!(
-            labels(&tag_of(button, &is_button, &[])),
-            ["Go to Controller Action"]
-        );
-
-        // A render opens the partial it shows.
-        let partial = |code: &str| {
-            let nodes = parse_view(code).unwrap_or_default();
-            nodes
-                .first()
-                .and_then(Node::helper)
-                .and_then(|call| partial_path(&call, view_path))
-        };
-        assert_eq!(
-            partial("<%= render \"form\", customer: @customer %>").as_deref(),
-            Some("customers/_form")
-        );
-        assert_eq!(
-            partial("<%= render \"shared/nav\" %>").as_deref(),
-            Some("shared/_nav")
-        );
-        assert_eq!(
-            partial("<%= render partial: \"row\" %>").as_deref(),
-            Some("customers/_row")
-        );
-        assert_eq!(
-            partial("<%= render @people %>").as_deref(),
-            Some("people/_person")
-        );
-        assert_eq!(partial("<%= render Card.new %>"), None);
-
-        // Plain markup and loops have none.
-        for code in [
-            "<p>Hello</p>",
-            "<% @customers.each do |customer| %>\n<% end %>",
-        ] {
-            let nodes = parse_view(code).unwrap_or_default();
-            assert!(!has_smart_tag(
-                &nodes.iter().collect::<Vec<_>>(),
-                Some(view_path)
-            ));
-        }
-    }
-
-    #[test]
     fn test_handles_views() {
         assert!(is_view_path("app/views/posts/index.html.erb"));
         assert!(!is_view_path("config/database.yml.erb"));
         assert!(!is_view_path("app/views/posts/index.json.jbuilder"));
     }
 
-    fn apply(text: &str, edit: &ViewEdit) -> String {
+    pub(super) fn apply(text: &str, edit: &ViewEdit) -> String {
         let mut result = text.to_string();
         let mut edits = edit.edits.clone();
         edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
@@ -7488,7 +8941,10 @@ mod tests {
         result
     }
 
-    fn find<'a>(nodes: &'a [Node], predicate: &dyn Fn(&Node) -> bool) -> Option<&'a Node> {
+    pub(super) fn find<'a>(
+        nodes: &'a [Node],
+        predicate: &dyn Fn(&Node) -> bool,
+    ) -> Option<&'a Node> {
         for node in nodes {
             if predicate(node) {
                 return Some(node);
@@ -8183,5 +9639,109 @@ mod tests {
             control_of(&nodes[0].children[1]),
             Some(Control::Field { text, placeholder: true, .. }) if text == "Your name"
         ));
+    }
+
+    #[test]
+    fn test_custom_items() {
+        let items = vec![
+            CustomItem {
+                name: "div.card".to_string(),
+                code: "<div class=\"card\">\n  <h2>Title</h2>\n</div>".to_string(),
+            },
+            CustomItem {
+                name: "link_to".to_string(),
+                code: "<%= link_to \"Home\", root_path %>".to_string(),
+            },
+        ];
+        assert_eq!(parse_custom_items(&write_custom_items(&items)), items);
+        // An item without its code is left out, and the rest kept.
+        assert_eq!(
+            parse_custom_items(r#"[{"name": "a"}, {"name": "b", "code": "<b></b>"}]"#),
+            [CustomItem {
+                name: "b".to_string(),
+                code: "<b></b>".to_string(),
+            }]
+        );
+        assert!(parse_custom_items("not json").is_empty());
+        assert_eq!(custom_item_name("div.card", &items), "div.card 2");
+        assert_eq!(custom_item_name("section", &items), "section");
+    }
+
+    #[test]
+    fn test_link_route_and_yield() {
+        let Ok(nodes) = parse_view(
+            "<%= link_to \"Edit\", edit_customer_path(@customer) %>\n<%= link_to root_path do %>Home<% end %>\n<%= render \"form\" %>\n<main><%= yield %></main>",
+        ) else {
+            panic!("the view should parse");
+        };
+        let routes = nodes.iter().map(link_route).collect::<Vec<_>>();
+        assert_eq!(
+            routes.first().cloned().flatten().as_deref(),
+            Some("edit_customer")
+        );
+        assert!(routes.contains(&Some("root".to_string())));
+        assert!(nodes.iter().any(
+            |node| node.helper().is_some_and(|call| call.name == "render")
+                && link_route(node).is_none()
+        ));
+        let main = find(&nodes, &|node| node.tag().as_deref() == Some("main"));
+        assert!(main.is_some_and(contains_yield));
+        assert!(!nodes.first().is_some_and(contains_yield));
+    }
+
+    #[test]
+    fn test_heading_level() {
+        let text = "<div>\n  <h1 class=\"title\">Customers <%= count %></h1>\n</div>";
+        let Ok(nodes) = parse_view(text) else {
+            panic!("the view should parse");
+        };
+        let Some(heading) = find(&nodes, &|node| node.tag().as_deref() == Some("h1")) else {
+            panic!("the view should have a heading");
+        };
+        let Some(edit) = rename_element(text, heading, "h3") else {
+            panic!("a heading should be renamed");
+        };
+        assert_eq!(
+            apply(text, &edit),
+            "<div>\n  <h3 class=\"title\">Customers <%= count %></h3>\n</div>"
+        );
+        let level = describe(heading)
+            .properties
+            .into_iter()
+            .find(|property| property.target == PropertyTarget::Tag)
+            .map(|property| property.value);
+        assert_eq!(level.as_deref(), Some("h1"));
+        let Some(paragraph) = parse_view("<p>Text</p>").ok() else {
+            panic!("the view should parse");
+        };
+        assert!(paragraph.first().is_some_and(|node| {
+            describe(node)
+                .properties
+                .iter()
+                .all(|property| property.target != PropertyTarget::Tag)
+        }));
+    }
+
+    #[test]
+    fn test_placeholders() {
+        let Ok(nodes) = parse_view("<%= link_to \"Text\", path %>") else {
+            panic!("the view should parse");
+        };
+        let Some(node) = nodes.first() else {
+            panic!("the view should have a node");
+        };
+        let placeholders = describe(node)
+            .properties
+            .into_iter()
+            .filter(is_placeholder)
+            .map(|property| property.target)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            placeholders,
+            [
+                PropertyTarget::Argument(ArgumentSlot::Positional(0)),
+                PropertyTarget::Argument(ArgumentSlot::Positional(1)),
+            ]
+        );
     }
 }

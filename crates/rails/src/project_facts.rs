@@ -114,6 +114,8 @@ pub(crate) struct ProjectFacts {
     channels: Vec<String>,
     migrations: Vec<String>,
     stimulus_controllers: Vec<String>,
+    /// The major version of Rails the app runs, from its `Gemfile.lock`.
+    rails_major_version: Option<u32>,
 }
 
 impl ProjectFacts {
@@ -266,6 +268,7 @@ impl ProjectFacts {
         let schema = load("db/schema.rb").await;
         self.tables = schema_tables(&schema);
         self.column_types = schema_column_types(&schema);
+        self.rails_major_version = rails_major_version(&load("Gemfile.lock").await);
         self.storage_services = yaml_top_keys(&load("config/storage.yml").await);
         self.databases = database_names(&load("config/database.yml").await);
 
@@ -436,6 +439,29 @@ impl ProjectFacts {
             .unwrap_or_default()
     }
 
+    pub(crate) fn rails_major_version(&self) -> Option<u32> {
+        self.rails_major_version
+    }
+
+    /// The columns of the model `class`, in the schema's order, each with its
+    /// type.
+    pub(crate) fn typed_columns_of_model(&self, class: &str) -> Vec<(String, String)> {
+        let table = table_for_class(class);
+        let types = self.column_types.get(&table);
+        self.tables
+            .get(&table)
+            .into_iter()
+            .flatten()
+            .map(|column| {
+                let kind = types
+                    .and_then(|types| types.get(column))
+                    .cloned()
+                    .unwrap_or_default();
+                (column.clone(), kind)
+            })
+            .collect()
+    }
+
     /// The names of the associations the model `class` declares.
     pub(crate) fn associations_of_model(&self, class: &str) -> Vec<String> {
         self.model_associations
@@ -485,6 +511,22 @@ pub(crate) async fn rails_root(fs: &Arc<dyn Fs>, path: &Path) -> Option<PathBuf>
         }
     }
     None
+}
+
+/// The major version of Rails that the `Gemfile.lock` text `lockfile` pins.
+pub(crate) fn rails_major_version(lockfile: &str) -> Option<u32> {
+    lockfile.lines().find_map(|line| {
+        // The gem's own entry, indented by four spaces; deeper lines are
+        // other gems' requirements of it.
+        let version = line.strip_prefix("    railties (")?;
+        version.split(['.', ')']).next()?.parse().ok()
+    })
+}
+
+/// The major version of Rails the app at `root` runs.
+pub(crate) async fn read_rails_major_version(fs: &Arc<dyn Fs>, root: &Path) -> Option<u32> {
+    let lockfile = fs.load(&root.join("Gemfile.lock")).await.ok()?;
+    rails_major_version(&lockfile)
 }
 
 /// The columns `db/schema.rb` under `root` lists for the model `class`, in
@@ -964,6 +1006,14 @@ mod tests {
         assert_eq!(singularize("statuses"), "status");
         assert_eq!(singularize("comments"), "comment");
         assert_eq!(camelize("admin/line_item"), "Admin::LineItem");
+    }
+
+    #[test]
+    fn test_rails_major_version() {
+        let lockfile = "GEM\n  specs:\n    actioncable (8.1.4.1)\n      railties (>= 7.1)\n    railties (8.1.4.1)\n      actionpack (= 8.1.4.1)\n";
+        assert_eq!(rails_major_version(lockfile), Some(8));
+        assert_eq!(rails_major_version("    railties (7.1.5.2)\n"), Some(7));
+        assert_eq!(rails_major_version("GEM\n"), None);
     }
 
     #[test]

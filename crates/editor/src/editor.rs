@@ -12815,9 +12815,76 @@ impl Focusable for Editor {
     }
 }
 
+/// Text dragged from another view of the app, such as a palette of snippets,
+/// which an editor writes where it's dropped.
+#[derive(Clone)]
+pub struct DraggedText {
+    pub text: SharedString,
+    /// The view the drag started in, which may take the drop itself.
+    pub source: EntityId,
+    /// What the source view knows the dragged item by.
+    pub item: usize,
+}
+
+impl Editor {
+    /// Writes `text` where the pointer is, at `position`, and selects it.
+    fn drop_text(
+        &mut self,
+        text: &str,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only(cx) {
+            return;
+        }
+        let Some(position_map) = self.last_position_map.clone() else {
+            return;
+        };
+        let target = position_map.point_for_position(position).previous_valid;
+        let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
+        let insert_point = display_map
+            .clip_point(target, Bias::Left)
+            .to_point(&display_map);
+        let buffer = display_map.buffer_snapshot();
+        let start = buffer.anchor_before(insert_point);
+        let end = buffer.anchor_after(insert_point);
+        self.transact(window, cx, |this, window, cx| {
+            this.buffer.update(cx, |buffer, cx| {
+                buffer.edit([(start..start, text)], None, cx);
+            });
+            this.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_anchor_ranges([start..end]);
+            });
+        });
+        window.focus(&self.focus_handle, cx);
+    }
+}
+
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        EditorElement::new(&cx.entity(), self.create_style(cx))
+        let element = EditorElement::new(&cx.entity(), self.create_style(cx));
+        // Only an editor that fills its pane takes drops: wrapping one sized
+        // by its content would change how it's laid out.
+        let fills = matches!(
+            self.mode,
+            EditorMode::Full {
+                sizing_behavior: SizingBehavior::Default | SizingBehavior::ExcludeOverscrollMargin,
+                ..
+            }
+        );
+        if fills {
+            div()
+                .size_full()
+                .on_drop(cx.listener(|editor, dragged: &DraggedText, window, cx| {
+                    let position = window.mouse_position();
+                    editor.drop_text(&dragged.text, position, window, cx);
+                }))
+                .child(element)
+                .into_any_element()
+        } else {
+            element.into_any_element()
+        }
     }
 }
 
