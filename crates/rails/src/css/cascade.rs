@@ -231,6 +231,27 @@ impl StyleSet {
         classes
     }
 
+    /// The custom properties the author stylesheets set, each with the first
+    /// value it's given: the one for a light page, before the `@media` rules
+    /// that change it.
+    pub(crate) fn custom_properties(&self) -> Vec<(String, String)> {
+        let mut properties: Vec<(String, String)> = Vec::new();
+        for rule in self
+            .rules
+            .iter()
+            .filter(|rule| rule.origin == Origin::Author)
+        {
+            for declaration in &rule.declarations {
+                if declaration.name.starts_with("--")
+                    && !properties.iter().any(|(name, _)| *name == declaration.name)
+                {
+                    properties.push((declaration.name.clone(), declaration.value.clone()));
+                }
+            }
+        }
+        properties
+    }
+
     /// Where each layer sorts: the position of it and its ancestors among
     /// their siblings, and then its own rules after its sublayers'.
     fn layer_keys(&self) -> HashMap<Vec<String>, Vec<usize>> {

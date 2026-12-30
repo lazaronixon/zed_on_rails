@@ -861,13 +861,281 @@ const DISTRIBUTION: &[&str] = &[
     "stretch",
 ];
 const OVERFLOW: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
-const SIZES: &[&str] = &[
+// The values below are Tailwind CSS 3's default theme, so a style set here
+// matches what its utility classes write: `p-4` is `padding: 1rem`.
+
+/// Tailwind's spacing scale, from `0` and `px` to `96`.
+macro_rules! spacing {
+    ($($extra:literal),* $(,)?) => {
+        &[
+            $($extra,)*
+            "0px", "1px", "0.125rem", "0.25rem", "0.375rem", "0.5rem", "0.625rem", "0.75rem",
+            "0.875rem", "1rem", "1.25rem", "1.5rem", "1.75rem", "2rem", "2.25rem", "2.5rem",
+            "2.75rem", "3rem", "3.5rem", "4rem", "5rem", "6rem", "7rem", "8rem", "9rem", "10rem",
+            "11rem", "12rem", "13rem", "14rem", "15rem", "16rem", "18rem", "20rem", "24rem",
+        ]
+    };
+}
+
+/// Tailwind's spacing scale followed by its fractions, `1/2` to `full`.
+macro_rules! fractions {
+    ($($extra:literal),* $(,)?) => {
+        &[
+            $($extra,)*
+            "0px", "1px", "0.125rem", "0.25rem", "0.375rem", "0.5rem", "0.625rem", "0.75rem",
+            "0.875rem", "1rem", "1.25rem", "1.5rem", "1.75rem", "2rem", "2.25rem", "2.5rem",
+            "2.75rem", "3rem", "3.5rem", "4rem", "5rem", "6rem", "7rem", "8rem", "9rem", "10rem",
+            "11rem", "12rem", "13rem", "14rem", "15rem", "16rem", "18rem", "20rem", "24rem",
+            "50%", "33.333333%", "66.666667%", "25%", "75%", "20%", "40%", "60%", "80%",
+            "16.666667%", "83.333333%", "100%",
+        ]
+    };
+}
+
+const MARGINS: &[&str] = spacing!("auto");
+const PADDINGS: &[&str] = spacing!();
+const INSETS: &[&str] = fractions!("auto");
+const WIDTHS: &[&str] = fractions!("auto", "100vw", "min-content", "max-content", "fit-content");
+const HEIGHTS: &[&str] = fractions!(
     "auto",
-    "100%",
-    "50%",
-    "fit-content",
-    "max-content",
+    "100vh",
+    "100dvh",
     "min-content",
+    "max-content",
+    "fit-content"
+);
+const MIN_WIDTHS: &[&str] = &["0px", "100%", "min-content", "max-content", "fit-content"];
+const MIN_HEIGHTS: &[&str] = &[
+    "0px",
+    "100%",
+    "100vh",
+    "100dvh",
+    "min-content",
+    "max-content",
+    "fit-content",
+];
+/// `max-w-xs` to `max-w-7xl`, `prose`, and the breakpoints.
+const MAX_WIDTHS: &[&str] = &[
+    "none",
+    "0rem",
+    "20rem",
+    "24rem",
+    "28rem",
+    "32rem",
+    "36rem",
+    "42rem",
+    "48rem",
+    "56rem",
+    "64rem",
+    "72rem",
+    "80rem",
+    "100%",
+    "min-content",
+    "max-content",
+    "fit-content",
+    "65ch",
+    "640px",
+    "768px",
+    "1024px",
+    "1280px",
+    "1536px",
+];
+const MAX_HEIGHTS: &[&str] = spacing!(
+    "none",
+    "100%",
+    "100vh",
+    "100dvh",
+    "min-content",
+    "max-content",
+    "fit-content"
+);
+const GAPS: &[&str] = spacing!();
+const FLEX_BASES: &[&str] = fractions!("auto");
+const GRID_COLUMNS: &[&str] = &[
+    "none",
+    "repeat(1, minmax(0, 1fr))",
+    "repeat(2, minmax(0, 1fr))",
+    "repeat(3, minmax(0, 1fr))",
+    "repeat(4, minmax(0, 1fr))",
+    "repeat(5, minmax(0, 1fr))",
+    "repeat(6, minmax(0, 1fr))",
+    "repeat(7, minmax(0, 1fr))",
+    "repeat(8, minmax(0, 1fr))",
+    "repeat(9, minmax(0, 1fr))",
+    "repeat(10, minmax(0, 1fr))",
+    "repeat(11, minmax(0, 1fr))",
+    "repeat(12, minmax(0, 1fr))",
+    "subgrid",
+];
+const GRID_ROWS: &[&str] = &[
+    "none",
+    "repeat(1, minmax(0, 1fr))",
+    "repeat(2, minmax(0, 1fr))",
+    "repeat(3, minmax(0, 1fr))",
+    "repeat(4, minmax(0, 1fr))",
+    "repeat(5, minmax(0, 1fr))",
+    "repeat(6, minmax(0, 1fr))",
+    "repeat(12, minmax(0, 1fr))",
+    "subgrid",
+];
+const GRID_COLUMN_SPANS: &[&str] = &[
+    "auto",
+    "span 1 / span 1",
+    "span 2 / span 2",
+    "span 3 / span 3",
+    "span 4 / span 4",
+    "span 5 / span 5",
+    "span 6 / span 6",
+    "span 7 / span 7",
+    "span 8 / span 8",
+    "span 9 / span 9",
+    "span 10 / span 10",
+    "span 11 / span 11",
+    "span 12 / span 12",
+    "1 / -1",
+];
+const GRID_ROW_SPANS: &[&str] = &[
+    "auto",
+    "span 1 / span 1",
+    "span 2 / span 2",
+    "span 3 / span 3",
+    "span 4 / span 4",
+    "span 5 / span 5",
+    "span 6 / span 6",
+    "span 12 / span 12",
+    "1 / -1",
+];
+/// `text-xs` to `text-9xl`.
+const FONT_SIZES: &[&str] = &[
+    "0.75rem", "0.875rem", "1rem", "1.125rem", "1.25rem", "1.5rem", "1.875rem", "2.25rem", "3rem",
+    "3.75rem", "4.5rem", "6rem", "8rem",
+];
+/// `font-thin` to `font-black`.
+const FONT_WEIGHTS: &[&str] = &[
+    "100", "200", "300", "400", "500", "600", "700", "800", "900",
+];
+/// `font-sans`, `font-serif` and `font-mono`.
+const FONT_FAMILIES: &[&str] = &[
+    "ui-sans-serif, system-ui, sans-serif, \"Apple Color Emoji\", \"Segoe UI Emoji\", \"Segoe UI Symbol\", \"Noto Color Emoji\"",
+    "ui-serif, Georgia, Cambria, \"Times New Roman\", Times, serif",
+    "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace",
+];
+/// `leading-none` to `leading-loose`, then `leading-3` to `leading-10`.
+const LINE_HEIGHTS: &[&str] = &[
+    "1", "1.25", "1.375", "1.5", "1.625", "2", "0.75rem", "1rem", "1.25rem", "1.5rem", "1.75rem",
+    "2rem", "2.25rem", "2.5rem",
+];
+/// `tracking-tighter` to `tracking-widest`.
+const LETTER_SPACINGS: &[&str] = &["-0.05em", "-0.025em", "0em", "0.025em", "0.05em", "0.1em"];
+/// `rounded-none` to `rounded-full`.
+const RADII: &[&str] = &[
+    "0px", "0.125rem", "0.25rem", "0.375rem", "0.5rem", "0.75rem", "1rem", "1.5rem", "9999px",
+];
+/// `border-0` to `border-8`.
+const BORDER_WIDTHS: &[&str] = &["0px", "1px", "2px", "4px", "8px"];
+const OUTLINE_OFFSETS: &[&str] = &["0px", "1px", "2px", "4px", "8px"];
+const OPACITIES: &[&str] = &[
+    "0", "0.05", "0.1", "0.15", "0.2", "0.25", "0.3", "0.35", "0.4", "0.45", "0.5", "0.55", "0.6",
+    "0.65", "0.7", "0.75", "0.8", "0.85", "0.9", "0.95", "1",
+];
+/// `shadow-sm` to `shadow-2xl`, `shadow-inner` and `shadow-none`.
+const SHADOWS: &[&str] = &[
+    "0 1px 2px 0 rgb(0 0 0 / 0.05)",
+    "0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1)",
+    "0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)",
+    "0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1)",
+    "0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1)",
+    "0 25px 50px -12px rgb(0 0 0 / 0.25)",
+    "inset 0 2px 4px 0 rgb(0 0 0 / 0.05)",
+    "none",
+];
+/// `blur-sm` to `blur-3xl`, then the other filters at full strength.
+const FILTERS: &[&str] = &[
+    "none",
+    "blur(4px)",
+    "blur(8px)",
+    "blur(12px)",
+    "blur(16px)",
+    "blur(24px)",
+    "blur(40px)",
+    "blur(64px)",
+    "grayscale(100%)",
+    "invert(100%)",
+    "sepia(100%)",
+    "brightness(.5)",
+    "brightness(1.25)",
+    "contrast(1.25)",
+    "saturate(1.5)",
+    "drop-shadow(0 1px 2px rgb(0 0 0 / 0.1)) drop-shadow(0 1px 1px rgb(0 0 0 / 0.06))",
+];
+const BACKDROP_FILTERS: &[&str] = &[
+    "none",
+    "blur(4px)",
+    "blur(8px)",
+    "blur(12px)",
+    "blur(16px)",
+    "blur(24px)",
+    "blur(40px)",
+    "blur(64px)",
+];
+const TRANSFORMS: &[&str] = &[
+    "none",
+    "scale(0.95)",
+    "scale(1.05)",
+    "scale(1.1)",
+    "rotate(45deg)",
+    "rotate(90deg)",
+    "rotate(180deg)",
+    "translateY(-0.25rem)",
+    "translateX(-50%)",
+    "translate(-50%, -50%)",
+];
+const TRANSFORM_ORIGINS: &[&str] = &[
+    "center",
+    "top",
+    "top right",
+    "right",
+    "bottom right",
+    "bottom",
+    "bottom left",
+    "left",
+    "top left",
+];
+/// `transition`, `transition-all`, `-colors`, `-opacity`, `-shadow`,
+/// `-transform` and `transition-none`.
+const TRANSITIONS: &[&str] = &[
+    "color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter 150ms cubic-bezier(0.4, 0, 0.2, 1)",
+    "all 150ms cubic-bezier(0.4, 0, 0.2, 1)",
+    "color, background-color, border-color, text-decoration-color, fill, stroke 150ms cubic-bezier(0.4, 0, 0.2, 1)",
+    "opacity 150ms cubic-bezier(0.4, 0, 0.2, 1)",
+    "box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1)",
+    "transform 150ms cubic-bezier(0.4, 0, 0.2, 1)",
+    "none",
+];
+/// `animate-spin`, `-ping`, `-pulse`, `-bounce` and `animate-none`.
+const ANIMATIONS: &[&str] = &[
+    "spin 1s linear infinite",
+    "ping 1s cubic-bezier(0, 0, 0.2, 1) infinite",
+    "pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
+    "bounce 1s infinite",
+    "none",
+];
+const Z_INDICES: &[&str] = &["auto", "0", "10", "20", "30", "40", "50"];
+const ORDERS: &[&str] = &[
+    "-9999", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "9999",
+];
+const FLEXES: &[&str] = &["1 1 0%", "1 1 auto", "0 1 auto", "none"];
+const ASPECT_RATIOS: &[&str] = &["auto", "1 / 1", "16 / 9"];
+const OBJECT_POSITIONS: &[&str] = &[
+    "bottom",
+    "center",
+    "left",
+    "left bottom",
+    "left top",
+    "right",
+    "right bottom",
+    "right top",
+    "top",
 ];
 const BORDER_STYLES: &[&str] = &[
     "none", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
@@ -893,12 +1161,12 @@ pub(crate) const CSS_PROPERTIES: &[Def] = &[
         "position",
         &["static", "relative", "absolute", "fixed", "sticky"]
     ),
-    text!("top"),
-    text!("right"),
-    text!("bottom"),
-    text!("left"),
-    text!("inset"),
-    text!("z-index"),
+    choice!("top", INSETS),
+    choice!("right", INSETS),
+    choice!("bottom", INSETS),
+    choice!("left", INSETS),
+    choice!("inset", INSETS),
+    choice!("z-index", Z_INDICES),
     choice!("float", &["none", "left", "right"]),
     choice!("clear", &["none", "left", "right", "both"]),
     choice!("box-sizing", &["content-box", "border-box"]),
@@ -925,23 +1193,23 @@ pub(crate) const CSS_PROPERTIES: &[Def] = &[
             "baseline"
         ]
     ),
-    text!("gap"),
-    text!("row-gap"),
-    text!("column-gap"),
-    text!("flex"),
-    text!("flex-grow"),
-    text!("flex-shrink"),
-    text!("flex-basis"),
-    text!("order"),
-    text!("grid-template-columns"),
-    text!("grid-template-rows"),
+    choice!("gap", GAPS),
+    choice!("row-gap", GAPS),
+    choice!("column-gap", GAPS),
+    choice!("flex", FLEXES),
+    choice!("flex-grow", &["0", "1"]),
+    choice!("flex-shrink", &["0", "1"]),
+    choice!("flex-basis", FLEX_BASES),
+    choice!("order", ORDERS),
+    choice!("grid-template-columns", GRID_COLUMNS),
+    choice!("grid-template-rows", GRID_ROWS),
     text!("grid-template-areas"),
     choice!(
         "grid-auto-flow",
         &["row", "column", "dense", "row dense", "column dense"]
     ),
-    text!("grid-column"),
-    text!("grid-row"),
+    choice!("grid-column", GRID_COLUMN_SPANS),
+    choice!("grid-row", GRID_ROW_SPANS),
     text!("grid-area"),
     choice!("justify-items", &["start", "end", "center", "stretch"]),
     choice!(
@@ -949,46 +1217,35 @@ pub(crate) const CSS_PROPERTIES: &[Def] = &[
         &["auto", "start", "end", "center", "stretch"]
     ),
     choice!("place-items", &["start", "end", "center", "stretch"]),
-    choice!("width", SIZES),
-    choice!("height", SIZES),
-    text!("min-width"),
-    text!("min-height"),
-    text!("max-width"),
-    text!("max-height"),
-    text!("aspect-ratio"),
+    choice!("width", WIDTHS),
+    choice!("height", HEIGHTS),
+    choice!("min-width", MIN_WIDTHS),
+    choice!("min-height", MIN_HEIGHTS),
+    choice!("max-width", MAX_WIDTHS),
+    choice!("max-height", MAX_HEIGHTS),
+    choice!("aspect-ratio", ASPECT_RATIOS),
     choice!(
         "object-fit",
         &["fill", "contain", "cover", "none", "scale-down"]
     ),
-    text!("object-position"),
-    text!("margin"),
-    text!("margin-top"),
-    text!("margin-right"),
-    text!("margin-bottom"),
-    text!("margin-left"),
-    text!("padding"),
-    text!("padding-top"),
-    text!("padding-right"),
-    text!("padding-bottom"),
-    text!("padding-left"),
+    choice!("object-position", OBJECT_POSITIONS),
+    choice!("margin", MARGINS),
+    choice!("margin-top", MARGINS),
+    choice!("margin-right", MARGINS),
+    choice!("margin-bottom", MARGINS),
+    choice!("margin-left", MARGINS),
+    choice!("padding", PADDINGS),
+    choice!("padding-top", PADDINGS),
+    choice!("padding-right", PADDINGS),
+    choice!("padding-bottom", PADDINGS),
+    choice!("padding-left", PADDINGS),
     text!("color"),
-    choice!(
-        "font-family",
-        &["system-ui", "sans-serif", "serif", "monospace"]
-    ),
-    choice!(
-        "font-size",
-        &[
-            "12px", "14px", "16px", "18px", "20px", "24px", "32px", "48px"
-        ]
-    ),
-    choice!(
-        "font-weight",
-        &["normal", "bold", "300", "400", "500", "600", "700", "800"]
-    ),
-    choice!("font-style", &["normal", "italic", "oblique"]),
-    text!("line-height"),
-    text!("letter-spacing"),
+    choice!("font-family", FONT_FAMILIES),
+    choice!("font-size", FONT_SIZES),
+    choice!("font-weight", FONT_WEIGHTS),
+    choice!("font-style", &["normal", "italic"]),
+    choice!("line-height", LINE_HEIGHTS),
+    choice!("letter-spacing", LETTER_SPACINGS),
     choice!(
         "text-align",
         &["left", "center", "right", "justify", "start", "end"]
@@ -1002,7 +1259,7 @@ pub(crate) const CSS_PROPERTIES: &[Def] = &[
         &["none", "uppercase", "lowercase", "capitalize"]
     ),
     choice!("text-overflow", &["clip", "ellipsis"]),
-    text!("text-indent"),
+    choice!("text-indent", PADDINGS),
     text!("text-shadow"),
     choice!(
         "white-space",
@@ -1057,24 +1314,27 @@ pub(crate) const CSS_PROPERTIES: &[Def] = &[
         ]
     ),
     text!("border"),
-    text!("border-width"),
+    choice!("border-width", BORDER_WIDTHS),
     choice!("border-style", BORDER_STYLES),
     text!("border-color"),
-    text!("border-radius"),
+    choice!("border-radius", RADII),
     text!("border-top"),
     text!("border-right"),
     text!("border-bottom"),
     text!("border-left"),
-    text!("outline"),
-    text!("outline-offset"),
-    text!("opacity"),
-    text!("box-shadow"),
-    text!("filter"),
-    text!("backdrop-filter"),
-    text!("transform"),
-    text!("transform-origin"),
-    text!("transition"),
-    text!("animation"),
+    choice!(
+        "outline",
+        &["2px solid transparent", "1px solid", "2px solid"]
+    ),
+    choice!("outline-offset", OUTLINE_OFFSETS),
+    choice!("opacity", OPACITIES),
+    choice!("box-shadow", SHADOWS),
+    choice!("filter", FILTERS),
+    choice!("backdrop-filter", BACKDROP_FILTERS),
+    choice!("transform", TRANSFORMS),
+    choice!("transform-origin", TRANSFORM_ORIGINS),
+    choice!("transition", TRANSITIONS),
+    choice!("animation", ANIMATIONS),
     choice!(
         "cursor",
         &[

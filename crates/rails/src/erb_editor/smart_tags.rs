@@ -1258,7 +1258,11 @@ fn general_tasks(
             .collect();
         tag.submenu("Change Heading Level", levels);
     }
-    if view_path.is_some_and(|path| view_folder(path).is_some()) {
+    let holds_elements = node
+        .children
+        .iter()
+        .any(|child| !matches!(child.kind, NodeKind::Text(_)));
+    if holds_elements && view_path.is_some_and(|path| view_folder(path).is_some()) {
         tag.task(
             "Extract to Partial",
             SmartTask::ExtractPartial(node.range.start),
@@ -1671,6 +1675,23 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_partial_needs_children() {
+        let view = "<div class=\"card\">\n  <h2>Title</h2>\n  <p>Body</p>\n</div>\n";
+        let offers_extract = |tag: &str| {
+            let tag = tag_of(
+                view,
+                &|node: &Node| node.tag().as_deref() == Some(tag),
+                &SmartTagFacts::default(),
+            );
+            labels(&tag)
+                .iter()
+                .any(|label| label == "Extract to Partial")
+        };
+        assert!(offers_extract("div"));
+        assert!(!offers_extract("h2"));
+    }
+
+    #[test]
     fn test_field_tasks() {
         let form = "<%= form_with(model: @customer) do |form| %>\n  <%= form.text_field :first_name %>\n<% end %>\n";
         let is_field = helper_named("text_field");
@@ -1682,7 +1703,6 @@ mod tests {
                 "Add Validation",
                 "Mark Required",
                 "Add Placeholder",
-                "Extract to Partial",
                 "Wrap in Turbo Frame",
                 "Wrap in If",
             ]

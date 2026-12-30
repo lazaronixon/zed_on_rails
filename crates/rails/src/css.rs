@@ -29,7 +29,7 @@ mod values;
 
 pub(crate) use cascade::{
     Alignment, BorderStyle, ComputedStyle, Dimension, Display, FlexDirection, FlexWrap, GridLine,
-    MatchedRule, Overflow, Position, StyleSet, Styles, TextAlign, TextTransform, Track, WhiteSpace,
+    Overflow, Position, StyleSet, Styles, TextAlign, TextTransform, Track, WhiteSpace,
     system_color,
 };
 pub(crate) use media::Environment;

@@ -15281,6 +15281,7 @@ dependencies = [
  "task",
  "tempfile",
  "theme",
+ "theme_settings",
  "toml_edit 0.22.27",
  "ui",
  "ui_input",

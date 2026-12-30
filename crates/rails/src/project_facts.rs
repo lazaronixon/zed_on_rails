@@ -99,6 +99,9 @@ pub(crate) struct ProjectFacts {
     databases: Vec<String>,
     mailboxes: Vec<String>,
     partials: Vec<String>,
+    /// The pictures in `app/assets/images`: the name `image_tag` takes, and
+    /// where the file is.
+    images: Vec<(String, PathBuf)>,
     /// The gems the Gemfile names.
     gems: Vec<String>,
     /// The test folders and files under `test/`, relative to the project.
@@ -114,6 +117,9 @@ pub(crate) struct ProjectFacts {
     channels: Vec<String>,
     migrations: Vec<String>,
     stimulus_controllers: Vec<String>,
+    /// What each Stimulus controller in `app/javascript/controllers`
+    /// declares, for the `data-*` attributes that wire a view to it.
+    stimulus_definitions: Vec<StimulusController>,
     /// The major version of Rails the app runs, from its `Gemfile.lock`.
     rails_major_version: Option<u32>,
 }
@@ -306,6 +312,29 @@ impl ProjectFacts {
                 self.partials.push(partial);
             }
         }
+        for (path, relative) in files(fs, &root.join("app/assets/images")).await {
+            if is_image_file(&relative) {
+                self.images.push((relative, path));
+            }
+        }
+        self.images.sort();
+        for (path, relative) in files(fs, &root.join("app/javascript/controllers")).await {
+            let Some(name) = relative
+                .strip_suffix("_controller.js")
+                .or_else(|| relative.strip_suffix("_controller.ts"))
+            else {
+                continue;
+            };
+            let text = fs.load(&path).await.ok().unwrap_or_default();
+            let controller = StimulusController::parse(&stimulus_identifier(name), &text);
+            self.stimulus_controllers
+                .push(controller.identifier.clone());
+            self.stimulus_definitions.push(controller);
+        }
+        self.stimulus_controllers.sort();
+        self.stimulus_controllers.dedup();
+        self.stimulus_definitions
+            .sort_by(|a, b| a.identifier.cmp(&b.identifier));
         for (_, relative) in files(fs, &root.join("app/helpers")).await {
             if let Some(helper) = relative.strip_suffix("_helper.rb")
                 && helper != "application"
@@ -331,6 +360,27 @@ impl ProjectFacts {
             list.sort();
             list.dedup();
         }
+    }
+
+    /// The pictures in `app/assets/images`, by the name `image_tag` takes,
+    /// with where each file is.
+    pub(crate) fn images(&self) -> &[(String, PathBuf)] {
+        &self.images
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stimulus_controllers(controllers: Vec<StimulusController>) -> Self {
+        Self {
+            stimulus_definitions: controllers,
+            ..Self::default()
+        }
+    }
+
+    /// The Stimulus controller `data-controller` names `identifier`.
+    pub(crate) fn stimulus_controller(&self, identifier: &str) -> Option<&StimulusController> {
+        self.stimulus_definitions
+            .iter()
+            .find(|controller| controller.identifier == identifier)
     }
 
     /// The items `source` offers.
@@ -437,29 +487,6 @@ impl ProjectFacts {
             .get(&table_for_class(class))
             .cloned()
             .unwrap_or_default()
-    }
-
-    pub(crate) fn rails_major_version(&self) -> Option<u32> {
-        self.rails_major_version
-    }
-
-    /// The columns of the model `class`, in the schema's order, each with its
-    /// type.
-    pub(crate) fn typed_columns_of_model(&self, class: &str) -> Vec<(String, String)> {
-        let table = table_for_class(class);
-        let types = self.column_types.get(&table);
-        self.tables
-            .get(&table)
-            .into_iter()
-            .flatten()
-            .map(|column| {
-                let kind = types
-                    .and_then(|types| types.get(column))
-                    .cloned()
-                    .unwrap_or_default();
-                (column.clone(), kind)
-            })
-            .collect()
     }
 
     /// The names of the associations the model `class` declares.
@@ -834,6 +861,241 @@ fn database_names(text: &str) -> Vec<String> {
     names
 }
 
+/// The `data-controller` identifier of the controller `name`, its path in
+/// `app/javascript/controllers` without the suffix: `admin--user-list` for
+/// `admin/user_list`.
+fn stimulus_identifier(name: &str) -> String {
+    name.replace('/', "--").replace('_', "-")
+}
+
+/// What a Stimulus controller declares that a view wires up with `data-*`
+/// attributes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct StimulusController {
+    pub(crate) identifier: String,
+    /// Its `static targets`, which `data-<identifier>-target` names.
+    pub(crate) targets: Vec<String>,
+    /// Its `static values`, with their types, such as `Number`, which
+    /// `data-<identifier>-<name>-value` sets.
+    pub(crate) values: Vec<(String, String)>,
+    /// Its `static classes`, which `data-<identifier>-<name>-class` sets.
+    pub(crate) classes: Vec<String>,
+    /// Its `static outlets`, which `data-<identifier>-<name>-outlet` points
+    /// at with a selector.
+    pub(crate) outlets: Vec<String>,
+    /// The methods a `data-action` can call, in the order it defines them.
+    pub(crate) actions: Vec<String>,
+    /// The action params its actions read, `event.params.id`, which
+    /// `data-<identifier>-<name>-param` passes.
+    pub(crate) params: Vec<String>,
+}
+
+impl StimulusController {
+    /// What the controller source `text` declares. It's read the way
+    /// controllers are written, not parsed as JavaScript.
+    pub(crate) fn parse(identifier: &str, text: &str) -> Self {
+        Self {
+            identifier: identifier.to_string(),
+            targets: static_list(text, "targets"),
+            values: static_values(text),
+            classes: static_list(text, "classes"),
+            outlets: static_list(text, "outlets"),
+            actions: action_methods(text),
+            params: action_params(text),
+        }
+    }
+}
+
+/// The action params `text` reads: `params.id`, or the names in a
+/// destructured `{ params: { id, kind } }`.
+fn action_params(text: &str) -> Vec<String> {
+    let identifier = |text: &str| {
+        text.chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+            .collect::<String>()
+    };
+    let mut params = Vec::new();
+    let mut add = |name: String| {
+        if !name.is_empty() && !params.contains(&name) {
+            params.push(name);
+        }
+    };
+    for (index, _) in text.match_indices("params") {
+        let before = text[..index].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+            continue;
+        }
+        let rest = &text[index + "params".len()..];
+        if let Some(member) = rest.strip_prefix('.') {
+            add(identifier(member));
+        } else if let Some(object) = rest
+            .trim_start()
+            .strip_prefix(':')
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix('{'))
+            && let Some((names, _)) = object.split_once('}')
+        {
+            for name in names.split(',') {
+                add(identifier(name.trim()));
+            }
+        }
+    }
+    params
+}
+
+/// The text inside the brackets of `static <name> = …`, where the brackets
+/// are `open` and its matching close.
+fn static_body<'a>(text: &'a str, name: &str, open: char) -> Option<&'a str> {
+    let close = if open == '[' { ']' } else { '}' };
+    let declaration = format!("static {name}");
+    let mut search = text;
+    while let Some(found) = search.find(&declaration) {
+        let rest = &search[found + declaration.len()..];
+        let after = rest.trim_start();
+        if let Some(value) = after.strip_prefix('=') {
+            let value = value.trim_start();
+            if let Some(body) = value.strip_prefix(open) {
+                let mut depth = 1;
+                for (index, character) in body.char_indices() {
+                    if character == open {
+                        depth += 1;
+                    } else if character == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            return body.get(..index);
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+        search = rest;
+    }
+    None
+}
+
+/// The quoted names of `static <name> = [ … ]`.
+fn static_list(text: &str, name: &str) -> Vec<String> {
+    let Some(body) = static_body(text, name, '[') else {
+        return Vec::new();
+    };
+    body.split(',')
+        .map(|item| item.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`')))
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The names and types of `static values = { … }`: `count: Number`, or
+/// `count: { type: Number, default: 0 }`.
+fn static_values(text: &str) -> Vec<(String, String)> {
+    let Some(body) = static_body(text, "values", '{') else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for (index, character) in body.char_indices() {
+        match character {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth -= 1,
+            ',' if depth == 0 => {
+                entries.push(&body[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&body[start..]);
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once(':')?;
+            let key = key.trim().trim_matches(|c| matches!(c, '"' | '\''));
+            if key.is_empty() {
+                return None;
+            }
+            let value = value.trim();
+            let kind = match value.strip_prefix('{') {
+                Some(object) => object
+                    .split_once("type")
+                    .and_then(|(_, rest)| rest.trim_start().strip_prefix(':'))
+                    .map(|rest| {
+                        rest.trim_start()
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric())
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default(),
+                None => value.chars().take_while(|c| c.is_alphanumeric()).collect(),
+            };
+            Some((key.to_string(), kind))
+        })
+        .collect()
+}
+
+/// The methods a controller defines that an action can call: lines like
+/// `toggle(event) {`, leaving out Stimulus's own callbacks.
+fn action_methods(text: &str) -> Vec<String> {
+    const NOT_ACTIONS: &[&str] = &[
+        "constructor",
+        "initialize",
+        "connect",
+        "disconnect",
+        "if",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "function",
+        "return",
+    ];
+    let mut actions = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("async ").unwrap_or(line).trim_start();
+        let Some(open) = line.find('(') else {
+            continue;
+        };
+        let Some(close) = line.rfind(')') else {
+            continue;
+        };
+        let name = &line[..open];
+        let parameters = line.get(open + 1..close).unwrap_or_default();
+        let defines = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            && !parameters.contains("=>")
+            && !parameters.contains('(')
+            && line[close + 1..].trim() == "{";
+        let callback = ["Connected", "Disconnected", "Changed"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix));
+        if defines
+            && !callback
+            && !NOT_ACTIONS.contains(&name)
+            && !actions.iter().any(|action| action == name)
+        {
+            actions.push(name.to_string());
+        }
+    }
+    actions
+}
+
+/// Whether the file at `relative` is a picture a page can show.
+fn is_image_file(relative: &str) -> bool {
+    Path::new(relative)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "avif" | "ico" | "bmp"
+            )
+        })
+}
+
 /// `messages/message` for `messages/_message.html.erb`.
 fn partial_name(relative: &str) -> Option<String> {
     let (directory, file) = relative.rsplit_once('/')?;
@@ -1178,5 +1440,63 @@ end
             Some("messages/message")
         );
         assert_eq!(partial_name("messages/show.html.erb"), None);
+    }
+
+    #[test]
+    fn test_stimulus_controller() {
+        let text = r#"
+import { Controller } from "@hotwired/stimulus"
+
+export default class extends Controller {
+  static targets = [ "source", 'output' ]
+  static values = {
+    url: String,
+    refreshInterval: { type: Number, default: 5000 },
+    open: Boolean
+  }
+  static classes = ["active"]
+  static outlets = [ "result-list" ]
+
+  connect() {
+    this.timer = setTimeout(() => {
+      this.load()
+    }, 10)
+  }
+
+  async load() {
+    fetch(this.urlValue).then(response => {
+      return response.text()
+    })
+  }
+
+  remove({ params: { id, kind = "row" } }) {
+    console.log(id, kind)
+  }
+
+  toggle(event) {
+    const url = event.params.url
+    if (this.openValue) {
+      this.close()
+    }
+  }
+
+  openValueChanged() {}
+}
+"#;
+        let controller = StimulusController::parse("search", text);
+        assert_eq!(controller.targets, ["source", "output"]);
+        assert_eq!(
+            controller.values,
+            [
+                ("url".to_string(), "String".to_string()),
+                ("refreshInterval".to_string(), "Number".to_string()),
+                ("open".to_string(), "Boolean".to_string()),
+            ]
+        );
+        assert_eq!(controller.classes, ["active"]);
+        assert_eq!(controller.outlets, ["result-list"]);
+        assert_eq!(controller.actions, ["load", "remove", "toggle"]);
+        assert_eq!(controller.params, ["id", "kind", "url"]);
+        assert_eq!(stimulus_identifier("admin/user_list"), "admin--user-list");
     }
 }
