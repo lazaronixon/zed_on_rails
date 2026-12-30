@@ -44,6 +44,8 @@ pub struct InputField {
     /// An optional validation error. When set, the field's border turns red
     /// and the message is shown as hint subtext below the field.
     error: Option<SharedString>,
+    /// Whether the field is drawn shorter, for dense panels.
+    compact: bool,
 }
 
 impl Focusable for InputField {
@@ -71,7 +73,14 @@ impl InputField {
             tab_stop: true,
             masked: None,
             error: None,
+            compact: false,
         }
+    }
+
+    /// Draws the field shorter, with a smaller icon, for dense panels.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub fn start_icon(mut self, icon: IconName) -> Self {
@@ -182,10 +191,14 @@ impl Render for InputField {
                 h_flex()
                     .track_focus(&configured_handle)
                     .min_w(self.min_width)
-                    .min_h_8()
                     .w_full()
-                    .px_2()
-                    .py_1p5()
+                    .map(|this| {
+                        if self.compact {
+                            this.min_h_6().px_1p5().py_0p5()
+                        } else {
+                            this.min_h_8().px_2().py_1p5()
+                        }
+                    })
                     .flex_grow_1()
                     .text_color(style.text_color)
                     .rounded_md()
@@ -198,8 +211,15 @@ impl Render for InputField {
                     )
                     .when(has_error, |this| this.border_color(error_border))
                     .when_some(self.start_icon, |this, icon| {
-                        this.gap_1()
-                            .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+                        this.gap_1().child(
+                            Icon::new(icon)
+                                .size(if self.compact {
+                                    IconSize::XSmall
+                                } else {
+                                    IconSize::Small
+                                })
+                                .color(Color::Muted),
+                        )
                     })
                     .child(self.editor.render(window, cx))
                     .when_some(self.masked, |this, is_masked| {

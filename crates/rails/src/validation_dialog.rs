@@ -688,6 +688,25 @@ impl ValidationDialog {
         Self::open(true, workspace, window, cx);
     }
 
+    /// Opens the dialog for an Active Record validation of `attribute` in the
+    /// model `editor` shows.
+    pub(crate) fn toggle_for_attribute(
+        editor: WeakEntity<Editor>,
+        attribute: &str,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let attribute = attribute.to_string();
+        workspace.toggle_modal(window, cx, |window, cx| {
+            let dialog = Self::new(editor, false, window, cx);
+            dialog
+                .attributes_input
+                .update(cx, |input, cx| input.set_text(&attribute, window, cx));
+            dialog
+        });
+    }
+
     fn open(
         active_model: bool,
         workspace: &mut Workspace,

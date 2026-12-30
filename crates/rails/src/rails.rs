@@ -4,6 +4,7 @@ mod attribute_dialog;
 mod broadcast_dialog;
 mod bundle_add_dialog;
 mod callback_dialog;
+mod color_picker;
 mod combo_box;
 mod command_picker;
 mod composed_of_dialog;
@@ -28,6 +29,7 @@ mod github_editor;
 mod gitignore_editor;
 mod jbuilder_editor;
 mod kamal;
+mod layout_picker;
 mod list_editor;
 mod locale_editor;
 mod migration_generator_dialog;
@@ -38,6 +40,7 @@ mod nested_attributes_dialog;
 mod new_project;
 mod normalization_dialog;
 mod options_dialog;
+mod palette_item_dialog;
 mod project_facts;
 mod property_catalog;
 mod puma_editor;
@@ -45,6 +48,7 @@ mod rich_text_dialog;
 mod routes_dialog;
 mod routes_editor;
 mod ruby_calls_editor;
+mod ruby_code_dialog;
 mod ruby_version_editor;
 mod schema_editor;
 mod scope_dialog;
@@ -348,6 +352,16 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &zed_actions::rails::Generate, window, cx| {
                 command_picker::toggle_generate_picker(workspace, window, cx);
             })
+            .register_action(
+                |workspace, action: &zed_actions::rails::GenerateWith, window, cx| {
+                    command_picker::toggle_generator_form(
+                        workspace,
+                        action.generator.clone(),
+                        window,
+                        cx,
+                    );
+                },
+            )
             .register_action(
                 |workspace, _: &zed_actions::rails::GenerateModel, window, cx| {
                     command_picker::toggle_generator_form(

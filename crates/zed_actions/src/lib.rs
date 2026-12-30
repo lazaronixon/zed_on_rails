@@ -663,6 +663,15 @@ pub mod rails {
             TestWithOptions,
         ]
     );
+
+    /// Opens the dialog of one `rails generate` generator, such as `job` or
+    /// `mailer`, built from its `--help`.
+    #[derive(PartialEq, Clone, serde::Deserialize, Default, schemars::JsonSchema, gpui::Action)]
+    #[action(namespace = rails)]
+    #[serde(deny_unknown_fields)]
+    pub struct GenerateWith {
+        pub generator: String,
+    }
 }
 
 pub mod bundle {

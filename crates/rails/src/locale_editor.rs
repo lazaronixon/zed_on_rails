@@ -450,6 +450,31 @@ fn set_translation_edit(
     Ok((position..position, code))
 }
 
+/// The translation of `key` in `locale` in the locale file `text`.
+pub(crate) fn translation(text: &str, locale: &str, key: &str) -> Option<String> {
+    let entries = parse_yaml(text)?;
+    translations(&entries)
+        .into_iter()
+        .find(|translation| translation.locale == locale && translation.key == key)
+        .map(|translation| translation.value)
+}
+
+/// The locale file `text` with the translation of `key` in `locale` set to
+/// `value`, or why it can't be.
+pub(crate) fn with_translation(
+    text: &str,
+    locale: &str,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
+    let entries =
+        parse_yaml(text).ok_or_else(|| "The locale file can't be read as YAML.".to_string())?;
+    let (range, code) = set_translation_edit(text, &entries, locale, key, value)?;
+    let mut result = text.to_string();
+    result.replace_range(range, &code);
+    Ok(result)
+}
+
 /// The lines of `segments` nested one in another, from `indent`, the last
 /// one with `value`.
 fn nested_keys(segments: &[&str], indent: usize, step: usize, value: &str) -> String {

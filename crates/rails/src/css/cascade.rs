@@ -54,6 +54,27 @@ pub(crate) struct Applied {
     pub(crate) selector: String,
 }
 
+/// A rule whose selector matches an element, as a browser's inspector lists
+/// it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MatchedRule {
+    /// The selector as it's written, or `style` for the element's own
+    /// `style` attribute.
+    pub(crate) selector: String,
+    pub(crate) user_agent: bool,
+    pub(crate) declarations: Vec<MatchedDeclaration>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MatchedDeclaration {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) important: bool,
+    /// Whether a declaration of another rule, or a later one of this rule,
+    /// wins over it.
+    pub(crate) overridden: bool,
+}
+
 /// The computed styles of the elements of a page, by their index.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Styles {
@@ -61,6 +82,8 @@ pub(crate) struct Styles {
     /// The author declarations that win for each element, by the property
     /// they're written for.
     pub(crate) applied: Vec<Vec<Applied>>,
+    /// The rules that match each element, the one that wins first.
+    pub(crate) matched: Vec<Vec<MatchedRule>>,
 }
 
 impl Default for StyleSet {
@@ -208,6 +231,27 @@ impl StyleSet {
         classes
     }
 
+    /// The custom properties the author stylesheets set, each with the first
+    /// value it's given: the one for a light page, before the `@media` rules
+    /// that change it.
+    pub(crate) fn custom_properties(&self) -> Vec<(String, String)> {
+        let mut properties: Vec<(String, String)> = Vec::new();
+        for rule in self
+            .rules
+            .iter()
+            .filter(|rule| rule.origin == Origin::Author)
+        {
+            for declaration in &rule.declarations {
+                if declaration.name.starts_with("--")
+                    && !properties.iter().any(|(name, _)| *name == declaration.name)
+                {
+                    properties.push((declaration.name.clone(), declaration.value.clone()));
+                }
+            }
+        }
+        properties
+    }
+
     /// Where each layer sorts: the position of it and its ancestors among
     /// their siblings, and then its own rules after its sublayers'.
     fn layer_keys(&self) -> HashMap<Vec<String>, Vec<usize>> {
@@ -258,6 +302,7 @@ impl StyleSet {
                 .unwrap_or(&initial);
             let mut candidates: HashMap<String, Vec<Candidate>> = HashMap::new();
             let mut written: HashMap<String, (Priority, Applied)> = HashMap::new();
+            let mut matched = Vec::<(Priority, MatchedRule, Vec<Priority>)>::new();
             for (rule_index, rule, layer) in &active {
                 let Some(specificity) = rule
                     .selectors
@@ -268,6 +313,22 @@ impl StyleSet {
                 else {
                     continue;
                 };
+                matched.push((
+                    Priority::new(
+                        rule.origin,
+                        false,
+                        false,
+                        layer,
+                        specificity,
+                        (*rule_index, 0),
+                    ),
+                    MatchedRule {
+                        selector: rule.written.clone(),
+                        user_agent: rule.origin == Origin::UserAgent,
+                        declarations: Vec::new(),
+                    },
+                    Vec::new(),
+                ));
                 for (declaration_index, declaration) in rule.declarations.iter().enumerate() {
                     let priority = Priority::new(
                         rule.origin,
@@ -277,6 +338,15 @@ impl StyleSet {
                         specificity,
                         (*rule_index, declaration_index),
                     );
+                    if let Some((_, rule, priorities)) = matched.last_mut() {
+                        rule.declarations.push(MatchedDeclaration {
+                            name: declaration.name.clone(),
+                            value: declaration.value.clone(),
+                            important: declaration.important,
+                            overridden: false,
+                        });
+                        priorities.push(priority.clone());
+                    }
                     if rule.origin == Origin::Author
                         && written
                             .get(&declaration.name)
@@ -307,6 +377,12 @@ impl StyleSet {
                 }
             }
             if let Some(style) = tree.attribute(index, "style") {
+                let mut rule = MatchedRule {
+                    selector: "style".to_string(),
+                    user_agent: false,
+                    declarations: Vec::new(),
+                };
+                let mut priorities = Vec::new();
                 for (declaration_index, declaration) in
                     parse_declaration_list(style).into_iter().enumerate()
                 {
@@ -318,6 +394,13 @@ impl StyleSet {
                         (u32::MAX, 0, 0),
                         (usize::MAX, declaration_index),
                     );
+                    rule.declarations.push(MatchedDeclaration {
+                        name: declaration.name.clone(),
+                        value: declaration.value.clone(),
+                        important: declaration.important,
+                        overridden: false,
+                    });
+                    priorities.push(priority.clone());
                     for (longhand, value) in expand(&declaration.name, &declaration.value) {
                         candidates.entry(longhand).or_default().push(Candidate {
                             priority: priority.clone(),
@@ -328,6 +411,15 @@ impl StyleSet {
                         });
                     }
                 }
+                let rule_priority = Priority::new(
+                    Origin::Author,
+                    false,
+                    true,
+                    &[],
+                    (u32::MAX, 0, 0),
+                    (usize::MAX, 0),
+                );
+                matched.push((rule_priority, rule, priorities));
             }
             let context = Context {
                 parent,
@@ -348,9 +440,45 @@ impl StyleSet {
             applied.sort_by(|first, second| first.name.cmp(&second.name));
             styles.computed.push(style);
             styles.applied.push(applied);
+            styles.matched.push(matched_rules(matched));
         }
         styles
     }
+}
+
+/// The rules that match an element, the one that wins first, each of their
+/// declarations marked overridden when another wins over it for its property.
+fn matched_rules(mut matched: Vec<(Priority, MatchedRule, Vec<Priority>)>) -> Vec<MatchedRule> {
+    let mut winners: HashMap<&str, &Priority> = HashMap::new();
+    for (_, rule, priorities) in &matched {
+        for (declaration, priority) in rule.declarations.iter().zip(priorities) {
+            let name = physical(&declaration.name);
+            if winners.get(name).is_none_or(|winner| *winner < priority) {
+                winners.insert(name, priority);
+            }
+        }
+    }
+    let overridden = matched
+        .iter()
+        .map(|(_, rule, priorities)| {
+            rule.declarations
+                .iter()
+                .zip(priorities)
+                .map(|(declaration, priority)| {
+                    winners
+                        .get(physical(&declaration.name))
+                        .is_some_and(|winner| *winner != priority)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    for ((_, rule, _), overridden) in matched.iter_mut().zip(overridden) {
+        for (declaration, overridden) in rule.declarations.iter_mut().zip(overridden) {
+            declaration.overridden = overridden;
+        }
+    }
+    matched.sort_by(|(first, ..), (second, ..)| second.cmp(first));
+    matched.into_iter().map(|(_, rule, _)| rule).collect()
 }
 
 /// Where a declaration stands in the cascade: the higher, the more it wins.
@@ -2913,6 +3041,45 @@ mod tests {
             single("", "input", &[("type", "hidden")]).display,
             Display::None
         );
+    }
+
+    #[test]
+    fn test_matched_rules() {
+        let mut tree = ElementTree::default();
+        let html = tree.add(None, "html", Vec::new());
+        let body = tree.add(Some(html), "body", Vec::new());
+        let paragraph = tree.add(
+            Some(body),
+            "p",
+            attributes(&[("class", "note"), ("style", "margin-top: 0")]),
+        );
+        let styles = styles(
+            "p { color: red; margin: 1em } .note { color: blue } div { color: green }",
+            &tree,
+            false,
+        );
+        let matched = styles.matched.get(paragraph).cloned().unwrap_or_default();
+        let selectors = matched
+            .iter()
+            .filter(|rule| !rule.user_agent)
+            .map(|rule| rule.selector.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(selectors, ["style", ".note", "p"]);
+        // The browser's rules lose to the author's, so they come last.
+        assert!(matched.iter().skip(3).all(|rule| rule.user_agent));
+        assert!(matched.len() > 3);
+        let overridden = |selector: &str, name: &str| {
+            matched
+                .iter()
+                .filter(|rule| rule.selector == selector && !rule.user_agent)
+                .flat_map(|rule| &rule.declarations)
+                .find(|declaration| declaration.name == name)
+                .map(|declaration| declaration.overridden)
+        };
+        assert_eq!(overridden(".note", "color"), Some(false));
+        assert_eq!(overridden("p", "color"), Some(true));
+        assert_eq!(overridden("p", "margin"), Some(false));
+        assert_eq!(overridden("style", "margin-top"), Some(false));
     }
 
     #[test]

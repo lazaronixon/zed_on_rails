@@ -6,6 +6,49 @@ use settings::Settings;
 use terminal_view::terminal_panel;
 use zed_actions::{Quit, assistant, debug_panel, dev, git_panel, project_panel};
 
+/// An item that opens the dialog of the Rails generator `generator`.
+fn generate(label: &'static str, generator: &str) -> MenuItem {
+    MenuItem::action(
+        label,
+        zed_actions::rails::GenerateWith {
+            generator: generator.to_string(),
+        },
+    )
+}
+
+/// File > New: an empty file and what's made most days, each opening its
+/// generator's dialog, with the other generators under More.
+fn new_menu() -> Menu {
+    Menu::new("New").items([
+        MenuItem::action("File", workspace::NewFile),
+        MenuItem::separator(),
+        MenuItem::action("Model…", zed_actions::rails::GenerateModel),
+        MenuItem::action("Migration…", zed_actions::rails::GenerateMigration),
+        MenuItem::action("Controller…", zed_actions::rails::GenerateController),
+        MenuItem::action("Scaffold…", zed_actions::rails::GenerateScaffold),
+        generate("Stimulus Controller…", "stimulus"),
+        generate("Job…", "job"),
+        MenuItem::separator(),
+        MenuItem::submenu(Menu::new("More").items([
+            generate("Resource…", "resource"),
+            generate("Scaffold Controller…", "scaffold_controller"),
+            generate("Helper…", "helper"),
+            MenuItem::separator(),
+            generate("Mailer…", "mailer"),
+            generate("Mailbox…", "mailbox"),
+            generate("Channel…", "channel"),
+            MenuItem::separator(),
+            generate("Integration Test…", "integration_test"),
+            generate("System Test…", "system_test"),
+            generate("Benchmark…", "benchmark"),
+            MenuItem::separator(),
+            generate("Authentication…", "authentication"),
+            generate("Rake Task…", "task"),
+            generate("Custom Generator…", "generator"),
+        ])),
+    ])
+}
+
 pub fn app_menus(cx: &mut App) -> Vec<Menu> {
     let mut view_items = vec![
         MenuItem::action(
@@ -116,7 +159,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             name: "File".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("New", workspace::NewFile),
+                MenuItem::submenu(new_menu()),
                 MenuItem::action("New Window", workspace::NewWindow),
                 MenuItem::action("New Project…", zed_actions::rails::NewProject),
                 MenuItem::separator(),
@@ -275,19 +318,11 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Run Project", zed_actions::rails::Server),
                 MenuItem::action("Run Tests", zed_actions::rails::RunAllTests),
                 MenuItem::separator(),
-                MenuItem::action("Generate…", zed_actions::rails::Generate),
                 MenuItem::action("Migrate", zed_actions::rails::DatabaseMigrate),
                 MenuItem::action("Console", zed_actions::rails::Console),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Rails").items([
-                    MenuItem::submenu(Menu::new("Generate").items([
-                        MenuItem::action("Generate…", zed_actions::rails::Generate),
-                        MenuItem::separator(),
-                        MenuItem::action("Model…", zed_actions::rails::GenerateModel),
-                        MenuItem::action("Migration…", zed_actions::rails::GenerateMigration),
-                        MenuItem::action("Controller…", zed_actions::rails::GenerateController),
-                        MenuItem::action("Scaffold…", zed_actions::rails::GenerateScaffold),
-                    ])),
+                    MenuItem::action("Generate…", zed_actions::rails::Generate),
                     MenuItem::action("Destroy…", zed_actions::rails::Destroy),
                     MenuItem::separator(),
                     MenuItem::submenu(Menu::new("Server").items([

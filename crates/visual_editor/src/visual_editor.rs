@@ -57,6 +57,11 @@ pub trait VisualEditorProvider: 'static {
     fn code_point(&self, _visual: &dyn ItemHandle, _cx: &App) -> Option<Point> {
         None
     }
+
+    /// The name of its visual editor on the switch beside Code.
+    fn label(&self) -> &'static str {
+        "Visual"
+    }
 }
 
 #[derive(Default)]
@@ -307,6 +312,7 @@ enum Showing {
 pub struct VisualEditorSwitch {
     workspace: WeakEntity<Workspace>,
     active_item: Option<(Showing, Box<dyn ItemHandle>)>,
+    visual_label: &'static str,
 }
 
 impl VisualEditorSwitch {
@@ -314,6 +320,7 @@ impl VisualEditorSwitch {
         Self {
             workspace,
             active_item: None,
+            visual_label: "Visual",
         }
     }
 
@@ -353,12 +360,24 @@ impl ToolbarItemView for VisualEditorSwitch {
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
         cx.default_global::<VisualEditors>().forget_closed();
-        self.active_item = active_pane_item.and_then(|item| {
-            if is_visual_editor(item.item_id(), cx) {
-                return Some((Showing::Visual, item.boxed_clone()));
+        let active = active_pane_item.and_then(|item| {
+            if let Some(replaced) = cx
+                .try_global::<VisualEditors>()
+                .and_then(|editors| editors.replaced_code.get(&item.item_id()))
+            {
+                return Some((
+                    Showing::Visual,
+                    item.boxed_clone(),
+                    replaced.provider.label(),
+                ));
             }
             let editor = item.act_as::<Editor>(cx)?;
-            has_visual_editor(editor.read(cx), cx).then(|| (Showing::Code, item.boxed_clone()))
+            let provider = provider_for(editor.read(cx), cx)?;
+            Some((Showing::Code, item.boxed_clone(), provider.label()))
+        });
+        self.active_item = active.map(|(showing, item, label)| {
+            self.visual_label = label;
+            (showing, item)
         });
         cx.notify();
         if self.active_item.is_some() {
@@ -385,14 +404,7 @@ impl Render for VisualEditorSwitch {
                 Self::switch_to(&this, showing, window, cx);
             })
             .tooltip(move |_window, cx| {
-                ui::Tooltip::for_action(
-                    match showing {
-                        Showing::Visual => "Show Visual",
-                        Showing::Code => "Show Code",
-                    },
-                    &Toggle,
-                    cx,
-                )
+                ui::Tooltip::for_action(format!("Show {label}"), &Toggle, cx)
             })
         };
         // The file's path follows in the same toolbar row, as far from the
@@ -403,7 +415,7 @@ impl Render for VisualEditorSwitch {
                 ToggleButtonGroup::single_row(
                     "visual-editor-switch",
                     [
-                        button("Visual", Showing::Visual),
+                        button(self.visual_label, Showing::Visual),
                         button("Code", Showing::Code),
                     ],
                 )

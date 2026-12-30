@@ -168,6 +168,9 @@ pub(crate) struct PageStyles {
     /// The elements of the layout around its `<%= yield %>`, outermost
     /// first, which the view's elements are matched and inherit in.
     pub(crate) ancestors: Vec<LayoutElement>,
+    /// The nodes of the layout the view is put in at its `<%= yield %>`,
+    /// when it has one.
+    pub(crate) layout: Vec<Node>,
     /// The remote stylesheets that were read from the copies kept of them,
     /// rather than fetched.
     pub(crate) cached_remote: Vec<String>,
@@ -180,6 +183,7 @@ impl Default for PageStyles {
         PageStyles {
             set: StyleSet::new(),
             ancestors: default_ancestors(),
+            layout: Vec::new(),
             cached_remote: Vec::new(),
             unavailable: Vec::new(),
         }
@@ -673,6 +677,7 @@ async fn read_page_styles(
                     && !ancestors.is_empty()
                 {
                     loader.styles.ancestors = ancestors;
+                    loader.styles.layout = nodes;
                 }
             }
         }

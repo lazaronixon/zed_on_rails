@@ -84,33 +84,11 @@ fn is_reference(field_type: &str) -> bool {
     field_type.starts_with("references")
 }
 
-fn is_valid_size(field_type: &str, size: &str) -> bool {
-    let is_number = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit());
-    if field_type == "decimal" {
-        size.replace(' ', "")
-            .split_once(',')
-            .is_some_and(|(precision, scale)| is_number(precision) && is_number(scale))
-    } else {
-        is_number(size)
-    }
-}
-
-/// Whether a type takes a size in braces: a limit, such as `string{40}`, or
-/// a precision and scale, such as `decimal{10,2}`.
-fn takes_size(field_type: &str) -> bool {
-    matches!(
-        field_type,
-        "string" | "text" | "binary" | "integer" | "decimal"
-    )
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelField {
     pub name: String,
     /// A type from the generator's list, such as `string` or `references`.
     pub field_type: String,
-    /// The limit, or a decimal's precision and scale, such as `10,2`.
-    pub size: String,
     pub index: FieldIndex,
     /// Writes `!`, which makes the column `null: false`.
     pub not_null: bool,
@@ -124,10 +102,6 @@ impl ModelField {
             return None;
         }
         let mut argument = format!("{name}:{}", self.field_type);
-        let size = self.size.trim().replace(' ', "");
-        if !size.is_empty() && takes_size(&self.field_type) {
-            argument.push_str(&format!("{{{size}}}"));
-        }
         if self.not_null && has_column(&self.field_type) && !is_reference(&self.field_type) {
             argument.push('!');
         }
@@ -323,7 +297,6 @@ impl ModelGeneratorOptions {
 struct FieldRow {
     id: usize,
     name_input: Entity<InputField>,
-    size_input: Entity<InputField>,
     field_type: &'static str,
     index: FieldIndex,
     not_null: bool,
@@ -386,11 +359,6 @@ impl FieldList {
             .map(|row| ModelField {
                 name: row.name_input.read(cx).text(cx),
                 field_type: row.field_type.to_string(),
-                size: if removing {
-                    String::new()
-                } else {
-                    row.size_input.read(cx).text(cx)
-                },
                 index: if removing {
                     FieldIndex::None
                 } else {
@@ -403,12 +371,10 @@ impl FieldList {
 
     fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputField> {
         let name_input = cx.new(|cx| InputField::new(window, cx, "Field name").tab_index(0));
-        let size_input = cx.new(|cx| InputField::new(window, cx, "Size").tab_index(0));
-        let subscriptions = settings_layout::redraw_on_edit([&name_input, &size_input], window, cx);
+        let subscriptions = settings_layout::redraw_on_edit([&name_input], window, cx);
         self.rows.push(FieldRow {
             id: self.next_id,
             name_input: name_input.clone(),
-            size_input,
             field_type: FIELD_TYPES[0].0,
             index: FieldIndex::default(),
             not_null: false,
@@ -534,9 +500,6 @@ impl FieldList {
                 window,
                 cx,
             ))
-            .when(!removing && takes_size(row.field_type), |this| {
-                this.child(div().w(rems(5.)).child(row.size_input.clone()))
-            })
             .when(
                 !removing && has_column(row.field_type) && !reference,
                 |this| {
@@ -649,8 +612,7 @@ impl ModelGeneratorDialog {
         let fields = cx.new(|cx| {
             let description = if generator.has_model() {
                 "The model's columns. Timestamps are added for you, and fields left \
-                 without a name are skipped. Size is a limit, such as 40, or a decimal's \
-                 precision and scale, such as 10,2."
+                 without a name are skipped."
             } else {
                 "The model's attributes, shown in the views and used by the tests. \
                  Nothing is added to the database."
@@ -741,20 +703,6 @@ impl ModelGeneratorDialog {
                 }
                 ModelGenerator::Resource => "Enter the resource's name.",
                 ModelGenerator::Scaffold => "Enter the scaffold's name.",
-            });
-        }
-        let invalid_size = options.fields.iter().find(|field| {
-            let size = field.size.trim();
-            !field.name.trim().is_empty()
-                && takes_size(&field.field_type)
-                && !size.is_empty()
-                && !is_valid_size(&field.field_type, size)
-        });
-        if let Some(field) = invalid_size {
-            return Err(if field.field_type == "decimal" {
-                "Size takes a precision and scale, such as 10,2."
-            } else {
-                "Size takes a whole number, such as 40."
             });
         }
         Ok(options.arguments())
@@ -1091,26 +1039,13 @@ mod tests {
     }
 
     #[test]
-    fn test_field_sizes_and_references() {
-        let sized = |field_type: &str, size: &str| ModelField {
-            size: size.to_string(),
-            ..field("amount", field_type, FieldIndex::None)
-        };
+    fn test_field_references() {
         assert_eq!(
-            sized("decimal", "10, 2").argument().as_deref(),
-            Some("amount:decimal{10,2}")
+            field("amount", "decimal", FieldIndex::None)
+                .argument()
+                .as_deref(),
+            Some("amount:decimal")
         );
-        assert_eq!(
-            sized("string", "40").argument().as_deref(),
-            Some("amount:string{40}")
-        );
-        assert_eq!(
-            sized("boolean", "40").argument().as_deref(),
-            Some("amount:boolean")
-        );
-        assert!(is_valid_size("decimal", "10,2"));
-        assert!(!is_valid_size("decimal", "10"));
-        assert!(!is_valid_size("integer", "big"));
         let reference = ModelField {
             not_null: true,
             ..field("user", "references", FieldIndex::Index)
